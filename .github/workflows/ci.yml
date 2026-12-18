@@ -27,3 +27,25 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Tests
         run: cargo test --all
+
+  docker:
+    # Valida el Dockerfile de despliegue (Render/Railway) en cada push: el
+    # builder debe instalar el target musl y compilar la imagen de inicio a
+    # fin. Sin push del artefacto.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Build Docker image
+        run: docker build -t metrolist-bridge:ci .
+      - name: Smoke test del contenedor (healthz en el PORT inyectado)
+        run: |
+          docker run -d --name mb -p 18080:18080 -e PORT=18080 metrolist-bridge:ci
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:18080/healthz > /dev/null 2>&1; then
+              echo "healthz OK tras ${i}s"; break
+            fi; sleep 1
+          done
+          curl -fsS http://127.0.0.1:18080/healthz
+          docker rm -f mb

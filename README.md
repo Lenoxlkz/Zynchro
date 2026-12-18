@@ -139,6 +139,22 @@ docker run -p 8080:8080 -v mb-data:/data metrolist-bridge
   is a drop-in systemd unit (`ExecStart=/opt/metrolist-bridge/metrolist-bridge`
   with `Environment=PORT=8080 DATABASE_FILE=/opt/metrolist-bridge/data/metroserver.db`).
 
+## Deploy troubleshooting
+
+- **`error[E0463]: can't find crate for core / std`** during the Docker
+  build: the `rust:1.100` image ships **without** the musl target. The
+  repo's `Dockerfile` already runs `rustup target add
+  x86_64-unknown-linux-musl` and installs `musl-tools` (plus `protobuf-compiler`
+  for prost) in the builder stage — if you deploy a fork, keep those lines.
+- **Container reported unhealthy on Render**: the health check uses
+  `http://127.0.0.1:${PORT}/healthz` with the runtime `PORT` injected by the
+  platform; a port hardcoded to 8080 goes stale when Render assigns a
+  different port. The CI "docker" job builds the image and smoke-tests
+  `/healthz` under an injected `PORT` on every push, so a broken Dockerfile
+  fails in GitHub Actions before reaching Render.
+- Docker sanity check locally: `docker build -t mb . && docker run -p 18080:18080 -e PORT=18080 mb`,
+  then `curl http://127.0.0.1:18080/healthz`.
+
 ## Client setup
 
 - **Metrolist** → server URL: `http://<host>:<port>` (or the HTTPS domain in
