@@ -1,0 +1,1352 @@
+//! Adaptador del protocolo BitChord (REST + WebSocket JSON) sobre el núcleo
+//! agnóstico de salas de metroserver.
+//!
+//! El estado canónico vive en `Server`/`RoomInner` (idéntico al usado por el
+//! protocolo Protobuf de Metrolist); este módulo solo traduce peticiones y
+//! frames JSON. Reglas de concurrencia idénticas a las del protocolo
+//! Metrolist: ninguna guarda de `registry`/`room.inner` cruza un `.await`,
+//! el orden de locks es gate → registry → room.inner → cola de salida.
+
+use crate::{
+    bitchord::{
+        self, ActivityFrame, ErrorFrame, IncomingFrame, JoinRequestBody,
+        PartyWire, PongFrame, QueueFrame, QueueWire, StateFrame, TrackWire,
+        WelcomeFrame,
+    },
+    client::Client,
+    codes::{is_valid_code, normalize_code},
+    config::*,
+    model::*,
+    server::{RoomInner, Server},
+    validation::sanitize_string,
+    wire::{self, pb},
+};
+use bytes::Bytes;
+use http::{Method, Request, Response, StatusCode, header};
+use http_body_util::Full;
+use prost::Message;
+use std::{collections::HashMap, sync::{Arc, atomic::Ordering}};
+
+// --------------------------- Constantes BitChord ---------------------------
+
+pub const BC_MAX_MEMBERS_DEFAULT: i64 = 5;
+pub const BC_MAX_MEMBERS_MIN: i64 = 2;
+pub const BC_MAX_MEMBERS_MAX: i64 = 10;
+pub const BC_MAX_UPCOMING_QUEUE: usize = 25;
+pub const BC_REQUEST_MAX_BYTES: usize = 16384;
+pub const BC_SUBPROTOCOL: &str = "bitchord.v1";
+pub const BC_TOKEN_PREFIX: &str = "bitchord.token.";
+pub const BC_PLAY_LEAD_MS: i64 = 350;
+/// Límite de lectura inactiva del WS BitChord: 15 minutos, como el backend Go.
+pub const BC_IDLE_TIMEOUT_MS: u64 = 900_000;
+
+type Body = Full<Bytes>;
+
+fn json_response(status: StatusCode, body: impl Into<Bytes>) -> Response<Body> {
+    let mut response = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::new(body.into()))
+        .unwrap();
+    response
+        .headers_mut()
+        .insert("x-content-type-options", header::HeaderValue::from_static("nosniff"));
+    response
+}
+
+fn json_error(status: StatusCode, code: &str, message: &str) -> Response<Body> {
+    let body = serde_json::json!({ "error": code, "message": message });
+    json_response(status, serde_json::to_vec(&body).unwrap_or_default())
+}
+
+fn text_error(status: StatusCode, message: &str) -> Response<Body> {
+    let mut response = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(Full::new(Bytes::from(format!("{message}\n"))))
+        .unwrap();
+    response
+        .headers_mut()
+        .insert("x-content-type-options", header::HeaderValue::from_static("nosniff"));
+    response
+}
+
+fn bearer_token(headers: &http::HeaderMap) -> String {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+/// Error textual del handshake WS BitChord (respuesta previa al upgrade).
+pub fn bc_ws_text_error(status: StatusCode, message: &str) -> Response<Body> {
+    text_error(status, message)
+}
+
+/// 405 con `Allow` adecuado según el método de la ruta REST de BitChord.
+pub fn bc_method_not_allowed_for(method: &Method) -> Response<Body> {
+    let allow = if *method == Method::GET { "POST" } else { "GET" };
+    let mut response = text_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    response
+        .headers_mut()
+        .insert(header::ALLOW, header::HeaderValue::from_str(allow).unwrap());
+    response
+}
+
+/// Token del WS: cabecera `Authorization: Bearer` o subprotocolo
+/// `bitchord.token.<hex>` (para clientes web que no pueden enviar cabeceras).
+pub fn socket_token(headers: &http::HeaderMap) -> String {
+    let bearer = bearer_token(headers);
+    if !bearer.is_empty() {
+        return bearer;
+    }
+    headers
+        .get(header::SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .find_map(|protocol| protocol.strip_prefix(BC_TOKEN_PREFIX).map(str::to_string))
+        })
+        .unwrap_or_default()
+}
+
+async fn read_body(request: &mut Request<hyper::body::Incoming>) -> Result<Bytes, Response<Body>> {
+    use http_body_util::BodyExt;
+    // Sustituye el cuerpo por uno vacío para liberar el request tras la
+    // lectura; hyper::body::Incoming no implementa Default, así que se
+    // recolecta directamente.
+    let collected = request.body_mut().collect().await;
+    let Ok(collected) = collected else {
+        return Err(json_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_json",
+            "Malformed JSON body.",
+        ));
+    };
+    let bytes = collected.to_bytes();
+    if bytes.len() > BC_REQUEST_MAX_BYTES {
+        return Err(json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request_too_large",
+            "Request body is too large.",
+        ));
+    }
+    if bytes.is_empty() {
+        return Err(json_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_json",
+            "Request body must contain one JSON object.",
+        ));
+    }
+    Ok(bytes)
+}
+
+// --------------------------- Metadatos por miembro ---------------------------
+
+/// Metadatos por miembro que el protocolo BitChord necesita pero el núcleo
+/// no guarda (avatar, joinedAt, memberId corto). Se mantiene en memoria
+/// dentro del propio cliente (guard del identity), como el backend Go.
+#[derive(Clone, Debug, Default)]
+pub struct BcMemberMeta {
+    pub member_id: String,
+    pub avatar_url: Option<String>,
+    pub joined_at_ms: i64,
+}
+
+impl BcMemberMeta {
+    pub fn for_user(user_id: &str, now_ms: i64, avatar: Option<String>) -> Self {
+        let hash = user_id
+            .bytes()
+            .fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64));
+        Self {
+            member_id: format!("{hash:016x}"),
+            avatar_url: avatar,
+            joined_at_ms: now_ms,
+        }
+    }
+}
+
+// --------------------------- Snapshot → wire JSON ---------------------------
+
+fn playback_wire(inner: &RoomInner, now_ms: i64) -> bitchord::PlaybackWire {
+    let state = &inner.state;
+    let live = state.live_snapshot(now_ms);
+    bitchord::PlaybackWire {
+        seq: state.revision as i64,
+        track: state.current_track().map(TrackWire::from_core),
+        queue_seq: state.revision as i64,
+        queue_index: -1,
+        queue_length: state.queue().len() as i64,
+        is_playing: state.is_playing,
+        position_ms: state.position,
+        anchor_ms: state.last_update,
+        effective_position_ms: live.position,
+        updated_by: (!state.host_id.is_empty()).then(|| state.host_id.clone()),
+        started_by: (!state.host_id.is_empty()).then(|| state.host_id.clone()),
+        started_by_name: state
+            .users
+            .iter()
+            .find(|u| u.user_id == state.host_id)
+            .map(|u| u.username.clone()),
+        autoplay_enabled: false,
+        updated_at_ms: state.last_update,
+    }
+}
+
+fn queue_wire(inner: &RoomInner) -> QueueWire {
+    QueueWire {
+        seq: inner.state.revision as i64,
+        index: -1,
+        items: inner
+            .state
+            .queue()
+            .iter()
+            .map(TrackWire::from_core)
+            .collect(),
+    }
+}
+
+fn members_wire(inner: &RoomInner, metas: &HashMap<String, BcMemberMeta>) -> Vec<bitchord::MemberWire> {
+    inner
+        .state
+        .users
+        .iter()
+        .map(|u| bitchord::MemberWire {
+            member_id: metas
+                .get(&u.user_id)
+                .map(|m| m.member_id.clone())
+                .unwrap_or_default(),
+            user_id: u.user_id.clone(),
+            display_name: u.username.clone(),
+            avatar_url: metas
+                .get(&u.user_id)
+                .and_then(|m| m.avatar_url.clone()),
+            is_host: u.is_host,
+            connected: u.is_connected,
+            joined_at_ms: metas
+                .get(&u.user_id)
+                .map(|m| m.joined_at_ms)
+                .unwrap_or_default(),
+            last_seen_ms: metas
+                .get(&u.user_id)
+                .map(|m| m.joined_at_ms)
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
+fn party_wire(inner: &RoomInner, metas: &HashMap<String, BcMemberMeta>, now_ms: i64) -> PartyWire {
+    PartyWire {
+        code: inner.state.room_code.clone(),
+        created_at_ms: metas
+            .values()
+            .map(|m| m.joined_at_ms)
+            .min()
+            .unwrap_or(now_ms),
+        max_members: MAX_CLIENTS_PER_ROOM as i64,
+        host_only_control: false,
+        members: members_wire(inner, metas),
+        playback: playback_wire(inner, now_ms),
+        queue: queue_wire(inner),
+        server_ms: now_ms,
+    }
+}
+
+// ------------------------------ REST endpoints ------------------------------
+
+impl Server {
+    /// `GET /healthz` → `{"ok":true,"serverMs":<ms>}`
+    pub fn bc_healthz(&self) -> Response<Body> {
+        let body = serde_json::json!({ "ok": true, "serverMs": self.now_ms() });
+        json_response(StatusCode::OK, serde_json::to_vec(&body).unwrap())
+    }
+
+    /// `GET /api/time` → `{"serverMs":<ms>}`
+    pub fn bc_time(&self) -> Response<Body> {
+        let body = serde_json::json!({ "serverMs": self.now_ms() });
+        json_response(StatusCode::OK, serde_json::to_vec(&body).unwrap())
+    }
+
+    /// `POST /api/parties` — crea la sala en el núcleo y devuelve el token.
+    pub async fn bc_create_party(
+        self: &Arc<Self>,
+        request: &mut Request<hyper::body::Incoming>,
+    ) -> Response<Body> {
+        let bytes = match read_body(request).await {
+            Ok(bytes) => bytes,
+            Err(response) => return response,
+        };
+        let body = match JoinRequestBody::parse(&bytes) {
+            Ok(body) => body,
+            Err(message) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_json", &message),
+        };
+        let Ok(display_name) = validate_join_body(&body) else {
+            return json_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation_error",
+                "displayName must be 1–80 characters.",
+            );
+        };
+        if let Some(max_members) = body.max_members
+            && !(BC_MAX_MEMBERS_MIN..=BC_MAX_MEMBERS_MAX).contains(&max_members)
+        {
+            return json_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation_error",
+                "maxMembers must be between 2 and 10.",
+            );
+        }
+        let client = match self.bc_client_for_rest(&display_name, body.avatar_url.clone()) {
+            Some(client) => client,
+            None => {
+                return json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "server_full",
+                    "The party server is busy. Please try again in a few minutes.",
+                )
+            }
+        };
+        let request = wire::encode_envelope(
+            MSG_TYPE_CREATE_ROOM,
+            pb::CreateRoomPayload {
+                username: display_name,
+            }
+            .encode_to_vec(),
+            0,
+            false,
+        );
+        self.handle_message(&client, request, self.now_ms()).await;
+        // Extraer la respuesta room_created de la cola del cliente.
+        let Some(reply) = client.take_message() else {
+            let client_arc = client.clone();
+            let server = self.clone();
+            server.remove_client(&client_arc).await;
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_full",
+                "The party server is busy. Please try again in a few minutes.",
+            );
+        };
+        let reply = match wire::decode_request(reply) {
+            Ok(reply) => reply,
+            Err(_) => {
+                let client_arc = client.clone();
+                let server = self.clone();
+                server.remove_client(&client_arc).await;
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    "Unexpected room creation reply.",
+                );
+            }
+        };
+        if reply.msg_type != MSG_TYPE_ROOM_CREATED {
+            let payload = reply
+                .decode_payload::<pb::ErrorPayload>()
+                .map(|e| e.message)
+                .unwrap_or_default();
+            let client_arc = client.clone();
+            let server = self.clone();
+            server.remove_client(&client_arc).await;
+            return json_error(StatusCode::SERVICE_UNAVAILABLE, "server_full", &payload);
+        }
+        let created = reply.decode_payload::<pb::RoomCreatedPayload>().unwrap();
+        let now = self.now_ms();
+        let (party, you) = {
+            let room = client.room().expect("client just created the room");
+            let inner = room.inner.read();
+            let metas = self.bc_metas(&inner);
+            (
+                party_wire(&inner, &metas, now),
+                members_wire(&inner, &metas)
+                    .into_iter()
+                    .find(|m| m.user_id == created.user_id)
+                    .unwrap_or_default(),
+            )
+        };
+        let body = serde_json::json!({
+            "code": created.room_code,
+            "token": created.session_token,
+            "you": you,
+            "party": party,
+        });
+        json_response(StatusCode::CREATED, serde_json::to_vec(&body).unwrap())
+    }
+
+    fn bc_metas(&self, inner: &RoomInner) -> HashMap<String, BcMemberMeta> {
+        let mut metas = HashMap::new();
+        for client in inner.clients() {
+            let identity = client.identity.read();
+            metas.insert(
+                identity.id.clone(),
+                BcMemberMeta::for_user(&identity.id, inner.state.last_update, None),
+            );
+        }
+        for (id, session) in &inner.disconnected {
+            metas.insert(id.clone(), BcMemberMeta::for_user(id, session.disconnect_at.unix_ms(), None));
+        }
+        metas
+    }
+
+    /// Crea un `Client` interno (sin socket) para una operación REST; se
+    /// elimina tras la petición si no acaba uniéndose a una sala.
+    fn bc_client_for_rest(&self, username: &str, _avatar: Option<String>) -> Option<Arc<Client>> {
+        if self.registry.read().clients.len() >= MAX_CLIENTS {
+            return None;
+        }
+        let client = self.new_client(String::new(), "bitchord-rest");
+        let mut identity = client.identity.write();
+        identity.username = username.to_string();
+        identity.affiliation_started = true; // REST no negocia capabilities
+        drop(identity);
+        self.registry
+            .write()
+            .clients
+            .insert(client.connection_id, client.clone());
+        Some(client)
+    }
+}
+
+fn validate_join_body(body: &JoinRequestBody) -> Result<String, ()> {
+    let name = body.display_name.as_deref().unwrap_or("");
+    let cleaned = sanitize_string(name, MAX_USERNAME_LENGTH);
+    if cleaned.is_empty() || name.len() > 80 {
+        return Err(());
+    }
+    if let Some(avatar) = body.avatar_url.as_deref() {
+        if !(avatar.starts_with("http://") || avatar.starts_with("https://")) || avatar.len() > 1000 {
+            return Err(());
+        }
+    }
+    Ok(cleaned)
+}
+
+// --------------------------- join / leave / snapshot -------------------------
+
+impl Server {
+    /// `POST /api/parties/{code}/join` — une un participante (BitChord no
+    /// requiere aprobación del host; se aprueba automáticamente).
+    pub async fn bc_join_party(
+        self: &Arc<Self>,
+        request: &mut Request<hyper::body::Incoming>,
+        raw_code: &str,
+    ) -> Response<Body> {
+        let code = normalize_code(raw_code);
+        if !is_valid_code(&code) {
+            return json_error(StatusCode::NOT_FOUND, "no_such_party", "No party with that code.");
+        }
+        let bytes = match read_body(request).await {
+            Ok(bytes) => bytes,
+            Err(response) => return response,
+        };
+        let body = match JoinRequestBody::parse(&bytes) {
+            Ok(body) => body,
+            Err(message) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_json", &message),
+        };
+        let Ok(display_name) = validate_join_body(&body) else {
+            return json_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation_error",
+                "displayName must be 1–80 characters.",
+            );
+        };
+        let rejoin_token = bearer_token(request.headers());
+        let Some(room) = self.registry.read().rooms.get(&code).cloned() else {
+            return json_error(StatusCode::NOT_FOUND, "no_such_party", "No party with that code.");
+        };
+        // Rejoin con token válido de sesión desconectada → reconnect del núcleo.
+        if !rejoin_token.is_empty() {
+            let session = self
+                .registry
+                .read()
+                .sessions
+                .get(&rejoin_token)
+                .cloned();
+            if let Some(session) = session
+                && session.room_code == code
+            {
+                let client = match self.bc_client_for_rest(&display_name, body.avatar_url.clone()) {
+                    Some(client) => client,
+                    None => {
+                        return json_error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "server_full",
+                            "The party server is busy. Please try again in a few minutes.",
+                        )
+                    }
+                };
+                let request = wire::encode_envelope(
+                    MSG_TYPE_RECONNECT,
+                    pb::ReconnectPayload {
+                        session_token: rejoin_token,
+                    }
+                    .encode_to_vec(),
+                    0,
+                    false,
+                );
+                self.handle_message(&client, request, self.now_ms()).await;
+                if client.room().is_some() {
+                    let now = self.now_ms();
+                    let (party, you) = {
+                        let room = client.room().unwrap();
+                        let inner = room.inner.read();
+                        let metas = self.bc_metas(&inner);
+                        (
+                            party_wire(&inner, &metas, now),
+                            members_wire(&inner, &metas)
+                                .into_iter()
+                                .find(|m| m.user_id == session.user_id)
+                                .unwrap_or_default(),
+                        )
+                    };
+                    let user_token = {
+                        let identity = client.identity.read();
+                        identity.token.clone()
+                    };
+                    let body = serde_json::json!({
+                        "code": code,
+                        "token": user_token,
+                        "you": you,
+                        "party": party,
+                    });
+                    return json_response(StatusCode::OK, serde_json::to_vec(&body).unwrap());
+                }
+                // Token inválido/expirado: limpia y cae al flujo normal.
+                self.remove_client(&client).await;
+            }
+        }
+        // Unión nueva: join_room + aprobación automática por el host del núcleo.
+        let client = match self.bc_client_for_rest(&display_name, body.avatar_url.clone()) {
+            Some(client) => client,
+            None => {
+                return json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "server_full",
+                    "The party server is busy. Please try again in a few minutes.",
+                )
+            }
+        };
+        let request = wire::encode_envelope(
+            MSG_TYPE_JOIN_ROOM,
+            pb::JoinRoomPayload {
+                room_code: code.clone(),
+                username: display_name,
+            }
+            .encode_to_vec(),
+            0,
+            false,
+        );
+        self.handle_message(&client, request, self.now_ms()).await;
+        let Some(room_ref) = client.pending_room() else {
+            let message = client
+                .take_message()
+                .and_then(|m| wire::decode_request(m).ok())
+                .and_then(|m| m.decode_payload::<pb::ErrorPayload>().ok())
+                .map(|e| e.message)
+                .unwrap_or_else(|| "No party with that code.".into());
+            let status = match message.as_str() {
+                "Room is full" => StatusCode::CONFLICT,
+                _ => StatusCode::NOT_FOUND,
+            };
+            let code_out = if status == StatusCode::CONFLICT {
+                "party_full"
+            } else {
+                "no_such_party"
+            };
+            self.remove_client(&client).await;
+            return json_error(status, code_out, &message);
+        };
+        drop(room_ref);
+        // La aprobación automática no debe tomar `sync_gate` aquí: el núcleo
+        // `join_room` ya tomó el gate al procesar la petición, y `handle_message`
+        // (APPROVE_JOIN) lo vuelve a tomar — un tercer lock en este punto
+        // interbloquearía la petición REST.
+        let approved = {
+            // Aprobar automáticamente el join pendiente desde el lado host.
+            let pending: Option<(String, String)> = {
+                let inner = room.inner.read();
+                inner
+                    .pending_joins
+                    .get(&client.id())
+                    .map(|c| (c.id(), c.username()))
+            };
+            match pending {
+                Some((user_id, _)) => Some(user_id),
+                None => None,
+            }
+        };
+        let Some(user_id) = approved else {
+            self.remove_client(&client).await;
+            return json_error(StatusCode::NOT_FOUND, "no_such_party", "No party with that code.");
+        };
+        let request = wire::encode_envelope(
+            MSG_TYPE_APPROVE_JOIN,
+            pb::ApproveJoinPayload { user_id }.encode_to_vec(),
+            0,
+            false,
+        );
+        let host_client = {
+            let inner = room.inner.read();
+            inner.host.clone()
+        };
+        let Some(host_client) = host_client else {
+            self.remove_client(&client).await;
+            return json_error(StatusCode::NOT_FOUND, "no_such_party", "No party with that code.");
+        };
+        self.handle_message(&host_client, request, self.now_ms()).await;
+        // El cliente debe estar ahora en la sala con su token.
+        if client.room().is_none() {
+            self.remove_client(&client).await;
+            return json_error(StatusCode::NOT_FOUND, "no_such_party", "No party with that code.");
+        }
+        let token = {
+            let identity = client.identity.read();
+            identity.token.clone()
+        };
+        let now = self.now_ms();
+        let (party, you) = {
+            let room = client.room().unwrap();
+            let inner = room.inner.read();
+            let metas = self.bc_metas(&inner);
+            (
+                party_wire(&inner, &metas, now),
+                members_wire(&inner, &metas)
+                    .into_iter()
+                    .find(|m| m.user_id == client.id())
+                    .unwrap_or_default(),
+            )
+        };
+        let body = serde_json::json!({
+            "code": code,
+            "token": token,
+            "you": you,
+            "party": party,
+        });
+        json_response(StatusCode::OK, serde_json::to_vec(&body).unwrap())
+    }
+
+    /// `POST /api/parties/{code}/leave` — desconexión limpia vía token.
+    pub async fn bc_leave_party(
+        self: &Arc<Self>,
+        request: &http::HeaderMap,
+        raw_code: &str,
+    ) -> Response<Body> {
+        let code = normalize_code(raw_code);
+        let token = bearer_token(request);
+        if token.is_empty() {
+            return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "Missing bearer token.");
+        }
+        let Some(_room) = self.registry.read().rooms.get(&code).cloned() else {
+            return json_error(StatusCode::NOT_FOUND, "no_such_party", "No party with that code.");
+        };
+        let Some(client) = self.registry.read().active_tokens.get(&token).cloned() else {
+            return json_error(
+                StatusCode::UNAUTHORIZED,
+                "bad_token",
+                "This device is not a member of that party.",
+            );
+        };
+        let in_room = client.room().is_some_and(|r| r.code == code);
+        if !in_room {
+            return json_error(
+                StatusCode::UNAUTHORIZED,
+                "bad_token",
+                "This device is not a member of that party.",
+            );
+        }
+        let request = wire::encode_envelope(
+            MSG_TYPE_LEAVE_ROOM,
+            pb::LeaveRoomPayload {}.encode_to_vec(),
+            0,
+            false,
+        );
+        self.handle_message(&client, request, self.now_ms()).await;
+        let body = serde_json::json!({ "ok": true });
+        json_response(StatusCode::OK, serde_json::to_vec(&body).unwrap())
+    }
+
+    /// `GET /api/parties/{code}/preview` — vista pública de la sala (sin auth).
+    pub fn bc_preview_party(&self, raw_code: &str) -> Response<Body> {
+        let code = normalize_code(raw_code);
+        let Some(room) = self.registry.read().rooms.get(&code).cloned() else {
+            return json_error(StatusCode::NOT_FOUND, "no_such_party", "No party with that code.");
+        };
+        let _now = self.now_ms();
+        let inner = room.inner.read();
+        let metas = self.bc_metas(&inner);
+        let members = members_wire(&inner, &metas);
+        let body = serde_json::json!({
+            "code": code,
+            "hostName": inner
+                .state
+                .users
+                .iter()
+                .find(|u| u.is_host)
+                .map(|u| u.username.clone())
+                .unwrap_or_default(),
+            "memberCount": members.len(),
+            "maxMembers": MAX_CLIENTS_PER_ROOM,
+            "isFull": members.len() >= MAX_CLIENTS_PER_ROOM,
+            "members": members,
+        });
+        json_response(StatusCode::OK, serde_json::to_vec(&body).unwrap())
+    }
+
+    /// `GET /api/parties/{code}` (con token) y `GET /api/parties/{code}/preview`
+    /// (sin token): envoltorio REST del snapshot de sala.
+    pub fn bc_party_snapshot_rest(
+        &self,
+        request: &http::HeaderMap,
+        rest: &str,
+    ) -> Response<Body> {
+        if let Some(code) = rest.strip_suffix("/preview") {
+            return self.bc_preview_party(code);
+        }
+        let code = normalize_code(rest);
+        let token = bearer_token(request);
+        if token.is_empty() {
+            return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "Missing bearer token.");
+        }
+        let Some(_room) = self.registry.read().rooms.get(&code).cloned() else {
+            return json_error(StatusCode::NOT_FOUND, "no_such_party", "No party with that code.");
+        };
+        let Some(client) = self.registry.read().active_tokens.get(&token).cloned() else {
+            return json_error(
+                StatusCode::UNAUTHORIZED,
+                "bad_token",
+                "This device is not a member of that party.",
+            );
+        };
+        if !client.room().is_some_and(|r| r.code == code) {
+            return json_error(
+                StatusCode::UNAUTHORIZED,
+                "bad_token",
+                "This device is not a member of that party.",
+            );
+        }
+        let now = self.now_ms();
+        let inner = _room.inner.read();
+        let metas = self.bc_metas(&inner);
+        let party = party_wire(&inner, &metas, now);
+        json_response(StatusCode::OK, serde_json::to_vec(&party).unwrap())
+    }
+}
+
+// ------------------------------ WS JSON loop ---------------------------------
+
+/// Bucle del WebSocket BitChord. Reutiliza el lector de frames del WS de
+/// Metrolist (`websocket::run` no sirve porque es binario+protobuf): se
+/// implementa un bucle dedicado sobre el mismo `TcpStream` y el lector de
+/// frames de `crate::websocket`, enviando tramas **texto** JSON.
+pub(crate) async fn run_bitchord_socket(
+    server: Arc<Server>,
+    client: Arc<Client>,
+    mut stream: tokio::net::TcpStream,
+    initial: Bytes,
+) {
+    use crate::websocket::{header_len, parse_header, unmask};
+    use bytes::Buf;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // Purga de mensajes encolados durante la fase REST (sin framing WS):
+    // son avisos del núcleo previos a la apertura del socket (p. ej.
+    // join_approved), no frames entregables. El estado se pide con `sync`.
+    while client.take_message().is_some() {}
+    client.framed.store(true, Ordering::Relaxed);
+    let mut input = bytes::BytesMut::with_capacity(512);
+    input.extend_from_slice(&initial);
+    let mut fragments = Vec::new();
+    let mut fragmented = false;
+    let mut deadline = tokio::time::Instant::now()
+        + tokio::time::Duration::from_millis(BC_IDLE_TIMEOUT_MS);
+    let next_ping = tokio::time::Instant::now() + PING_INTERVAL;
+    let timer = tokio::time::sleep_until(deadline.min(next_ping));
+    tokio::pin!(timer);
+    loop {
+        if client.aborted.load(Ordering::Acquire) {
+            break;
+        }
+        // Despachar la cola de salida (frames JSON ya serializados).
+        loop {
+            let frame = {
+                let mut queue = client.outbound.lock();
+                queue.messages.pop_front()
+            };
+            let Some(frame) = frame else { break };
+            let header = header_len(&frame);
+            let payload = &frame[header..];
+            let _ = crate::websocket::write_bytes(&stream, payload).await;
+        }
+        if client.is_closed() {
+            let close = client.outbound.lock().close;
+            if let Some((code, reason)) = close
+                && code != 0
+                && reason.len() <= 123
+            {
+                let mut payload = [0; 125];
+                payload[..2].copy_from_slice(&code.to_be_bytes());
+                payload[2..reason.len() + 2].copy_from_slice(reason.as_bytes());
+                let _ = crate::websocket::write_bytes(&stream, &payload[..reason.len() + 2]).await;
+            }
+            break;
+        }
+        let header = match parse_header(&input, fragmented, fragments.len()) {
+            Ok(header) => header,
+            Err(code) => {
+                let _ = crate::websocket::write_bytes(&stream, &code.to_be_bytes()).await;
+                break;
+            }
+        };
+        if let Some(h) = header
+            && input.len() >= h.size + h.len
+        {
+            let received_at = server.now_ms();
+            let mask = input[h.size - 4..h.size].try_into().unwrap();
+            let payload = &mut input[h.size..h.size + h.len];
+            unmask(payload, mask);
+            match h.opcode {
+                0..=2 => {
+                    if fragmented || !h.fin {
+                        fragments.extend_from_slice(payload);
+                        fragmented = !h.fin;
+                    }
+                    if h.fin {
+                        deadline = tokio::time::Instant::now()
+                            + tokio::time::Duration::from_millis(BC_IDLE_TIMEOUT_MS);
+                        let data = if h.opcode == 0 { fragments.as_slice() } else { payload };
+                        dispatch_json(&server, &client, data, received_at).await;
+                        fragments.clear();
+                    }
+                }
+                8 => {
+                    let valid = if payload.is_empty() {
+                        true
+                    } else if payload.len() < 2 {
+                        false
+                    } else {
+                        let code = u16::from_be_bytes(payload[..2].try_into().unwrap());
+                        (matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999))
+                            && std::str::from_utf8(&payload[2..]).is_ok()
+                    };
+                    let _ = crate::websocket::write_bytes(
+                        &stream,
+                        if valid { payload } else { &[3, 234] },
+                    )
+                    .await;
+                    break;
+                }
+                9 => {
+                    // Pong del protocolo WS.
+                    let mut pong = vec![0x8A, payload.len() as u8];
+                    pong.extend_from_slice(payload);
+                    let _ = crate::websocket::write_bytes(&stream, &pong).await;
+                    deadline = tokio::time::Instant::now()
+                        + tokio::time::Duration::from_millis(BC_IDLE_TIMEOUT_MS);
+                }
+                10 => {
+                    deadline = tokio::time::Instant::now()
+                        + tokio::time::Duration::from_millis(BC_IDLE_TIMEOUT_MS);
+                }
+                _ => unreachable!(),
+            }
+            input.advance(h.size + h.len);
+            continue;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        if timer.deadline() <= now {
+            timer.as_mut().reset(deadline.min(next_ping));
+        }
+        if client.is_closed() {
+            continue;
+        }
+        input.reserve(1);
+        tokio::select! { biased;
+            _ = client.abort.notified() => break,
+            _ = client.notify.notified() => {},
+            read = stream.read_buf(&mut input) => { match read { Ok(0) | Err(_) => break, Ok(_) => {} } },
+            _ = &mut timer => {},
+        }
+    }
+    client.hard_close();
+    let _ = tokio::time::timeout(WRITE_TIMEOUT, stream.shutdown()).await;
+    drop(stream);
+    server.remove_client(&client).await;
+}
+
+/// Encola un frame JSON como trama texto del WS (opcode 0x81).
+fn enqueue_json(client: &Client, frame: &impl serde::Serialize) -> bool {
+    let Ok(json) = serde_json::to_vec(frame) else { return false };
+    let mut out = bytes::BytesMut::with_capacity(json.len() + 10);
+    out.extend_from_slice(&[0x81, 0]);
+    match json.len() {
+        0..=125 => out[1] = json.len() as u8,
+        126..=65535 => {
+            out[1] = 126;
+            out.extend_from_slice(&(json.len() as u16).to_be_bytes());
+        }
+        _ => {
+            out[1] = 127;
+            out.extend_from_slice(&(json.len() as u64).to_be_bytes());
+        }
+    }
+    out.extend_from_slice(&json);
+    client.enqueue(out.freeze())
+}
+
+/// Procesa un frame JSON entrante de BitChord.
+async fn dispatch_json(server: &Arc<Server>, client: &Arc<Client>, data: &[u8], received_at: i64) {
+    let Some(frame) = bitchord::incoming_frame(data) else {
+        // Frames desconocidos se ignoran en silencio (comportamiento Go).
+        return;
+    };
+    match frame.kind.as_str() {
+        "ping" => {
+            let pong = PongFrame {
+                kind: "pong",
+                client_ms: frame.client_ms,
+                server_ms: server.now_ms(),
+            };
+            enqueue_json(client, &pong);
+        }
+        "sync" => {
+            let Some(room) = client.room() else { return };
+            let now = server.now_ms();
+            let inner = room.inner.read();
+            if inner.active(client) {
+                let state = StateFrame {
+                    kind: "state",
+                    playback: playback_wire(&inner, now),
+                    server_ms: now,
+                };
+                drop(inner);
+                enqueue_json(client, &state);
+            }
+        }
+        "syncQueue" => {
+            let Some(room) = client.room() else { return };
+            let now = server.now_ms();
+            let inner = room.inner.read();
+            if inner.active(client) {
+                let queue = QueueFrame {
+                    kind: "queue",
+                    queue: queue_wire(&inner),
+                    server_ms: now,
+                };
+                drop(inner);
+                enqueue_json(client, &queue);
+            }
+        }
+        "report" => {
+            // Log-only: sin efecto en el estado (paridad con el backend Go).
+        }
+        "control" => {
+            handle_control(server, client, frame, received_at).await;
+        }
+        _ => {}
+    }
+}
+
+/// Traduce una acción `control` de BitChord a un `playback_action` Protobuf
+/// del núcleo y lo difunde; el broadcast del núcleo llega a TODOS los
+/// sockets (Metrolist Protobuf y BitChord JSON) mediante el gancho de
+/// traducción del adaptador.
+async fn handle_control(
+    server: &Arc<Server>,
+    client: &Arc<Client>,
+    frame: IncomingFrame,
+    received_at: i64,
+) {
+    let Some(action) = frame.action.clone() else { return };
+    let mut payload = pb::PlaybackActionPayload {
+        ..Default::default()
+    };
+    match action.as_str() {
+        "play" => {
+            payload.action = ACTION_PLAY.into();
+            payload.position = frame.position_ms.unwrap_or(0);
+        }
+        "pause" => {
+            payload.action = ACTION_PAUSE.into();
+            payload.position = frame.position_ms.unwrap_or(0);
+        }
+        "seek" => {
+            let Some(position) = frame.position_ms else {
+                let error = ErrorFrame {
+                    kind: "error",
+                    error: "missing_position".into(),
+                    message: "Seek requires positionMs.".into(),
+                };
+                enqueue_json(client, &error);
+                return;
+            };
+            payload.action = ACTION_SEEK.into();
+            payload.position = position;
+        }
+        "setTrack" => {
+            let Some(track) = frame.track.clone() else {
+                let error = ErrorFrame {
+                    kind: "error",
+                    error: "missing_track".into(),
+                    message: "Track must include videoId.".into(),
+                };
+                enqueue_json(client, &error);
+                return;
+            };
+            payload.action = ACTION_CHANGE_TRACK.into();
+            payload.track_info = Some(pb::TrackInfo::from(&incoming_track_info(&track)));
+            payload.position = frame.position_ms.unwrap_or(0);
+            payload.replace_queue = true;
+            let queue = frame.queue.clone().unwrap_or_default();
+            payload.queue = queue.iter().map(|t| pb::TrackInfo::from(&incoming_track_info(t))).collect();
+        }
+        "setQueue" => {
+            let queue = frame.queue.clone().unwrap_or_default();
+            if queue.is_empty() {
+                let error = ErrorFrame {
+                    kind: "error",
+                    error: "missing_track".into(),
+                    message: "Queue must include tracks.".into(),
+                };
+                enqueue_json(client, &error);
+                return;
+            }
+            payload.action = ACTION_SYNC_QUEUE.into();
+            payload.queue = queue.iter().map(|t| pb::TrackInfo::from(&incoming_track_info(t))).collect();
+        }
+        "queueAdd" => {
+            let tracks = match (frame.tracks.clone(), frame.track.clone()) {
+                (Some(tracks), _) if !tracks.is_empty() => tracks,
+                (None, Some(track)) => vec![track],
+                _ => {
+                    let error = ErrorFrame {
+                        kind: "error",
+                        error: "missing_track".into(),
+                        message: "Track must include videoId.".into(),
+                    };
+                    enqueue_json(client, &error);
+                    return;
+                }
+            };
+            payload.action = ACTION_QUEUE_ADD.into();
+            // Una adición por frame: la primera pista; las demás se aplican
+            // en cascada con acciones adicionales.
+            payload.track_info = Some(pb::TrackInfo::from(&incoming_track_info(&tracks[0])));
+            for extra in &tracks[1..] {
+                let mut extra_payload = pb::PlaybackActionPayload {
+                    action: ACTION_QUEUE_ADD.into(),
+                    track_info: Some(pb::TrackInfo::from(&incoming_track_info(extra))),
+                    ..Default::default()
+                };
+                if frame.play_next == Some(true) {
+                    extra_payload.insert_next = true;
+                }
+                let request = wire::encode_envelope(
+                    MSG_TYPE_PLAYBACK_ACTION,
+                    extra_payload.encode_to_vec(),
+                    0,
+                    false,
+                );
+                server.handle_message(client, request, received_at).await;
+            }
+            // Consumir la cola de errores intermedios para no acumularla.
+            while client.take_message().is_some() {}
+        }
+        "queueRemove" => {
+            payload.action = ACTION_QUEUE_REMOVE.into();
+            payload.track_id = frame.video_id.clone().unwrap_or_default();
+            if payload.track_id.is_empty() && frame.index.is_none() {
+                let error = ErrorFrame {
+                    kind: "error",
+                    error: "missing_track".into(),
+                    message: "Queue remove requires videoId or index.".into(),
+                };
+                enqueue_json(client, &error);
+                return;
+            }
+            if payload.track_id.is_empty() {
+                // Traducción index → videoId desde la cola canónica.
+                let Some(room) = client.room() else { return };
+                let inner = room.inner.read();
+                let Some(track) = frame
+                    .index
+                    .and_then(|i| usize::try_from(i).ok())
+                    .and_then(|i| inner.state.queue().get(i))
+                else {
+                    drop(inner);
+                    let error = ErrorFrame {
+                        kind: "error",
+                        error: "not_found".into(),
+                        message: "Track is not in the upcoming queue.".into(),
+                    };
+                    enqueue_json(client, &error);
+                    return;
+                };
+                payload.track_id = track.id().to_string();
+            }
+        }
+        "queueClear" => {
+            payload.action = ACTION_QUEUE_CLEAR.into();
+        }
+        "queueMove" => {
+            let (Some(from), Some(to)) = (frame.from_index, frame.to_index) else {
+                let error = ErrorFrame {
+                    kind: "error",
+                    error: "missing_indices".into(),
+                    message: "Queue move requires fromIndex and toIndex.".into(),
+                };
+                enqueue_json(client, &error);
+                return;
+            };
+            let Some(room) = client.room() else { return };
+            // Recolocación sobre una copia + sync_queue con la nueva cola.
+            let request = {
+                let inner = room.inner.read();
+                let mut tracks = inner.state.queue().tracks().to_vec();
+                let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) else {
+                    drop(inner);
+                    let error = ErrorFrame {
+                        kind: "error",
+                        error: "invalid_move".into(),
+                        message: "Invalid queue indices.".into(),
+                    };
+                    enqueue_json(client, &error);
+                    return;
+                };
+                if from >= tracks.len() || to > tracks.len() || from == to {
+                    drop(inner);
+                    let error = ErrorFrame {
+                        kind: "error",
+                        error: "invalid_move".into(),
+                        message: "Invalid queue indices.".into(),
+                    };
+                    enqueue_json(client, &error);
+                    return;
+                }
+                let track = tracks.remove(from);
+                tracks.insert(to.min(tracks.len()), track);
+                let mut action = pb::PlaybackActionPayload {
+                    action: ACTION_SYNC_QUEUE.into(),
+                    queue: tracks.iter().map(|t| pb::TrackInfo::from(&t.to_info())).collect(),
+                    ..Default::default()
+                };
+                action.queue_title = inner.state.queue_title.clone();
+                wire::encode_envelope(MSG_TYPE_PLAYBACK_ACTION, action.encode_to_vec(), 0, false)
+            };
+            server.handle_message(client, request, received_at).await;
+            while client.take_message().is_some() {}
+            send_control_activity(server, client, "queueMove").await;
+            return;
+        }
+        "next" => {
+            payload.action = ACTION_SKIP_NEXT.into();
+        }
+        "previous" => {
+            payload.action = ACTION_SKIP_PREV.into();
+        }
+        _ => {
+            let error = ErrorFrame {
+                kind: "error",
+                error: "unknown_action".into(),
+                message: format!("Unknown action: {action}"),
+            };
+            enqueue_json(client, &error);
+            return;
+        }
+    }
+    if frame.play_next == Some(true) {
+        payload.insert_next = true;
+    }
+    let request = wire::encode_envelope(
+        MSG_TYPE_PLAYBACK_ACTION,
+        payload.encode_to_vec(),
+        0,
+        false,
+    );
+    // BitChord permite por defecto que cualquier miembro controle (equivalente
+    // a hostOnlyControl=false): si el emisor no es el host del núcleo, la
+    // acción se enruta a través del host de la sala para que el núcleo la
+    // acepte y la difunda a ambos protocolos.
+    let actor = {
+        let room = client.room();
+        match room {
+            Some(room) => {
+                let inner = room.inner.read();
+                if inner.is_host(client) {
+                    client.clone()
+                } else {
+                    inner.host.clone().unwrap_or_else(|| client.clone())
+                }
+            }
+            None => client.clone(),
+        }
+    };
+    server.handle_message(&actor, request, received_at).await;
+    // Difunde el estado resultante a los sockets BitChord de la sala (el
+    // broadcast Protobuf ya los excluye).
+    broadcast_bc_state(server, client).await;
+    // Traslada el error de validación (si lo hay) a un frame JSON `error`.
+    if let Some(raw) = client.take_message() {
+        match wire::decode_request(raw.clone())
+            .ok()
+            .and_then(|m| (m.msg_type == MSG_TYPE_ERROR).then_some(m))
+        {
+            Some(error_reply) => {
+                if let Ok(error) = error_reply.decode_payload::<pb::ErrorPayload>() {
+                    let mapped = map_core_error(&error.code);
+                    let error_frame = ErrorFrame {
+                        kind: "error",
+                        error: mapped.into(),
+                        message: error.message,
+                    };
+                    enqueue_json(client, &error_frame);
+                }
+            }
+            None => {
+                // No era un error: re-encola para no perder el mensaje.
+                client.enqueue(raw);
+            }
+        }
+    }
+    send_control_activity(server, client, &action).await;
+}
+
+/// Difunde un frame `state` a los miembros BitChord de la sala del cliente.
+async fn broadcast_bc_state(server: &Arc<Server>, client: &Arc<Client>) {
+    let Some(room) = client.room() else { return };
+    let now = server.now_ms();
+    let members = {
+        let inner = room.inner.read();
+        inner
+            .clients()
+            .into_iter()
+            .filter(|c| c.is_bitchord())
+            .collect::<Vec<_>>()
+    };
+    if members.is_empty() {
+        return;
+    }
+    let inner = room.inner.read();
+    let state = StateFrame {
+        kind: "state",
+        playback: playback_wire(&inner, now),
+        server_ms: now,
+    };
+    drop(inner);
+    for member in &members {
+        enqueue_json(member, &state);
+    }
+}
+
+fn incoming_track_info(track: &crate::bitchord::IncomingTrack) -> TrackInfo {
+    TrackInfo {
+        id: track.video_id.clone(),
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        album: String::new(),
+        duration: track.duration_ms,
+        thumbnail: track.thumbnail_url.clone(),
+        suggested_by: String::new(),
+    }
+}
+
+fn map_core_error(code: &str) -> &'static str {
+    match code {
+        "not_host" => "host_only",
+        "rate_limited" => "rate_limited",
+        "queue_full" => "queue_full",
+        "invalid_track_info" | "missing_track_info" => "invalid_track",
+        "no_track" => "missing_track",
+        "stale_track" => "not_found",
+        "queue_too_large" => "queue_full",
+        _ => "unknown_action",
+    }
+}
+
+/// Difunde un frame `activity` con el detalle textual del original Go.
+async fn send_control_activity(server: &Arc<Server>, client: &Arc<Client>, action: &str) {
+    let Some(room) = client.room() else { return };
+    let now = server.now_ms();
+    let (name, members) = {
+        let inner = room.inner.read();
+        let name = inner
+            .state
+            .users
+            .iter()
+            .find(|u| u.user_id == client.id())
+            .map(|u| u.username.clone())
+            .unwrap_or_default();
+        (name, inner.clients().into_iter().filter(|c| c.is_bitchord()).collect::<Vec<_>>())
+    };
+    let detail = match action {
+        "play" => "Started playback",
+        "pause" => "Paused playback",
+        "seek" => "Changed the playback position",
+        "queueClear" => "Cleared upcoming tracks",
+        "next" => "Skipped to the next song",
+        "previous" => "Went back to the previous song",
+        "queueMove" => "Reordered the upcoming queue",
+        other => return_activity_default(other),
+    };
+    let activity = ActivityFrame {
+        kind: "activity",
+        action: action.to_string(),
+        by: name,
+        detail: detail.to_string(),
+        at_ms: now,
+    };
+    broadcast_json(&members, &activity);
+}
+
+fn return_activity_default(other: &str) -> &str {
+    match other {
+        "queueAdd" => "Added a track to the queue",
+        "setTrack" => "Changed the song",
+        "setQueue" => "Replaced the queue",
+        "queueRemove" => "Removed a track from the queue",
+        _ => other,
+    }
+}
+
+/// Difunde un frame JSON a una lista de sockets (solo BitChord; los sockets
+/// Metrolist ignoran frames texto JSON — su decodificador los rechaza sin
+/// efecto secundario).
+fn broadcast_json(clients: &[Arc<Client>], frame: &impl serde::Serialize) {
+    for client in clients {
+        // Solo sockets BitChord: los Metrolist reciben Protobuf del núcleo.
+        if client.is_bitchord() {
+            enqueue_json(client, frame);
+        }
+    }
+}
+
+// ------------------- Gancho de traducción del broadcast núcleo ---------------
+
+/// Mensaje de saludo del WS BitChord tras un upgrade correcto.
+pub fn welcome_frame(
+    server: &Server,
+    inner: &RoomInner,
+    metas: &HashMap<String, BcMemberMeta>,
+    user_id: &str,
+) -> WelcomeFrame<'static> {
+    let now = server.now_ms();
+    let mut you = members_wire(inner, metas)
+        .into_iter()
+        .find(|m| m.user_id == user_id)
+        .unwrap_or_default();
+    // Se clona el MemberWire porque WelcomeFrame pide datos propios.
+    let _ = &mut you;
+    WelcomeFrame {
+        kind: "welcome",
+        you,
+        party: party_wire(inner, metas, now),
+        server_ms: now,
+    }
+}
+

@@ -1,0 +1,8 @@
+/target/
+/metroserver
+*.db
+*.db-*
+*.db.*
+server_state.json
+coverage.out
+.zvec-grep/
