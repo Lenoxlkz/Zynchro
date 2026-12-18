@@ -162,7 +162,10 @@ docker run -p 8080:8080 -v mb-data:/data metrolist-bridge
 ## Client setup
 
 - **Metrolist** → server URL: `http://<host>:<port>` (or the HTTPS domain in
-  front of it).
+  front of it). The app connects to the URL **literally** — it does not append
+  any path. Both `wss://host` and `wss://host/ws` work: the bridge serves the
+  protobuf WebSocket on `/ws`, `/ws/` and `/` (root, when the request is a
+  WebSocket upgrade).
 - **BitChord** → server URL: same `http://<host>:<port>`. The app expects
   `/healthz`, `/api/*`, and `/ws/parties/*` — all served by this instance.
 

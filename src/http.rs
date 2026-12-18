@@ -79,6 +79,15 @@ fn tokens(headers: &HeaderMap, name: header::HeaderName, expected: &str) -> bool
                 .eq_ignore_ascii_case(expected)
         })
 }
+/// ¿La petición es un intento de upgrade WebSocket? Se usa para decidir el
+/// alias de raíz: "/WS en /" comparte handler con "/ws" y "/ws/".
+fn is_websocket_upgrade<B>(request: &Request<B>) -> bool {
+    let headers = request.headers();
+    request.method() == Method::GET
+        && tokens(headers, header::CONNECTION, "upgrade")
+        && tokens(headers, header::UPGRADE, "websocket")
+        && headers.contains_key(header::SEC_WEBSOCKET_KEY)
+}
 fn valid_key(key: &str) -> bool {
     let bytes = key
         .bytes()
@@ -270,7 +279,18 @@ impl Server {
                     }
                 }
             }
-            "/ws" => {
+            // Alias de raíz para el WebSocket metroproto. El cliente de
+            // Metrolist usa la URL del servidor LITERAL: su valor por
+            // defecto es "wss://host/ws", pero una personalizada "wss://host"
+            // (sin camino) es igualmente válida para la app, que NO añade
+            // "/ws" por su cuenta. Sin este alias el handshake cae en "/" y
+            // el router responde 404 → "Handshake exception, expected status
+            // code 101 but was 404". "/ws" y "/ws/" (barra final) se aceptan
+            // incondicionalmente para preservar sus errores 400/429 actuales.
+            path if path == "/ws"
+                || path == "/ws/"
+                || (path == "/" && is_websocket_upgrade(&request)) =>
+            {
                 let source = extract_request_source(
                     &peer.to_string(),
                     request
@@ -522,6 +542,25 @@ impl Server {
                     );
                 }
                 response.body(Full::new(Bytes::new())).unwrap()
+            }
+            // GET / sin upgrade: info del servicio para navegadores. La
+            // compatibilidad con el cliente oficial es /ws (arriba, mismo
+            // brazo por el guard de upgrade).
+            "/" if request.method() == Method::GET => {
+                let body = serde_json::json!({
+                    "service": "metrolist-bridge",
+                    "protocols": ["metrolist", "bitchord"],
+                    "metrolist_ws": "/ws",
+                    "bitchord_ws": "/ws/parties/{code}",
+                    "health": "/healthz",
+                });
+                match serde_json::to_vec(&body) {
+                    Ok(mut bytes) => {
+                        bytes.push(b'\n');
+                        response(StatusCode::OK, "application/json", bytes)
+                    }
+                    Err(_) => plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n"),
+                }
             }
             _ => plain(StatusCode::NOT_FOUND, "404 page not found\n"),
         };

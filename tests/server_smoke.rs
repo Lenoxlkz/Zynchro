@@ -1030,7 +1030,13 @@ impl Running {
         }
     }
     async fn connect(&self, ua: &str) -> WebSocketStream<TcpStream> {
-        let mut request = format!("ws://{}/ws", self.address)
+        self.connect_path("/ws", ua).await
+    }
+    /// Handshake contra un camino concreto. El cliente de Metrolist usa la
+    /// URL del servidor literal: "wss://host" (sin camino) es una URL válida
+    /// para la app, así que la raíz "/" también debe aceptar el upgrade.
+    async fn connect_path(&self, path: &str, ua: &str) -> WebSocketStream<TcpStream> {
+        let mut request = format!("ws://{}{}", self.address, path)
             .into_client_request()
             .unwrap();
         request
@@ -1722,4 +1728,48 @@ async fn json_case_insensitive_fields_keep_dictionary_keys_exact() {
     let room = server.registry.read().rooms["CASE"].clone();
     assert_eq!(room.inner.read().state.host_id, "host");
     assert_eq!(room.inner.read().disconnected["host"].user_id, "host");
+}
+
+#[tokio::test]
+async fn websocket_root_and_trailing_slash_aliases_handshake() {
+    // Regresión del 404 en campo: el cliente de Metrolist usa la URL literal
+    // y una personalizada "wss://host" (sin camino) hace caer el handshake
+    // en "/" — debe comportarse igual que "/ws".
+    let running = Running::start(UaPolicy::default(), "").await;
+    for path in ["/", "/ws", "/ws/"] {
+        let mut socket = running.connect_path(path, "metrolist/android").await;
+        // El protocolo es cliente-habla-primero: enviar capabilities y solo
+        // entonces esperar server_capabilities — igual que la app real.
+        let capabilities = pb::ClientCapabilities {
+            supports_protobuf: true,
+            supports_compression: false,
+            ..Default::default()
+        };
+        socket
+            .send(Message::Binary(wire::encode_envelope(
+                MSG_TYPE_CLIENT_CAPABILITIES,
+                capabilities.encode_to_vec(),
+                1,
+                false,
+            )))
+            .await
+            .unwrap();
+        let server_caps = ws_next(&mut socket).await;
+        assert_eq!(server_caps.msg_type, "server_capabilities", "{path}");
+    }
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn root_get_without_upgrade_returns_service_info_json() {
+    let running = Running::start(UaPolicy::default(), "").await;
+    let info = running.request("GET", "/", "").await;
+    assert!(info.starts_with("HTTP/1.1 200"));
+    assert!(info.contains("\"service\":\"metrolist-bridge\""));
+    assert!(info.contains("\"metrolist_ws\":\"/ws\""));
+    // Sin upgrade, la raíz no es un WebSocket: un GET normal no debe
+    // colgar esperando un 101.
+    let not_found = running.request("GET", "/nope", "").await;
+    assert!(not_found.starts_with("HTTP/1.1 404"));
+    running.stop().await;
 }
