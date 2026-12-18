@@ -1,0 +1,16 @@
+# Render blueprint: web service Docker con disco persistente.
+services:
+  - type: web
+    name: metrolist-bridge
+    runtime: docker
+    plan: starter
+    healthCheckPath: /healthz
+    disk:
+      name: metrolist-bridge-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: DATABASE_FILE
+        value: /data/metroserver.db
+      - key: PORT
+        value: 8080

@@ -9,15 +9,14 @@
 
 use crate::{
     bitchord::{
-        self, ActivityFrame, ErrorFrame, IncomingFrame, JoinRequestBody,
-        PartyWire, PongFrame, QueueFrame, QueueWire, StateFrame, TrackWire,
-        WelcomeFrame,
+        self, ActivityFrame, ErrorFrame, IncomingFrame, JoinRequestBody, MembersFrame, PartyWire,
+        PongFrame, QueueFrame, QueueWire, StateFrame, TrackWire, WelcomeFrame,
     },
     client::Client,
     codes::{is_valid_code, normalize_code},
     config::*,
     model::*,
-    server::{RoomInner, Server},
+    server::{RoomInner, Server, error, wall_ms},
     validation::sanitize_string,
     wire::{self, pb},
 };
@@ -25,7 +24,11 @@ use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::Full;
 use prost::Message;
-use std::{collections::HashMap, sync::{Arc, atomic::Ordering}};
+use std::{
+    collections::HashMap,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
 // --------------------------- Constantes BitChord ---------------------------
 
@@ -39,6 +42,30 @@ pub const BC_TOKEN_PREFIX: &str = "bitchord.token.";
 pub const BC_PLAY_LEAD_MS: i64 = 350;
 /// Límite de lectura inactiva del WS BitChord: 15 minutos, como el backend Go.
 pub const BC_IDLE_TIMEOUT_MS: u64 = 900_000;
+/// Cadencia del heartbeat `state` hacia sockets BitChord (paridad con Go).
+pub const BC_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Extensión de sala para el protocolo BitChord, en memoria (como el backend
+/// Go original): límite de miembros por sala, `hostOnlyControl` y avisos de
+/// expulsión vistos tras reconectar.
+#[derive(Clone, Debug, Default)]
+pub struct BcRoomExt {
+    pub max_members: i64,
+    pub host_only_control: bool,
+    pub autoplay_enabled: bool,
+    pub last_activity_ms: i64,
+}
+
+impl BcRoomExt {
+    pub fn for_new_room() -> Self {
+        Self {
+            max_members: BC_MAX_MEMBERS_DEFAULT,
+            host_only_control: false,
+            autoplay_enabled: false,
+            last_activity_ms: 0,
+        }
+    }
+}
 
 type Body = Full<Bytes>;
 
@@ -48,9 +75,10 @@ fn json_response(status: StatusCode, body: impl Into<Bytes>) -> Response<Body> {
         .header(header::CONTENT_TYPE, "application/json")
         .body(Full::new(body.into()))
         .unwrap();
-    response
-        .headers_mut()
-        .insert("x-content-type-options", header::HeaderValue::from_static("nosniff"));
+    response.headers_mut().insert(
+        "x-content-type-options",
+        header::HeaderValue::from_static("nosniff"),
+    );
     response
 }
 
@@ -65,9 +93,10 @@ fn text_error(status: StatusCode, message: &str) -> Response<Body> {
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .body(Full::new(Bytes::from(format!("{message}\n"))))
         .unwrap();
-    response
-        .headers_mut()
-        .insert("x-content-type-options", header::HeaderValue::from_static("nosniff"));
+    response.headers_mut().insert(
+        "x-content-type-options",
+        header::HeaderValue::from_static("nosniff"),
+    );
     response
 }
 
@@ -88,7 +117,11 @@ pub fn bc_ws_text_error(status: StatusCode, message: &str) -> Response<Body> {
 
 /// 405 con `Allow` adecuado según el método de la ruta REST de BitChord.
 pub fn bc_method_not_allowed_for(method: &Method) -> Response<Body> {
-    let allow = if *method == Method::GET { "POST" } else { "GET" };
+    let allow = if *method == Method::GET {
+        "POST"
+    } else {
+        "GET"
+    };
     let mut response = text_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
     response
         .headers_mut()
@@ -211,7 +244,10 @@ fn queue_wire(inner: &RoomInner) -> QueueWire {
     }
 }
 
-fn members_wire(inner: &RoomInner, metas: &HashMap<String, BcMemberMeta>) -> Vec<bitchord::MemberWire> {
+fn members_wire(
+    inner: &RoomInner,
+    metas: &HashMap<String, BcMemberMeta>,
+) -> Vec<bitchord::MemberWire> {
     inner
         .state
         .users
@@ -223,9 +259,7 @@ fn members_wire(inner: &RoomInner, metas: &HashMap<String, BcMemberMeta>) -> Vec
                 .unwrap_or_default(),
             user_id: u.user_id.clone(),
             display_name: u.username.clone(),
-            avatar_url: metas
-                .get(&u.user_id)
-                .and_then(|m| m.avatar_url.clone()),
+            avatar_url: metas.get(&u.user_id).and_then(|m| m.avatar_url.clone()),
             is_host: u.is_host,
             connected: u.is_connected,
             joined_at_ms: metas
@@ -248,12 +282,26 @@ fn party_wire(inner: &RoomInner, metas: &HashMap<String, BcMemberMeta>, now_ms: 
             .map(|m| m.joined_at_ms)
             .min()
             .unwrap_or(now_ms),
-        max_members: MAX_CLIENTS_PER_ROOM as i64,
-        host_only_control: false,
+        max_members: effective_max_members(inner),
+        host_only_control: inner.bc.host_only_control,
         members: members_wire(inner, metas),
         playback: playback_wire(inner, now_ms),
         queue: queue_wire(inner),
         server_ms: now_ms,
+    }
+}
+
+/// Límite de miembros efectivo: la extensión BitChord (2–10) nunca puede
+/// superar el tope global de conexiones por sala del servidor. `0` significa
+/// sala creada por Metrolist sin extensión → tope global.
+pub fn effective_max_members(inner: &RoomInner) -> i64 {
+    if inner.bc.max_members <= 0 {
+        MAX_CLIENTS_PER_ROOM as i64
+    } else {
+        inner
+            .bc
+            .max_members
+            .clamp(BC_MAX_MEMBERS_MIN, MAX_CLIENTS_PER_ROOM as i64)
     }
 }
 
@@ -283,7 +331,9 @@ impl Server {
         };
         let body = match JoinRequestBody::parse(&bytes) {
             Ok(body) => body,
-            Err(message) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_json", &message),
+            Err(message) => {
+                return json_error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_json", &message);
+            }
         };
         let Ok(display_name) = validate_join_body(&body) else {
             return json_error(
@@ -308,7 +358,7 @@ impl Server {
                     StatusCode::SERVICE_UNAVAILABLE,
                     "server_full",
                     "The party server is busy. Please try again in a few minutes.",
-                )
+                );
             }
         };
         let request = wire::encode_envelope(
@@ -355,6 +405,25 @@ impl Server {
             server.remove_client(&client_arc).await;
             return json_error(StatusCode::SERVICE_UNAVAILABLE, "server_full", &payload);
         }
+        // Fijar la extensión BitChord de la sala recién creada: límite de
+        // miembros solicitado (2–10) y hostOnlyControl=false por defecto.
+        if let Some(room) = client.room() {
+            let mut inner = room.inner.write();
+            inner.bc = BcRoomExt {
+                max_members: body
+                    .max_members
+                    .unwrap_or(BC_MAX_MEMBERS_DEFAULT)
+                    .clamp(BC_MAX_MEMBERS_MIN, BC_MAX_MEMBERS_MAX),
+                host_only_control: false,
+                autoplay_enabled: body.autoplay_enabled.unwrap_or(false),
+                last_activity_ms: self.now_ms(),
+            };
+            if let Some(autoplay) = body.autoplay_enabled {
+                // El autoplay de BitChord se refleja como intención de cola;
+                // el núcleo no lo persiste y los sockets lo reciben en `party`.
+                inner.bc.autoplay_enabled = autoplay;
+            }
+        }
         let created = reply.decode_payload::<pb::RoomCreatedPayload>().unwrap();
         let now = self.now_ms();
         let (party, you) = {
@@ -388,7 +457,10 @@ impl Server {
             );
         }
         for (id, session) in &inner.disconnected {
-            metas.insert(id.clone(), BcMemberMeta::for_user(id, session.disconnect_at.unix_ms(), None));
+            metas.insert(
+                id.clone(),
+                BcMemberMeta::for_user(id, session.disconnect_at.unix_ms(), None),
+            );
         }
         metas
     }
@@ -418,10 +490,11 @@ fn validate_join_body(body: &JoinRequestBody) -> Result<String, ()> {
     if cleaned.is_empty() || name.len() > 80 {
         return Err(());
     }
-    if let Some(avatar) = body.avatar_url.as_deref() {
-        if !(avatar.starts_with("http://") || avatar.starts_with("https://")) || avatar.len() > 1000 {
-            return Err(());
-        }
+    if let Some(avatar) = body.avatar_url.as_deref()
+        && (!(avatar.starts_with("http://") || avatar.starts_with("https://"))
+            || avatar.len() > 1000)
+    {
+        return Err(());
     }
     Ok(cleaned)
 }
@@ -438,7 +511,11 @@ impl Server {
     ) -> Response<Body> {
         let code = normalize_code(raw_code);
         if !is_valid_code(&code) {
-            return json_error(StatusCode::NOT_FOUND, "no_such_party", "No party with that code.");
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "no_such_party",
+                "No party with that code.",
+            );
         }
         let bytes = match read_body(request).await {
             Ok(bytes) => bytes,
@@ -446,7 +523,9 @@ impl Server {
         };
         let body = match JoinRequestBody::parse(&bytes) {
             Ok(body) => body,
-            Err(message) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_json", &message),
+            Err(message) => {
+                return json_error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_json", &message);
+            }
         };
         let Ok(display_name) = validate_join_body(&body) else {
             return json_error(
@@ -457,16 +536,15 @@ impl Server {
         };
         let rejoin_token = bearer_token(request.headers());
         let Some(room) = self.registry.read().rooms.get(&code).cloned() else {
-            return json_error(StatusCode::NOT_FOUND, "no_such_party", "No party with that code.");
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "no_such_party",
+                "No party with that code.",
+            );
         };
         // Rejoin con token válido de sesión desconectada → reconnect del núcleo.
         if !rejoin_token.is_empty() {
-            let session = self
-                .registry
-                .read()
-                .sessions
-                .get(&rejoin_token)
-                .cloned();
+            let session = self.registry.read().sessions.get(&rejoin_token).cloned();
             if let Some(session) = session
                 && session.room_code == code
             {
@@ -477,7 +555,7 @@ impl Server {
                             StatusCode::SERVICE_UNAVAILABLE,
                             "server_full",
                             "The party server is busy. Please try again in a few minutes.",
-                        )
+                        );
                     }
                 };
                 let request = wire::encode_envelope(
@@ -528,7 +606,7 @@ impl Server {
                     StatusCode::SERVICE_UNAVAILABLE,
                     "server_full",
                     "The party server is busy. Please try again in a few minutes.",
-                )
+                );
             }
         };
         let request = wire::encode_envelope(
@@ -549,9 +627,11 @@ impl Server {
                 .and_then(|m| m.decode_payload::<pb::ErrorPayload>().ok())
                 .map(|e| e.message)
                 .unwrap_or_else(|| "No party with that code.".into());
-            let status = match message.as_str() {
-                "Room is full" => StatusCode::CONFLICT,
-                _ => StatusCode::NOT_FOUND,
+
+            let status = if message == "Room is full" {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::NOT_FOUND
             };
             let code_out = if status == StatusCode::CONFLICT {
                 "party_full"
@@ -575,14 +655,15 @@ impl Server {
                     .get(&client.id())
                     .map(|c| (c.id(), c.username()))
             };
-            match pending {
-                Some((user_id, _)) => Some(user_id),
-                None => None,
-            }
+            pending.map(|(user_id, _)| user_id)
         };
         let Some(user_id) = approved else {
             self.remove_client(&client).await;
-            return json_error(StatusCode::NOT_FOUND, "no_such_party", "No party with that code.");
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "no_such_party",
+                "No party with that code.",
+            );
         };
         let request = wire::encode_envelope(
             MSG_TYPE_APPROVE_JOIN,
@@ -596,13 +677,22 @@ impl Server {
         };
         let Some(host_client) = host_client else {
             self.remove_client(&client).await;
-            return json_error(StatusCode::NOT_FOUND, "no_such_party", "No party with that code.");
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "no_such_party",
+                "No party with that code.",
+            );
         };
-        self.handle_message(&host_client, request, self.now_ms()).await;
+        self.handle_message(&host_client, request, self.now_ms())
+            .await;
         // El cliente debe estar ahora en la sala con su token.
         if client.room().is_none() {
             self.remove_client(&client).await;
-            return json_error(StatusCode::NOT_FOUND, "no_such_party", "No party with that code.");
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "no_such_party",
+                "No party with that code.",
+            );
         }
         let token = {
             let identity = client.identity.read();
@@ -639,10 +729,18 @@ impl Server {
         let code = normalize_code(raw_code);
         let token = bearer_token(request);
         if token.is_empty() {
-            return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "Missing bearer token.");
+            return json_error(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Missing bearer token.",
+            );
         }
         let Some(_room) = self.registry.read().rooms.get(&code).cloned() else {
-            return json_error(StatusCode::NOT_FOUND, "no_such_party", "No party with that code.");
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "no_such_party",
+                "No party with that code.",
+            );
         };
         let Some(client) = self.registry.read().active_tokens.get(&token).cloned() else {
             return json_error(
@@ -674,7 +772,11 @@ impl Server {
     pub fn bc_preview_party(&self, raw_code: &str) -> Response<Body> {
         let code = normalize_code(raw_code);
         let Some(room) = self.registry.read().rooms.get(&code).cloned() else {
-            return json_error(StatusCode::NOT_FOUND, "no_such_party", "No party with that code.");
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "no_such_party",
+                "No party with that code.",
+            );
         };
         let _now = self.now_ms();
         let inner = room.inner.read();
@@ -699,21 +801,25 @@ impl Server {
 
     /// `GET /api/parties/{code}` (con token) y `GET /api/parties/{code}/preview`
     /// (sin token): envoltorio REST del snapshot de sala.
-    pub fn bc_party_snapshot_rest(
-        &self,
-        request: &http::HeaderMap,
-        rest: &str,
-    ) -> Response<Body> {
+    pub fn bc_party_snapshot_rest(&self, request: &http::HeaderMap, rest: &str) -> Response<Body> {
         if let Some(code) = rest.strip_suffix("/preview") {
             return self.bc_preview_party(code);
         }
         let code = normalize_code(rest);
         let token = bearer_token(request);
         if token.is_empty() {
-            return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "Missing bearer token.");
+            return json_error(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Missing bearer token.",
+            );
         }
         let Some(_room) = self.registry.read().rooms.get(&code).cloned() else {
-            return json_error(StatusCode::NOT_FOUND, "no_such_party", "No party with that code.");
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "no_such_party",
+                "No party with that code.",
+            );
         };
         let Some(client) = self.registry.read().active_tokens.get(&token).cloned() else {
             return json_error(
@@ -749,7 +855,7 @@ pub(crate) async fn run_bitchord_socket(
     mut stream: tokio::net::TcpStream,
     initial: Bytes,
 ) {
-    use crate::websocket::{header_len, parse_header, unmask};
+    use crate::websocket::{parse_header, unmask};
     use bytes::Buf;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     // Purga de mensajes encolados durante la fase REST (sin framing WS):
@@ -757,12 +863,35 @@ pub(crate) async fn run_bitchord_socket(
     // join_approved), no frames entregables. El estado se pide con `sync`.
     while client.take_message().is_some() {}
     client.framed.store(true, Ordering::Relaxed);
+    // Frame de bienvenida: mismo saludo que el backend Go al abrir el WS.
+    if let Some(room) = client.room() {
+        let now = server.now_ms();
+        let (welcome, _) = {
+            let inner = room.inner.read();
+            let metas = server.bc_metas(&inner);
+            let user_id = client.id();
+            let you = members_wire(&inner, &metas)
+                .into_iter()
+                .find(|m| m.user_id == user_id)
+                .unwrap_or_default();
+            (
+                WelcomeFrame {
+                    kind: "welcome",
+                    you,
+                    party: party_wire(&inner, &metas, now),
+                    server_ms: now,
+                },
+                metas,
+            )
+        };
+        enqueue_json(&client, &welcome);
+    }
     let mut input = bytes::BytesMut::with_capacity(512);
     input.extend_from_slice(&initial);
     let mut fragments = Vec::new();
     let mut fragmented = false;
-    let mut deadline = tokio::time::Instant::now()
-        + tokio::time::Duration::from_millis(BC_IDLE_TIMEOUT_MS);
+    let mut deadline =
+        tokio::time::Instant::now() + tokio::time::Duration::from_millis(BC_IDLE_TIMEOUT_MS);
     let next_ping = tokio::time::Instant::now() + PING_INTERVAL;
     let timer = tokio::time::sleep_until(deadline.min(next_ping));
     tokio::pin!(timer);
@@ -770,16 +899,20 @@ pub(crate) async fn run_bitchord_socket(
         if client.aborted.load(Ordering::Acquire) {
             break;
         }
-        // Despachar la cola de salida (frames JSON ya serializados).
+        // Despachar la cola de salida: tramas WS ya construidas. Un socket
+        // BitChord solo habla JSON (tramas texto, opcode 0x81); cualquier
+        // trama binaria de la cola es un reply Protobuf del núcleo (echo de
+        // handle_message) y se descarta en silencio.
         loop {
             let frame = {
                 let mut queue = client.outbound.lock();
                 queue.messages.pop_front()
             };
             let Some(frame) = frame else { break };
-            let header = header_len(&frame);
-            let payload = &frame[header..];
-            let _ = crate::websocket::write_bytes(&stream, payload).await;
+            if !matches!(frame.first(), Some(0x81)) {
+                continue;
+            }
+            let _ = crate::websocket::write_bytes(&stream, &frame).await;
         }
         if client.is_closed() {
             let close = client.outbound.lock().close;
@@ -817,7 +950,11 @@ pub(crate) async fn run_bitchord_socket(
                     if h.fin {
                         deadline = tokio::time::Instant::now()
                             + tokio::time::Duration::from_millis(BC_IDLE_TIMEOUT_MS);
-                        let data = if h.opcode == 0 { fragments.as_slice() } else { payload };
+                        let data = if h.opcode == 0 {
+                            fragments.as_slice()
+                        } else {
+                            payload
+                        };
                         dispatch_json(&server, &client, data, received_at).await;
                         fragments.clear();
                     }
@@ -882,7 +1019,9 @@ pub(crate) async fn run_bitchord_socket(
 
 /// Encola un frame JSON como trama texto del WS (opcode 0x81).
 fn enqueue_json(client: &Client, frame: &impl serde::Serialize) -> bool {
-    let Ok(json) = serde_json::to_vec(frame) else { return false };
+    let Ok(json) = serde_json::to_vec(frame) else {
+        return false;
+    };
     let mut out = bytes::BytesMut::with_capacity(json.len() + 10);
     out.extend_from_slice(&[0x81, 0]);
     match json.len() {
@@ -897,7 +1036,25 @@ fn enqueue_json(client: &Client, frame: &impl serde::Serialize) -> bool {
         }
     }
     out.extend_from_slice(&json);
-    client.enqueue(out.freeze())
+    // Trama ya construida (opcode texto): se encola sin re-framing, como hace
+    // `enqueue_frame` del WS Metrolist. Antes del handshake (`framed=false`,
+    // fase REST) se descarta — el estado se pide con `sync` al conectar.
+    if !client.framed.load(Ordering::Relaxed) {
+        return true;
+    }
+    let frame = out.freeze();
+    let mut queue = client.outbound.lock();
+    if client.is_closed() {
+        return false;
+    }
+    if queue.messages.len() >= SEND_QUEUE_CAPACITY {
+        return false;
+    }
+    queue.queued_bytes += json.len();
+    queue.messages.push_back(frame);
+    drop(queue);
+    client.notify.notify_one();
+    true
 }
 
 /// Procesa un frame JSON entrante de BitChord.
@@ -963,7 +1120,9 @@ async fn handle_control(
     frame: IncomingFrame,
     received_at: i64,
 ) {
-    let Some(action) = frame.action.clone() else { return };
+    let Some(action) = frame.action.clone() else {
+        return;
+    };
     let mut payload = pb::PlaybackActionPayload {
         ..Default::default()
     };
@@ -1004,7 +1163,10 @@ async fn handle_control(
             payload.position = frame.position_ms.unwrap_or(0);
             payload.replace_queue = true;
             let queue = frame.queue.clone().unwrap_or_default();
-            payload.queue = queue.iter().map(|t| pb::TrackInfo::from(&incoming_track_info(t))).collect();
+            payload.queue = queue
+                .iter()
+                .map(|t| pb::TrackInfo::from(&incoming_track_info(t)))
+                .collect();
         }
         "setQueue" => {
             let queue = frame.queue.clone().unwrap_or_default();
@@ -1018,7 +1180,10 @@ async fn handle_control(
                 return;
             }
             payload.action = ACTION_SYNC_QUEUE.into();
-            payload.queue = queue.iter().map(|t| pb::TrackInfo::from(&incoming_track_info(t))).collect();
+            payload.queue = queue
+                .iter()
+                .map(|t| pb::TrackInfo::from(&incoming_track_info(t)))
+                .collect();
         }
         "queueAdd" => {
             let tracks = match (frame.tracks.clone(), frame.track.clone()) {
@@ -1133,7 +1298,10 @@ async fn handle_control(
                 tracks.insert(to.min(tracks.len()), track);
                 let mut action = pb::PlaybackActionPayload {
                     action: ACTION_SYNC_QUEUE.into(),
-                    queue: tracks.iter().map(|t| pb::TrackInfo::from(&t.to_info())).collect(),
+                    queue: tracks
+                        .iter()
+                        .map(|t| pb::TrackInfo::from(&t.to_info()))
+                        .collect(),
                     ..Default::default()
                 };
                 action.queue_title = inner.state.queue_title.clone();
@@ -1150,6 +1318,49 @@ async fn handle_control(
         "previous" => {
             payload.action = ACTION_SKIP_PREV.into();
         }
+        "setMaxMembers" | "roomLimits" => {
+            // Control nativo (no playback): muta la extensión BitChord de la
+            // sala en el mismo bloque de bloqueo del núcleo y difunde
+            // `members` a los sockets BitChord. `setMaxMembers` usa
+            // `maxMembers`; `roomLimits` acepta `maxMembers` y
+            // `hostOnlyControl`.
+            handle_room_limits(server, client, &action, &frame).await;
+            return;
+        }
+        "setAutoplay" => {
+            let Some(enabled) = frame.enabled else {
+                let error = ErrorFrame {
+                    kind: "error",
+                    error: "missing_enabled".into(),
+                    message: "setAutoplay requires enabled.".into(),
+                };
+                enqueue_json(client, &error);
+                return;
+            };
+            let Some(room) = client.room() else { return };
+            {
+                let mut inner = room.inner.write();
+                inner.bc.autoplay_enabled = enabled;
+            }
+            let (members, max, host_only, sockets) = bc_room_members(server, &room);
+            let frame_out = MembersFrame {
+                kind: "members",
+                members,
+                max_members: max,
+                host_only_control: host_only,
+                server_ms: server.now_ms(),
+            };
+            broadcast_json(&sockets, &frame_out);
+            return;
+        }
+        "kick" => {
+            // Expulsión nativa: el núcleo ya implementa kick_user (host) con
+            // revocación de tokens y aviso al expulsado; aquí solo se traduce
+            // el identificador de BitChord (memberId|userId) al user_id del
+            // núcleo y el resultado a frames JSON.
+            handle_kick(server, client, &frame).await;
+            return;
+        }
         _ => {
             let error = ErrorFrame {
                 kind: "error",
@@ -1163,12 +1374,8 @@ async fn handle_control(
     if frame.play_next == Some(true) {
         payload.insert_next = true;
     }
-    let request = wire::encode_envelope(
-        MSG_TYPE_PLAYBACK_ACTION,
-        payload.encode_to_vec(),
-        0,
-        false,
-    );
+    let request =
+        wire::encode_envelope(MSG_TYPE_PLAYBACK_ACTION, payload.encode_to_vec(), 0, false);
     // BitChord permite por defecto que cualquier miembro controle (equivalente
     // a hostOnlyControl=false): si el emisor no es el host del núcleo, la
     // acción se enruta a través del host de la sala para que el núcleo la
@@ -1191,6 +1398,9 @@ async fn handle_control(
     // Difunde el estado resultante a los sockets BitChord de la sala (el
     // broadcast Protobuf ya los excluye).
     broadcast_bc_state(server, client).await;
+    // Confirmación directa al emisor: garantiza un frame `state` (0x81) en
+    // su socket incluso si el broadcast no le llegó (sala sin otros BC).
+    send_direct_state(server, client).await;
     // Traslada el error de validación (si lo hay) a un frame JSON `error`.
     if let Some(raw) = client.take_message() {
         match wire::decode_request(raw.clone())
@@ -1218,6 +1428,21 @@ async fn handle_control(
 }
 
 /// Difunde un frame `state` a los miembros BitChord de la sala del cliente.
+/// Envía el estado actual de la sala al propio emisor como frame `state`.
+async fn send_direct_state(server: &Arc<Server>, client: &Arc<Client>) {
+    let Some(room) = client.room() else { return };
+    let now = server.now_ms();
+    let state = {
+        let inner = room.inner.read();
+        StateFrame {
+            kind: "state",
+            playback: playback_wire(&inner, now),
+            server_ms: now,
+        }
+    };
+    enqueue_json(client, &state);
+}
+
 async fn broadcast_bc_state(server: &Arc<Server>, client: &Arc<Client>) {
     let Some(room) = client.room() else { return };
     let now = server.now_ms();
@@ -1244,6 +1469,311 @@ async fn broadcast_bc_state(server: &Arc<Server>, client: &Arc<Client>) {
     }
 }
 
+/// Traducción de los broadcasts de membresía del núcleo (`user_joined`,
+/// `user_left`, `user_disconnected`) a frames JSON: `members` a los sockets
+/// BitChord de la sala (el núcleo emite a su lista de clientes de la sala,
+/// que aún contiene al miembro marcado; por eso `members` refleja el estado
+/// final).
+pub fn translate_membership_broadcast(clients: &[Arc<Client>], kind: &str) {
+    // Sala de la que procede el aviso: la del primer cliente de la lista.
+    let Some(room) = clients.iter().find_map(|c| c.room()) else {
+        return;
+    };
+    let _ = kind;
+    let now = wall_ms();
+    let inner = room.inner.read();
+    let metas = bc_member_metas(&inner);
+    let members = members_wire(&inner, &metas);
+    let max = effective_max_members(&inner);
+    let host_only = inner.bc.host_only_control;
+    drop(inner);
+    let sockets: Vec<Arc<Client>> = clients
+        .iter()
+        .filter(|c| c.is_bitchord() && c.room().is_some_and(|r| Arc::ptr_eq(&r, &room)))
+        .cloned()
+        .collect();
+    if sockets.is_empty() {
+        return;
+    }
+    let members_frame = MembersFrame {
+        kind: "members",
+        members,
+        max_members: max,
+        host_only_control: host_only,
+        server_ms: now,
+    };
+    broadcast_json(&sockets, &members_frame);
+}
+
+/// Versión libre de `Server::bc_metas` para puntos sin acceso a `&Server`
+/// (broadcasts del núcleo): los joined_at salen del estado de la sala.
+pub(crate) fn bc_member_metas(inner: &RoomInner) -> HashMap<String, BcMemberMeta> {
+    let mut metas = HashMap::new();
+    for client in inner.clients() {
+        let identity = client.identity.read();
+        metas.insert(
+            identity.id.clone(),
+            BcMemberMeta::for_user(&identity.id, inner.state.last_update, None),
+        );
+    }
+    for (id, session) in &inner.disconnected {
+        metas.insert(
+            id.clone(),
+            BcMemberMeta::for_user(id, session.disconnect_at.unix_ms(), None),
+        );
+    }
+    metas
+}
+
+/// Instantánea de membresía para frames `members`: (miembros, maxMembers,
+/// hostOnlyControl, sockets BitChord de la sala).
+fn bc_room_members(
+    _server: &Server,
+    room: &Arc<crate::server::Room>,
+) -> (Vec<bitchord::MemberWire>, i64, bool, Vec<Arc<Client>>) {
+    let inner = room.inner.read();
+    let metas = bc_member_metas(&inner);
+    let members = members_wire(&inner, &metas);
+    let sockets = inner
+        .clients()
+        .into_iter()
+        .filter(|c| c.is_bitchord())
+        .collect::<Vec<_>>();
+    (
+        members,
+        effective_max_members(&inner),
+        inner.bc.host_only_control,
+        sockets,
+    )
+}
+
+/// Control nativo `setMaxMembers` / `roomLimits`: muta la extensión BitChord
+/// de la sala (host) y difunde `members` a los sockets BitChord.
+async fn handle_room_limits(
+    server: &Arc<Server>,
+    client: &Arc<Client>,
+    _action: &str,
+    frame: &IncomingFrame,
+) {
+    let Some(room) = client.room() else {
+        let error = ErrorFrame {
+            kind: "error",
+            error: "not_in_party".into(),
+            message: "You are not in a party.".into(),
+        };
+        enqueue_json(client, &error);
+        return;
+    };
+    let max_members = frame.max_members;
+    let mut host_only_control = frame.host_only_control;
+    {
+        let _gate = room.sync_gate.lock().await;
+        let result = {
+            let mut inner = room.inner.write();
+            if !inner.is_host(client) {
+                Err(error("not_host", "Only the host can change room limits"))
+            } else if let Some(max_members) = max_members {
+                if !(BC_MAX_MEMBERS_MIN..=BC_MAX_MEMBERS_MAX).contains(&max_members) {
+                    Err(error(
+                        "invalid_max_members",
+                        "maxMembers must be between 2 and 10.",
+                    ))
+                } else if max_members < inner.members() as i64 {
+                    Err(error(
+                        "max_members_too_low",
+                        "maxMembers cannot be lower than the current member count.",
+                    ))
+                } else {
+                    inner.bc.max_members = max_members;
+                    if let Some(value) = host_only_control.take() {
+                        inner.bc.host_only_control = value;
+                    }
+                    inner.bc.last_activity_ms = server.now_ms();
+                    Ok(())
+                }
+            } else if let Some(value) = host_only_control.take() {
+                inner.bc.host_only_control = value;
+                inner.bc.last_activity_ms = server.now_ms();
+                Ok(())
+            } else {
+                Err(error(
+                    "missing_max_members",
+                    "setMaxMembers requires maxMembers.",
+                ))
+            }
+        };
+        if let Err(app) = result {
+            enqueue_json(
+                client,
+                &ErrorFrame {
+                    kind: "error",
+                    error: map_core_error(app.code).into(),
+                    message: app.message,
+                },
+            );
+            return;
+        }
+    }
+    let (members, max, host_only, sockets) = bc_room_members(server, &room);
+    let members_frame = MembersFrame {
+        kind: "members",
+        members,
+        max_members: max,
+        host_only_control: host_only,
+        server_ms: server.now_ms(),
+    };
+    broadcast_json(&sockets, &members_frame);
+}
+
+/// Control nativo `kick`: traduce memberId|userId → user_id del núcleo y
+/// ejecuta kick_user (revoca tokens, avisa `kicked` Protobuf al expulsado y
+/// `user_left` al resto); al expulsado BitChord se le envía `bye`.
+async fn handle_kick(server: &Arc<Server>, client: &Arc<Client>, frame: &IncomingFrame) {
+    let Some(room) = client.room() else {
+        let error = ErrorFrame {
+            kind: "error",
+            error: "not_in_party".into(),
+            message: "You are not in a party.".into(),
+        };
+        enqueue_json(client, &error);
+        return;
+    };
+    let target_id = frame
+        .member_id
+        .clone()
+        .or(frame.user_id.clone())
+        .unwrap_or_default();
+    if target_id.is_empty() {
+        let error = ErrorFrame {
+            kind: "error",
+            error: "missing_member".into(),
+            message: "Kick requires memberId or userId.".into(),
+        };
+        enqueue_json(client, &error);
+        return;
+    }
+    // memberId corto (hash del user_id) → user_id canónico del núcleo.
+    let target_id = {
+        let inner = room.inner.read();
+        if inner.clients.contains_key(&target_id) {
+            target_id
+        } else {
+            inner
+                .state
+                .users
+                .iter()
+                .find(|u| {
+                    let hash = u
+                        .user_id
+                        .bytes()
+                        .fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64));
+                    format!("{hash:016x}") == target_id
+                })
+                .map(|u| u.user_id.clone())
+                .unwrap_or(target_id)
+        }
+    };
+    let reason = frame
+        .reason
+        .clone()
+        .unwrap_or_else(|| "Kicked by the host".into());
+    let request = wire::encode_envelope(
+        MSG_TYPE_KICK_USER,
+        pb::KickUserPayload {
+            user_id: target_id,
+            reason,
+        }
+        .encode_to_vec(),
+        0,
+        false,
+    );
+    // El emisor BitChord puede no ser el host del núcleo: como en playback,
+    // la acción se enruta a través del host para que el núcleo la acepte.
+    let actor = {
+        let inner = room.inner.read();
+        if inner.is_host(client) {
+            client.clone()
+        } else {
+            inner.host.clone().unwrap_or_else(|| client.clone())
+        }
+    };
+    server
+        .handle_message(&actor, request, server.now_ms())
+        .await;
+    // bye al expulsado (si sigue conectado por WS) y members al resto.
+    if let Some(raw) = client.take_message() {
+        match wire::decode_request(raw.clone())
+            .ok()
+            .and_then(|m| (m.msg_type == MSG_TYPE_ERROR).then_some(m))
+        {
+            Some(error_reply) => {
+                if let Ok(e) = error_reply.decode_payload::<pb::ErrorPayload>() {
+                    let error = ErrorFrame {
+                        kind: "error",
+                        error: map_core_error(&e.code).into(),
+                        message: e.message,
+                    };
+                    enqueue_json(client, &error);
+                }
+            }
+            None => {
+                client.enqueue(raw);
+            }
+        }
+    }
+    let (members, max, host_only, sockets) = bc_room_members(server, &room);
+    let members_frame = MembersFrame {
+        kind: "members",
+        members,
+        max_members: max,
+        host_only_control: host_only,
+        server_ms: server.now_ms(),
+    };
+    broadcast_json(&sockets, &members_frame);
+}
+
+/// Un tick del heartbeat: difunde un frame `state` a todos los sockets
+/// BitChord de todas las salas activas (paridad con el backend Go, que
+/// reenvía el playback completo cada 5 s).
+pub fn heartbeat_once(server: &Arc<Server>) {
+    let rooms = server
+        .registry
+        .read()
+        .rooms
+        .values()
+        .cloned()
+        .collect::<Vec<_>>();
+    for room in rooms {
+        let now = server.now_ms();
+        // Copia de los sockets bajo read() sin cruza await (heartbeat_once
+        // no tiene await); el state se encola con guardas ya liberadas.
+        let Some(frame) = ({
+            let inner = room.inner.read();
+            inner
+                .clients()
+                .into_iter()
+                .any(|c| c.is_bitchord())
+                .then(|| StateFrame {
+                    kind: "state",
+                    playback: playback_wire(&inner, now),
+                    server_ms: now,
+                })
+        }) else {
+            continue;
+        };
+        let sockets = room
+            .inner
+            .read()
+            .clients()
+            .into_iter()
+            .filter(|c| c.is_bitchord())
+            .collect::<Vec<_>>();
+        for socket in sockets {
+            enqueue_json(&socket, &frame);
+        }
+    }
+}
+
 fn incoming_track_info(track: &crate::bitchord::IncomingTrack) -> TrackInfo {
     TrackInfo {
         id: track.video_id.clone(),
@@ -1265,6 +1795,11 @@ fn map_core_error(code: &str) -> &'static str {
         "no_track" => "missing_track",
         "stale_track" => "not_found",
         "queue_too_large" => "queue_full",
+        "invalid_max_members" => "invalid_max_members",
+        "max_members_too_low" => "max_members_too_low",
+        "missing_max_members" => "missing_max_members",
+        "user_not_found" => "not_found",
+        "cannot_kick_self" => "bad_request",
         _ => "unknown_action",
     }
 }
@@ -1282,7 +1817,14 @@ async fn send_control_activity(server: &Arc<Server>, client: &Arc<Client>, actio
             .find(|u| u.user_id == client.id())
             .map(|u| u.username.clone())
             .unwrap_or_default();
-        (name, inner.clients().into_iter().filter(|c| c.is_bitchord()).collect::<Vec<_>>())
+        (
+            name,
+            inner
+                .clients()
+                .into_iter()
+                .filter(|c| c.is_bitchord())
+                .collect::<Vec<_>>(),
+        )
     };
     let detail = match action {
         "play" => "Started playback",
@@ -1349,4 +1891,3 @@ pub fn welcome_frame(
         server_ms: now,
     }
 }
-

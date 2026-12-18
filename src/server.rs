@@ -43,6 +43,9 @@ pub struct RoomInner {
     pub last_host_sequence: u64,
     pub track_revision: u64,
     pub notices: BTreeMap<String, Vec<PendingNotice>>,
+    // Extensión BitChord (no persistida en redb; el backend Go original de
+    // BitChord también mantiene estos campos solo en memoria).
+    pub bc: crate::bitchord_api::BcRoomExt,
 }
 impl RoomInner {
     pub fn active(&self, client: &Arc<Client>) -> bool {

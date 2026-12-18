@@ -352,42 +352,39 @@ impl Server {
             "/api/time" => self.bc_time(),
             "/api/parties" => {
                 if request.method() != Method::POST {
-                    return Ok(crate::bitchord_api::bc_method_not_allowed_for(request.method()));
+                    return Ok(crate::bitchord_api::bc_method_not_allowed_for(
+                        request.method(),
+                    ));
                 }
                 self.clone().bc_create_party(&mut request).await
             }
             path if path.starts_with("/api/parties/") => {
                 let rest = path.trim_start_matches("/api/parties/").to_string();
-                let response = if let Some(code) = rest.strip_suffix("/join") {
-                    if request.method() != Method::POST {
-                        return Ok(crate::bitchord_api::bc_method_not_allowed_for(
-                            request.method(),
-                        ));
+                if request.method() == Method::POST {
+                    if let Some(code) = rest.strip_suffix("/join") {
+                        let code = code.to_string();
+                        self.clone().bc_join_party(&mut request, &code).await
+                    } else if let Some(code) = rest.strip_suffix("/leave") {
+                        let headers = request.headers().clone();
+                        self.bc_leave_party(&headers, code).await
+                    } else {
+                        crate::bitchord_api::bc_method_not_allowed_for(request.method())
                     }
-                    let code = code.to_string();
-                    self.clone().bc_join_party(&mut request, &code).await
-                } else if let Some(code) = rest.strip_suffix("/leave") {
-                    if request.method() != Method::POST {
-                        return Ok(crate::bitchord_api::bc_method_not_allowed_for(
-                            request.method(),
-                        ));
-                    }
-                    let headers = request.headers().clone();
-                    self.bc_leave_party(&headers, code).await
-                } else {
-                    if request.method() != Method::GET {
-                        return Ok(crate::bitchord_api::bc_method_not_allowed_for(
-                            request.method(),
-                        ));
-                    }
+                } else if request.method() == Method::GET
+                    && !rest.ends_with("/join")
+                    && !rest.ends_with("/leave")
+                {
                     let headers = request.headers().clone();
                     self.bc_party_snapshot_rest(&headers, &rest)
-                };
-                response
+                } else {
+                    crate::bitchord_api::bc_method_not_allowed_for(request.method())
+                }
             }
             path if path.starts_with("/api/parties") && path.ends_with("/preview") => {
                 if request.method() != Method::GET {
-                    return Ok(crate::bitchord_api::bc_method_not_allowed_for(request.method()));
+                    return Ok(crate::bitchord_api::bc_method_not_allowed_for(
+                        request.method(),
+                    ));
                 }
                 let code = path.trim_start_matches("/api/parties/");
                 let code = code.strip_suffix("/preview").unwrap_or(code);

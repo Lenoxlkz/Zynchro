@@ -102,10 +102,10 @@ pub struct PartyWire {
 // ------------------------- Cuerpos de petición REST -------------------------
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct JoinRequestBody {
     pub user_id: Option<String>,
     pub device_id: Option<String>,
-    #[serde(alias = "displayName", alias = "DisplayName")]
     pub display_name: Option<String>,
     pub avatar_url: Option<String>,
     pub max_members: Option<i64>,
@@ -154,7 +154,13 @@ pub struct IncomingFrame {
     #[serde(default)]
     pub max_members: Option<i64>,
     #[serde(default)]
+    pub host_only_control: Option<bool>,
+    #[serde(default)]
     pub member_id: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
     #[serde(default)]
     pub enabled: Option<bool>,
 }
@@ -297,10 +303,8 @@ mod tests {
 
     #[test]
     fn incoming_control_decodes_bitchord_shapes() {
-        let frame = incoming_frame(
-            br#"{"type":"control","action":"seek","positionMs":90000}"#,
-        )
-        .unwrap();
+        let frame =
+            incoming_frame(br#"{"type":"control","action":"seek","positionMs":90000}"#).unwrap();
         assert_eq!(frame.kind, "control");
         assert_eq!(frame.action.as_deref(), Some("seek"));
         assert_eq!(frame.position_ms, Some(90_000));

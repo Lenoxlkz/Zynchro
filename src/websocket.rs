@@ -49,7 +49,11 @@ pub(crate) struct Header {
     pub(crate) opcode: u8,
     pub(crate) fin: bool,
 }
-pub(crate) fn parse_header(data: &[u8], fragmented: bool, accumulated: usize) -> Result<Option<Header>, u16> {
+pub(crate) fn parse_header(
+    data: &[u8],
+    fragmented: bool,
+    accumulated: usize,
+) -> Result<Option<Header>, u16> {
     if data.len() < 2 {
         return Ok(None);
     }

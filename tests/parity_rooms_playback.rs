@@ -1571,7 +1571,10 @@ async fn approve_join_counts_reserved_seats_and_preserves_pending_request_at_cap
 async fn room_capacity_error_does_not_create_membership_or_token() {
     let s = server();
     let c = client(&s, "candidate", UaTier::Allow);
-    let empty = s.new_room("existing".into(), metrolist_bridge::server::RoomInner::default());
+    let empty = s.new_room(
+        "existing".into(),
+        metrolist_bridge::server::RoomInner::default(),
+    );
     for i in 0..MAX_ROOMS {
         s.registry
             .write()

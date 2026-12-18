@@ -463,6 +463,14 @@ where
 }
 
 pub fn broadcast_with(clients: &[Arc<Client>], kind: &str, encode: impl Fn(&Client) -> Bytes) {
+    // Mensajes del núcleo con homólogo JSON en BitChord: se entregan como
+    // frames `members`/`bye` a los sockets BitChord de la misma lista.
+    if kind == crate::config::MSG_TYPE_USER_JOINED
+        || kind == crate::config::MSG_TYPE_USER_LEFT
+        || kind == crate::config::MSG_TYPE_USER_DISCONNECTED
+    {
+        crate::bitchord_api::translate_membership_broadcast(clients, kind);
+    }
     let mut variants: Vec<(bool, UaTier, &str, Bytes)> = Vec::new();
     for client in clients {
         // Los sockets BitChord reciben frames JSON del adaptador, no tramas

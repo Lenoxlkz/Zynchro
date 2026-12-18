@@ -33,7 +33,10 @@ pub fn normalize_code(input: &str) -> String {
 
 /// Comprueba que un código ya normalizado es válido para ambos protocolos.
 pub fn is_valid_code(normalized: &str) -> bool {
-    normalized.len() == CODE_LENGTH && normalized.bytes().all(|b| CODE_ALPHABET.contains(b as char))
+    normalized.len() == CODE_LENGTH
+        && normalized
+            .bytes()
+            .all(|b| CODE_ALPHABET.contains(b as char))
 }
 
 /// Genera un código aleatorio de `CODE_LENGTH` caracteres del alfabeto común

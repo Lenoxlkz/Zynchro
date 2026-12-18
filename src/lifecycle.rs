@@ -671,7 +671,7 @@ impl Server {
         }
     }
     pub fn spawn_background(self: &Arc<Self>) -> Vec<tokio::task::JoinHandle<()>> {
-        [0u8, 1, 2, 3]
+        [0u8, 1, 2, 3, 4]
             .into_iter()
             .map(|worker| {
                 let server = self.clone();
@@ -680,7 +680,9 @@ impl Server {
                         0 => STATE_FLUSH_INTERVAL,
                         1 => HOST_FAILOVER_CHECK_INTERVAL,
                         2 => SESSION_CLEANUP_INTERVAL,
-                        _ => EMPTY_ROOM_CLEANUP_INTERVAL,
+                        3 => EMPTY_ROOM_CLEANUP_INTERVAL,
+                        // Heartbeat `state` cada 5 s a los sockets BitChord.
+                        _ => crate::bitchord_api::BC_HEARTBEAT_INTERVAL,
                     };
                     let start = tokio::time::Instant::now()
                         + if worker == 3 {
@@ -706,7 +708,8 @@ impl Server {
                             }
                             1 => server.failover_hosts_once(GoTime::now()).await,
                             2 => server.cleanup_expired_sessions_once(GoTime::now()).await,
-                            _ => server.cleanup_empty_rooms_once(GoTime::now()).await,
+                            3 => server.cleanup_empty_rooms_once(GoTime::now()).await,
+                            _ => crate::bitchord_api::heartbeat_once(&server),
                         }
                     }
                 })

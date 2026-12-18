@@ -208,7 +208,7 @@ impl Server {
                     "Your join request is already pending",
                 ));
             }
-            if inner.members() >= MAX_CLIENTS_PER_ROOM {
+            if inner.members() >= crate::bitchord_api::effective_max_members(&inner) as usize {
                 return Err(error("room_full", "Room is full"));
             }
             if inner.pending_joins.len() >= MAX_PENDING_JOINS {
@@ -277,7 +277,9 @@ impl Server {
                 joining.identity.write().pending = Weak::new();
                 return Err(error("user_disconnected", "User has disconnected"));
             }
-            if inner.members() >= MAX_CLIENTS_PER_ROOM {
+            // Límite efectivo: la extensión BitChord (2–10) prima sobre el
+            // tope global cuando la sala se creó por el protocolo REST.
+            if inner.members() >= crate::bitchord_api::effective_max_members(&inner) as usize {
                 return Err(error("room_full", "Room is full"));
             }
             let username = {

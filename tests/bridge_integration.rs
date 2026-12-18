@@ -10,7 +10,6 @@
 //!    une con el mismo código y ambos reciben las mismas transiciones
 //!    (setTrack/play/pause/seek) en su formato nativo.
 
-use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use metrolist_bridge::{
     client::Client,
@@ -292,16 +291,13 @@ async fn ws_bitchord_auth_bearer_and_clock_ping() {
     let (status, body) = running
         .request("GET", &format!("/ws/parties/{code}"), "", None)
         .await;
-    assert!(
-        status == 400 || status == 401,
-        "{status} {body}"
-    );
+    assert!(status == 400 || status == 401, "{status} {body}");
     assert!(body.contains("missing token") || body.contains("Bad Request"));
 
     // Token inválido sobre sala conocida → bad token.
-    let headers = format!("Authorization: Bearer wrongtoken\r\n");
+    let headers = "Authorization: Bearer wrongtoken\r\n";
     let (status, body) = running
-        .request("GET", &format!("/ws/parties/{code}"), &headers, None)
+        .request("GET", &format!("/ws/parties/{code}"), headers, None)
         .await;
     assert!(status == 400 || status == 401, "{status} {body}");
 
@@ -332,7 +328,6 @@ async fn ws_bitchord_auth_bearer_and_clock_ping() {
 #[tokio::test]
 async fn shared_room_protobuf_host_and_json_guest_sync_playback() {
     let running = Running::start().await;
-    let server = running.server.clone();
 
     // --- Host Metrolist (Protobuf) sobre /ws ---
     let mut request = format!("ws://{}/ws", running.address)
@@ -395,9 +390,8 @@ async fn shared_room_protobuf_host_and_json_guest_sync_playback() {
     let bob_token = joined["token"].as_str().unwrap().to_string();
 
     // El host Metrolist recibe el join_request del huésped BitChord y lo aprueba.
-    let join_request: pb::JoinRequestPayload = ws_next(&mut host_socket).await.decode_payload().unwrap();
-    let join_user_id = join_request.user_id.clone();
-
+    let join_request: pb::JoinRequestPayload =
+        ws_next(&mut host_socket).await.decode_payload().unwrap();
     assert_eq!(join_request.username, "Bob");
     host_socket
         .send(Message::Binary(wire::encode_envelope(
@@ -412,7 +406,8 @@ async fn shared_room_protobuf_host_and_json_guest_sync_playback() {
         .await
         .unwrap();
     // user_joined llega al host.
-    let user_joined: pb::UserJoinedPayload = ws_next(&mut host_socket).await.decode_payload().unwrap();
+    let user_joined: pb::UserJoinedPayload =
+        ws_next(&mut host_socket).await.decode_payload().unwrap();
     assert_eq!(user_joined.username, "Bob");
 
     // --- El host Protobuf cambia de pista y pulsa play ---
@@ -471,9 +466,10 @@ async fn shared_room_protobuf_host_and_json_guest_sync_playback() {
     let mut request = format!("ws://{}/ws/parties/{}", running.address, code)
         .into_client_request()
         .unwrap();
-    request
-        .headers_mut()
-        .insert("authorization", format!("Bearer {bob_token}").parse().unwrap());
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {bob_token}").parse().unwrap(),
+    );
     let stream = TcpStream::connect(running.address).await.unwrap();
     stream.set_nodelay(true).unwrap();
     let (mut bc_socket, _resp) = client_async(request, stream).await.unwrap();
@@ -508,7 +504,8 @@ async fn shared_room_protobuf_host_and_json_guest_sync_playback() {
         ))
         .await
         .unwrap();
-    let pause: pb::PlaybackActionPayload = ws_next(&mut host_socket).await.decode_payload().unwrap();
+    let pause: pb::PlaybackActionPayload =
+        ws_next(&mut host_socket).await.decode_payload().unwrap();
     assert_eq!(pause.action, ACTION_PAUSE);
     assert_eq!(pause.position, 90_000);
 
@@ -546,7 +543,9 @@ async fn json_controls_error_frames_and_queue_ops() {
 
     // seek sin posición → error JSON missing_position.
     bc_socket
-        .send(Message::Text(r#"{"type":"control","action":"seek"}"#.into()))
+        .send(Message::Text(
+            r#"{"type":"control","action":"seek"}"#.into(),
+        ))
         .await
         .unwrap();
     let error = ws_text_of(&mut bc_socket, "error").await;
@@ -678,7 +677,10 @@ async fn internal_clients_share_room_state_across_adapters() {
 
     // El estado canónico sirve a ambos adaptadores.
     let state = room.inner.read().state.clone();
-    assert_eq!(state.current_track().map(|t| t.id().to_string()), Some("video1".into()));
+    assert_eq!(
+        state.current_track().map(|t| t.id().to_string()),
+        Some("video1".into())
+    );
     assert!(state.is_playing);
     assert_eq!(state.position, 10_000);
 }
