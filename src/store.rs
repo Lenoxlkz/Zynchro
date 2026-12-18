@@ -123,7 +123,15 @@ impl Store {
     pub fn open_with_legacy_file(path: &Path, legacy_file: &Path) -> Result<Self, StoreError> {
         let path = path.to_path_buf();
         let legacy_file = legacy_file.to_path_buf();
-        Self::start(move || Ok((open_database(&path)?, Some(legacy_file))))
+        Self::start(move || {
+            // Un disco recién montado (p. ej. /data en Render) puede llegar sin
+            // el directorio del path: créalo para no morir en el arranque con
+            // "No such file or directory" y entrar en crash-loop.
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(error)?;
+            }
+            Ok((open_database(&path)?, Some(legacy_file)))
+        })
     }
 
     pub fn open_in_memory() -> Self {

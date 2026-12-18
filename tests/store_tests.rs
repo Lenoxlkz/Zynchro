@@ -93,11 +93,17 @@ fn creates_and_reopens_files_with_private_permissions() {
 }
 
 #[test]
-fn missing_parent_is_not_created() {
+fn missing_parent_is_created_for_durable_disks() {
+    // Un disco recién montado (p. ej. /data en Render) puede llegar sin el
+    // directorio del path: crearlo evita morir en el arranque con
+    // "No such file or directory" (crash-loop tras un redeploy).
     let dir = TestDir::new();
     let path = dir.path("missing/state.db");
-    assert!(Store::open(&path).is_err());
-    assert!(!dir.path("missing").exists());
+    Store::open(&path)
+        .expect("open with missing parent")
+        .close()
+        .unwrap();
+    assert!(dir.path("missing").exists());
 }
 
 #[test]
