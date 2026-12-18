@@ -415,7 +415,6 @@ impl Server {
             }
             path if path.starts_with("/ws/parties/") => {
                 let raw_code = path.trim_start_matches("/ws/parties/");
-                let code = crate::codes::normalize_code(raw_code);
                 let token = crate::bitchord_api::socket_token(request.headers());
                 if token.is_empty() {
                     return Ok(crate::bitchord_api::bc_ws_text_error(
@@ -423,12 +422,25 @@ impl Server {
                         "missing token",
                     ));
                 }
-                if !crate::codes::is_valid_code(&code) {
+                // Alias de 6 (o canónico de 8) → sala viva por prefijo único.
+                let code = {
+                    let registry = self.registry.read();
+                    let normalized = crate::codes::normalize_code(raw_code);
+                    if !crate::codes::is_valid_code(&normalized) {
+                        None
+                    } else {
+                        crate::codes::resolve_alias(
+                            &normalized,
+                            registry.rooms.keys().map(String::as_str),
+                        )
+                    }
+                };
+                let Some(code) = code else {
                     return Ok(crate::bitchord_api::bc_ws_text_error(
                         StatusCode::NOT_FOUND,
                         "no such party",
                     ));
-                }
+                };
                 // El subprotocolo solo se refleja si el cliente lo ofreció
                 // (un 101 con protocolo no solicitado rompe clientes estrictos).
                 let offered_protocols = request
@@ -457,7 +469,13 @@ impl Server {
                 if let Err(status) = validate_upgrade(&request) {
                     return Ok(upgrade_error(status));
                 }
-                // Validar token y sala ANTES del upgrade.
+                // Validar token y sala ANTES del upgrade. Un token de sesión
+                // DESCONECTADA (gracia de 15 min) también es válido aquí: el
+                // cliente BitChord reintenta el WS con el token viejo y solo
+                // un frame JSON `error`/`bye` lo saca de "Reconectando…", así
+                // que el upgrade se acepta y el `reconnect` del núcleo se
+                // completa tras el 101 (como el WS de Metrolist). Un token
+                // desconocido se rechaza con 401 pre-upgrade como antes.
                 let member = {
                     let registry = self.registry.read();
                     registry
@@ -466,33 +484,30 @@ impl Server {
                         .cloned()
                         .filter(|c| c.room().is_some_and(|r| r.code == code))
                 };
+                let mut session_reconnect: Option<crate::model::Session> = None;
                 if member.is_none() {
-                    let registry = self.registry.read();
-                    let known_party = registry.rooms.contains_key(&code);
-                    let valid_session = registry
-                        .sessions
-                        .get(&token)
-                        .is_some_and(|s| s.room_code == code);
-                    drop(registry);
+                    let known_party = self.registry.read().rooms.contains_key(&code);
                     if !known_party {
                         return Ok(crate::bitchord_api::bc_ws_text_error(
                             StatusCode::NOT_FOUND,
                             "no such party",
                         ));
                     }
-                    if !valid_session {
-                        return Ok(crate::bitchord_api::bc_ws_text_error(
-                            StatusCode::UNAUTHORIZED,
-                            "bad token",
-                        ));
+                    // Sesión desconectada dentro de la gracia: upgrade + reconnect.
+                    let session = {
+                        let registry = self.registry.read();
+                        registry.sessions.get(&token).cloned()
+                    };
+                    match session {
+                        Some(s) if s.room_code == code => session_reconnect = Some(s),
+                        _ => {
+                            return Ok(crate::bitchord_api::bc_ws_text_error(
+                                StatusCode::UNAUTHORIZED,
+                                "bad token",
+                            ));
+                        }
                     }
                 }
-                let Some(member) = member else {
-                    return Ok(crate::bitchord_api::bc_ws_text_error(
-                        StatusCode::UNAUTHORIZED,
-                        "bad token",
-                    ));
-                };
                 let key = request.headers().get(header::SEC_WEBSOCKET_KEY).unwrap();
                 let accept = derive_accept_key(key.as_bytes());
                 let ua = request
@@ -500,35 +515,69 @@ impl Server {
                     .get(header::USER_AGENT)
                     .map(|h| String::from_utf8_lossy(h.as_bytes()).into_owned())
                     .unwrap_or_default();
-                let upgrade = hyper::upgrade::on(&mut request);
-                let server = self.clone();
-                tokio::spawn(async move {
-                    let _reservation = reservation;
-                    let Ok(upgraded) = upgrade.await else {
-                        return;
+                // Ruta de reconexión por sesión desconectada: el núcleo fabrica
+                // el cliente a partir de la sesión y completa el `reconnect`
+                // tras el 101. El bucle JSON resultante es el mismo que el de
+                // un socket vivo (`run_bitchord_socket`).
+                if let Some(session) = session_reconnect {
+                    let upgrade = hyper::upgrade::on(&mut request);
+                    let server = self.clone();
+                    tokio::spawn(async move {
+                        let _reservation = reservation;
+                        let Ok(upgraded) = upgrade.await else {
+                            return;
+                        };
+                        let Ok(parts) = upgraded.downcast::<TokioIo<HttpIo>>() else {
+                            return;
+                        };
+                        let stream = parts.io.into_inner().stream;
+                        let _ = server.store.record_user_agent_async(&ua).await;
+                        crate::bitchord_api::bc_reconnect_socket(
+                            server,
+                            session,
+                            token,
+                            stream,
+                            parts.read_buf,
+                        )
+                        .await;
+                    });
+                } else {
+                    let Some(member) = member else {
+                        return Ok(crate::bitchord_api::bc_ws_text_error(
+                            StatusCode::UNAUTHORIZED,
+                            "bad token",
+                        ));
                     };
-                    let Ok(parts) = upgraded.downcast::<TokioIo<HttpIo>>() else {
-                        return;
-                    };
-                    let mut stream = parts.io.into_inner().stream;
-                    let _ = server.store.record_user_agent_async(&ua).await;
-                    if member.is_closed() {
-                        let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
-                        return;
-                    }
-                    // Marca el cliente como adaptador BitChord para que el
-                    // broadcast del núcleo le envíe frames JSON y no Protobuf.
-                    member.mark_bitchord();
-                    // Sesión reconectada: el bucle JSON del socket puentea al
-                    // núcleo (que ya conoce al miembro por su token).
-                    crate::bitchord_api::run_bitchord_socket(
-                        server.clone(),
-                        member,
-                        stream,
-                        parts.read_buf,
-                    )
-                    .await;
-                });
+                    let upgrade = hyper::upgrade::on(&mut request);
+                    let server = self.clone();
+                    tokio::spawn(async move {
+                        let _reservation = reservation;
+                        let Ok(upgraded) = upgrade.await else {
+                            return;
+                        };
+                        let Ok(parts) = upgraded.downcast::<TokioIo<HttpIo>>() else {
+                            return;
+                        };
+                        let mut stream = parts.io.into_inner().stream;
+                        let _ = server.store.record_user_agent_async(&ua).await;
+                        if member.is_closed() {
+                            let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
+                            return;
+                        }
+                        // Marca el cliente como adaptador BitChord para que el
+                        // broadcast del núcleo le envíe frames JSON y no Protobuf.
+                        member.mark_bitchord();
+                        // Sesión reconectada: el bucle JSON del socket puentea al
+                        // núcleo (que ya conoce al miembro por su token).
+                        crate::bitchord_api::run_bitchord_socket(
+                            server.clone(),
+                            member,
+                            stream,
+                            parts.read_buf,
+                        )
+                        .await;
+                    });
+                }
                 upgraded.store(true, Ordering::Release);
                 let mut response = Response::builder()
                     .status(StatusCode::SWITCHING_PROTOCOLS)

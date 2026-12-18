@@ -13,7 +13,7 @@ use crate::{
         PongFrame, QueueFrame, QueueWire, StateFrame, TrackWire, WelcomeFrame,
     },
     client::Client,
-    codes::{is_valid_code, normalize_code},
+    codes::{alias_of, is_valid_code, normalize_code, resolve_alias},
     config::*,
     model::*,
     server::{RoomInner, Server, error, wall_ms},
@@ -276,7 +276,10 @@ fn members_wire(
 
 fn party_wire(inner: &RoomInner, metas: &HashMap<String, BcMemberMeta>, now_ms: i64) -> PartyWire {
     PartyWire {
-        code: inner.state.room_code.clone(),
+        // BitChord exige ver 6 caracteres en `party.code` (su UI los
+        // muestra tal cual); el canónico completo viaja en `fullCode`.
+        code: alias_of(&inner.state.room_code).to_string(),
+        full_code: inner.state.room_code.clone(),
         created_at_ms: metas
             .values()
             .map(|m| m.joined_at_ms)
@@ -306,6 +309,22 @@ pub fn effective_max_members(inner: &RoomInner) -> i64 {
 }
 
 // ------------------------------ REST endpoints ------------------------------
+
+/// Resuelve un código de entrada BitChord (alias de 6 o canónico de 8) a la
+/// sala viva: normaliza, valida y desambigua el prefijo entre las salas
+/// registradas. `None` ⇒ 404 `no_such_party` / 401 según el flujo.
+fn resolve_room(
+    registry: &crate::server::Registry,
+    raw_code: &str,
+) -> Option<(String, std::sync::Arc<crate::server::Room>)> {
+    let normalized = normalize_code(raw_code);
+    if !is_valid_code(&normalized) {
+        return None;
+    }
+    let canonical = resolve_alias(&normalized, registry.rooms.keys().map(String::as_str))?;
+    let room = registry.rooms.get(&canonical).cloned()?;
+    Some((canonical, room))
+}
 
 impl Server {
     /// `GET /healthz` → `{"ok":true,"serverMs":<ms>}`
@@ -439,7 +458,10 @@ impl Server {
             )
         };
         let body = serde_json::json!({
-            "code": created.room_code,
+            // El código público de BitChord es el alias de 6: es el que la app
+            // persiste (KEY_CODE) y con el que redacta la URL del WS; el
+            // canónico de 8 va dentro de `party.fullCode`.
+            "code": alias_of(&created.room_code),
             "token": created.session_token,
             "you": you,
             "party": party,
@@ -509,14 +531,20 @@ impl Server {
         request: &mut Request<hyper::body::Incoming>,
         raw_code: &str,
     ) -> Response<Body> {
-        let code = normalize_code(raw_code);
-        if !is_valid_code(&code) {
-            return json_error(
-                StatusCode::NOT_FOUND,
-                "no_such_party",
-                "No party with that code.",
-            );
-        }
+        // Alias de 6 (o canónico de 8) → sala viva por prefijo único.
+        let (code, room) = {
+            let registry = self.registry.read();
+            match resolve_room(&registry, raw_code) {
+                Some(resolved) => resolved,
+                None => {
+                    return json_error(
+                        StatusCode::NOT_FOUND,
+                        "no_such_party",
+                        "No party with that code.",
+                    );
+                }
+            }
+        };
         let bytes = match read_body(request).await {
             Ok(bytes) => bytes,
             Err(response) => return response,
@@ -535,13 +563,6 @@ impl Server {
             );
         };
         let rejoin_token = bearer_token(request.headers());
-        let Some(room) = self.registry.read().rooms.get(&code).cloned() else {
-            return json_error(
-                StatusCode::NOT_FOUND,
-                "no_such_party",
-                "No party with that code.",
-            );
-        };
         // Rejoin con token válido de sesión desconectada → reconnect del núcleo.
         if !rejoin_token.is_empty() {
             let session = self.registry.read().sessions.get(&rejoin_token).cloned();
@@ -587,7 +608,8 @@ impl Server {
                         identity.token.clone()
                     };
                     let body = serde_json::json!({
-                        "code": code,
+                        // Cara pública BitChord: alias de 6 (ver bc_create_party).
+                        "code": alias_of(&code),
                         "token": user_token,
                         "you": you,
                         "party": party,
@@ -712,7 +734,8 @@ impl Server {
             )
         };
         let body = serde_json::json!({
-            "code": code,
+            // Cara pública BitChord: alias de 6 (ver bc_create_party).
+            "code": alias_of(&code),
             "token": token,
             "you": you,
             "party": party,
@@ -726,7 +749,20 @@ impl Server {
         request: &http::HeaderMap,
         raw_code: &str,
     ) -> Response<Body> {
-        let code = normalize_code(raw_code);
+        let code = {
+            // Alias de 6 (o canónico de 8) → sala viva por prefijo único.
+            let registry = self.registry.read();
+            match resolve_room(&registry, raw_code) {
+                Some((code, _)) => code,
+                None => {
+                    return json_error(
+                        StatusCode::NOT_FOUND,
+                        "no_such_party",
+                        "No party with that code.",
+                    );
+                }
+            }
+        };
         let token = bearer_token(request);
         if token.is_empty() {
             return json_error(
@@ -735,13 +771,6 @@ impl Server {
                 "Missing bearer token.",
             );
         }
-        let Some(_room) = self.registry.read().rooms.get(&code).cloned() else {
-            return json_error(
-                StatusCode::NOT_FOUND,
-                "no_such_party",
-                "No party with that code.",
-            );
-        };
         let Some(client) = self.registry.read().active_tokens.get(&token).cloned() else {
             return json_error(
                 StatusCode::UNAUTHORIZED,
@@ -769,21 +798,30 @@ impl Server {
     }
 
     /// `GET /api/parties/{code}/preview` — vista pública de la sala (sin auth).
+    /// Expone el **código completo de 8** en `fullCode` para que un usuario
+    /// de Metrolist pueda unirse a una sala creada desde BitChord (BitChord
+    /// parsea con `ignoreUnknownKeys` y no se ve afectado).
     pub fn bc_preview_party(&self, raw_code: &str) -> Response<Body> {
-        let code = normalize_code(raw_code);
-        let Some(room) = self.registry.read().rooms.get(&code).cloned() else {
-            return json_error(
-                StatusCode::NOT_FOUND,
-                "no_such_party",
-                "No party with that code.",
-            );
+        let (code, room) = {
+            let registry = self.registry.read();
+            match resolve_room(&registry, raw_code) {
+                Some(resolved) => resolved,
+                None => {
+                    return json_error(
+                        StatusCode::NOT_FOUND,
+                        "no_such_party",
+                        "No party with that code.",
+                    );
+                }
+            }
         };
         let _now = self.now_ms();
         let inner = room.inner.read();
         let metas = self.bc_metas(&inner);
         let members = members_wire(&inner, &metas);
         let body = serde_json::json!({
-            "code": code,
+            "code": alias_of(&code),
+            "fullCode": code,
             "hostName": inner
                 .state
                 .users
@@ -805,7 +843,20 @@ impl Server {
         if let Some(code) = rest.strip_suffix("/preview") {
             return self.bc_preview_party(code);
         }
-        let code = normalize_code(rest);
+        // Alias de 6 (o canónico de 8) → sala viva por prefijo único.
+        let (code, room) = {
+            let registry = self.registry.read();
+            match resolve_room(&registry, rest) {
+                Some(resolved) => resolved,
+                None => {
+                    return json_error(
+                        StatusCode::NOT_FOUND,
+                        "no_such_party",
+                        "No party with that code.",
+                    );
+                }
+            }
+        };
         let token = bearer_token(request);
         if token.is_empty() {
             return json_error(
@@ -814,13 +865,6 @@ impl Server {
                 "Missing bearer token.",
             );
         }
-        let Some(_room) = self.registry.read().rooms.get(&code).cloned() else {
-            return json_error(
-                StatusCode::NOT_FOUND,
-                "no_such_party",
-                "No party with that code.",
-            );
-        };
         let Some(client) = self.registry.read().active_tokens.get(&token).cloned() else {
             return json_error(
                 StatusCode::UNAUTHORIZED,
@@ -836,7 +880,7 @@ impl Server {
             );
         }
         let now = self.now_ms();
-        let inner = _room.inner.read();
+        let inner = room.inner.read();
         let metas = self.bc_metas(&inner);
         let party = party_wire(&inner, &metas, now);
         json_response(StatusCode::OK, serde_json::to_vec(&party).unwrap())
@@ -844,6 +888,61 @@ impl Server {
 }
 
 // ------------------------------ WS JSON loop ---------------------------------
+
+/// Reconexión de un socket BitChord con token de sesión desconectada: el
+/// cliente reintenta el WS con el token viejo (su única salida de
+/// "Reconectando…" es un frame JSON `error`/`bye`, así que un 401 HTTP
+/// pre-upgrade lo dejaría girando para siempre). Se fabrica el cliente REST,
+/// se completa el `reconnect` del núcleo — que restaura `user_id`, rol de
+/// host y estado — y se entra al bucle JSON normal con su `welcome`.
+pub(crate) async fn bc_reconnect_socket(
+    server: Arc<Server>,
+    session: Session,
+    token: String,
+    mut stream: tokio::net::TcpStream,
+    initial: Bytes,
+) {
+    // La sesión solo es reclamable una vez; si otra reconexión ganó la
+    // carrera, el núcleo rechazará y este socket se cierra limpio.
+    let Some(client) = server.bc_client_for_rest(&session.username, None) else {
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
+        return;
+    };
+    let request = wire::encode_envelope(
+        MSG_TYPE_RECONNECT,
+        pb::ReconnectPayload {
+            session_token: token,
+        }
+        .encode_to_vec(),
+        0,
+        false,
+    );
+    server
+        .handle_message(&client, request, server.now_ms())
+        .await;
+    if client.room().is_none() {
+        // Sesión expirada o revocada: frame `error` + close para que el
+        // cliente abandone el bucle (única señal que entiende) y limpieza.
+        client.mark_bitchord();
+        let error = serde_json::json!({
+            "type": "error",
+            "error": "bad_token",
+            "message": "This device is no longer a member of that party.",
+        });
+        if let Ok(payload) = serde_json::to_vec(&error) {
+            let _ = crate::websocket::write_text_frame(&mut stream, &payload).await;
+        }
+        let _ = tokio::time::timeout(
+            WRITE_TIMEOUT,
+            tokio::io::AsyncWriteExt::shutdown(&mut stream),
+        )
+        .await;
+        server.remove_client(&client).await;
+        return;
+    }
+    client.mark_bitchord();
+    run_bitchord_socket(server, client, stream, initial).await;
+}
 
 /// Bucle del WebSocket BitChord. Reutiliza el lector de frames del WS de
 /// Metrolist (`websocket::run` no sirve porque es binario+protobuf): se

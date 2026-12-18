@@ -1,7 +1,7 @@
 # metrolist-bridge
 
 [![CI](https://github.com/Lenoxlkz/metrolist-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/Lenoxlkz/metrolist-bridge/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/tests-178%20passed-brightgreen)](#test-suite)
+[![Tests](https://img.shields.io/badge/tests-184%20passed-brightgreen)](#test-suite)
 [![Rust](https://img.shields.io/badge/rust-1.100-orange)](./rust-toolchain.toml)
 [![Deploy](https://img.shields.io/badge/deploy-Docker%20%7C%20Render%20%7C%20Railway%20%7C%20VPS-informational)](#deployment-render--railway--vps)
 
@@ -49,11 +49,17 @@ the original WebSocket/Protobuf+gzip protocol.
   Native BitChord controls (`setMaxMembers`, `roomLimits`, `setAutoplay`,
   `kick`) mutate the room extension directly under the same lock discipline
   as the core.
-- **Unified room codes**: 6 characters from
-  `1234567890QWERTYUPASDFGHJKZXCVBNM` (no `O`, `I`, `L`); BitChord's
-  normalization (uppercase + `O/I/L→0/1`) applies at every entry point of
-  both protocols, so a room created in Metrolist opens in BitChord and vice
-  versa.
+- **Per-app room codes, one canonical room**: Metrolist requires exactly 8
+  alphanumeric characters to join; BitChord requires exactly 6. The bridge
+  generates **canonical 8-char codes** (same alphabet, no `O/I/L`) and
+  exposes to BitChord the **6-char alias = first 6 chars of the canonical** —
+  exactly what BitChord's own 6-cell input keeps when someone types an
+  8-char Metrolist code. BitChord's normalization (uppercase + `O/I/L→0/1`)
+  applies at every entry point; a 6-char input resolves to the live room by
+  unique prefix, and room creation rejects candidates whose 6-char alias
+  collides with a live room. `GET /api/parties/{code}/preview` and every
+  `party` payload expose the full canonical code as `fullCode` so a
+  Metrolist user can join a room created from BitChord.
 - **Unified sessions/tokens**: BitChord Bearer tokens are the core's session
   tokens; they persist in `redb` with the rest of the state and work for both
   reconnect (Metrolist) and rejoin (BitChord).
@@ -78,7 +84,7 @@ the original WebSocket/Protobuf+gzip protocol.
 
 ## Test suite
 
-`cargo test` — **178 tests, all green** (suite snapshot):
+`cargo test` — **184 tests, all green** (suite snapshot):
 
 | Suite | Tests | Covers |
 | --- | --- | --- |
@@ -87,7 +93,7 @@ the original WebSocket/Protobuf+gzip protocol.
 | `parity_rooms_playback` | 29 | room/playback semantics parity |
 | `parity_lifecycle_sync` | 29 | reconnects, failover, cleanup, code formats |
 | `server_smoke` | 24 | end-to-end Metrolist WS flows incl. `/`, `/ws/` handshake aliases |
-| `bridge_integration` | 5 | REST lifecycle, auth, shared-room sync both ways |
+| `bridge_integration` | 8 | REST lifecycle, auth, shared-room sync both ways, 6↔8 code alias, stale-token WS reconnect |
 | `bitchord_native_controls` | 5 | welcome, setMaxMembers/roomLimits, kick, autoplay |
 | in-crate unit tests | 29 | codes, wire, models |
 
@@ -188,11 +194,18 @@ JSON listing both protocols' endpoints.
 ## Beta-status notes
 
 **Field-tested on real devices** over a public deployment: stable, fluid
-connections from both Metrolist (protobuf WS) and BitChord (REST + JSON WS)
-into shared rooms on a single instance, with the root-alias fix verified
-against the shipped app sources (the client connects to the URL literally;
-a path-less URL used to fail the handshake with a 404). Remaining beta
-checklist: reconnect after airplane-mode (Metrolist), rejoin with a stale
+connections from both apps into shared rooms on a single instance, with the
+root-alias fix verified against the shipped app sources. Two critical
+findings from that field testing are now fixed and covered by tests:
+(1) the room-code length mismatch — Metrolist joins with exactly 8 chars,
+BitChord with exactly 6 — solved with canonical 8-char codes plus the
+6-char prefix alias (see Architecture); (2) BitChord's reconnect loop
+retried the WebSocket forever with the old bearer token while the bridge
+answered 401 *before* the upgrade — the client only exits "Reconnecting…"
+on a JSON `error`/`bye` frame — so the WS upgrade now accepts a session
+token inside the 15-minute grace window and completes the core `reconnect`
+(welcome frame included), or sends `error bad_token` and closes when the
+session really is gone. Remaining beta checklist: reconnect after airplane-mode (Metrolist), rejoin with a stale
 token (BitChord), shared-room playback drift over a few minutes, and host
 failover. Tuning knobs live in `src/config.rs` (timeouts, limits) and the
 heartbeat interval in `src/bitchord_api.rs` (`BC_HEARTBEAT_INTERVAL`, 5 s,
@@ -202,10 +215,11 @@ matching the Go backend).
 
 | File | Change |
 | --- | --- |
-| `src/codes.rs` | **new** — shared code alphabet/length/normalization |
+| `src/codes.rs` | **new** — canonical 8-char codes + 6-char BitChord alias (prefix resolve), normalization |
 | `src/bitchord.rs` | **new** — JSON wire models (exact BitChord camelCase) |
 | `src/bitchord_api.rs` | **new** — REST endpoints, WS JSON loop, native controls, heartbeat, membership translation |
 | `src/http.rs` | new routes (`/healthz`, `/api/*`, `/ws/parties/*`), root `/` + `/ws/` WebSocket aliases, service-info JSON, conditional subprotocol echo |
+| `src/bitchord_api.rs` (reconnect) | WS upgrade accepts stale session tokens within the 15-min grace and completes the core `reconnect`; JSON `error bad_token` + close when expired |
 | `src/server.rs` | `RoomInner.bc` extension; `generate_room_code()` delegates to `codes` |
 | `src/rooms.rs` | unified code normalization on join; effective member limit |
 | `src/client.rs` | `is_bitchord` flag + JSON translation hook in `broadcast_with` |
@@ -240,9 +254,16 @@ al original WebSocket/Protobuf+gzip.
   nativo de cada socket. Controles nativos BitChord (`setMaxMembers`,
   `roomLimits`, `setAutoplay`, `kick`) mutan la extensión de sala con la
   misma disciplina de bloqueo del núcleo.
-- **Códigos de sala unificados**: 6 caracteres del alfabeto sin `O/I/L`,
-  normalización BitChord en todos los puntos de entrada (una sala creada en
-  Metrolist se abre en BitChord y viceversa).
+- **Un código canónico por sala, una cara por app**: Metrolist exige
+  exactamente 8 caracteres alfanuméricos para unirse; BitChord exactamente
+  6. El puente genera **códigos canónicos de 8** y publica a BitChord el
+  **alias de 6 = primeros 6 caracteres** — justo lo que conserva el input
+  de 6 celdas de BitChord al teclear un código de 8 de Metrolist. La
+  normalización BitChord (mayúsculas + `O/I/L→0/1`) aplica en todos los
+  puntos de entrada; un alias de 6 resuelve la sala viva por prefijo único
+  y la creación rechaza candidatos con alias repetido. El preview y todo
+  payload `party` exponen el canónico completo como `fullCode` para que un
+  usuario de Metrolist entre a una sala creada desde BitChord.
 - **Sesiones unificadas**: los tokens Bearer de BitChord son los tokens de
   sesión del núcleo, persistidos en `redb` (válidos para reconnect y rejoin).
 - **Heartbeat `state` cada 5 s** a los sockets BitChord (paridad con el
@@ -250,7 +271,7 @@ al original WebSocket/Protobuf+gzip.
 
 ## Suite de pruebas
 
-`cargo test` — **178 tests en verde**: 42 de persistencia, 15 de códec,
+`cargo test` — **184 tests en verde**: 42 de persistencia, 15 de códec,
 29+29 de paridad de salas/ciclo de vida, 24 de humo end-to-end Metrolist
 (incluye el handshake por `/`, `/ws/` y `/ws`), 5 de integración híbrida
 (REST+auth+sala compartida) y 5 de controles nativos BitChord. La CI de
@@ -279,11 +300,18 @@ Clientes: ver **Configuración de clientes** al final — Metrolist usa
 ## Estado beta
 
 **Probado en campo con dispositivos reales** sobre un despliegue público:
-conexiones estables y fluidas desde Metrolist (WS protobuf) y BitChord
-(REST + WS JSON) en salas compartidas sobre una misma instancia, con el fix
-del alias de raíz verificado contra las fuentes de la app publicada (el
-cliente conecta a la URL literal; una URL sin camino fallaba el handshake
-con 404). Pendiente del programa beta: reconexión tras modo avión, rejoin
+conexiones estables y fluidas desde ambas apps en salas compartidas sobre
+una misma instancia. Dos hallazgos críticos de esas pruebas ya están
+corregidos y cubiertos por tests: (1) la incompatibilidad de longitud de
+código — Metrolist entra con 8 caracteres exactos, BitChord con 6 —
+resuelta con canónico de 8 + alias de 6 por prefijo (ver Arquitectura);
+(2) el bucle de reconexión de BitChord reintentaba el WebSocket para
+siempre con el token viejo mientras el puente contestaba 401 *antes* del
+upgrade — el cliente solo sale de «Reconectando…» con un frame JSON
+`error`/`bye` — así que el upgrade ahora acepta un token de sesión dentro
+de la gracia de 15 min y completa el `reconnect` del núcleo (con
+`welcome`), o envía `error bad_token` y cierra si la sesión ya murió.
+Pendiente del programa beta: reconexión tras modo avión, rejoin
 con token caducado, deriva de reproducción en salas compartidas largas y
 failover de host. Los puntos de ajuste están en `src/config.rs`
 (límites y timeouts) y en `BC_HEARTBEAT_INTERVAL` (5 s, paridad con Go).

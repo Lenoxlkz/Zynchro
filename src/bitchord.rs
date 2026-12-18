@@ -90,6 +90,12 @@ pub struct MemberWire {
 #[serde(rename_all = "camelCase")]
 pub struct PartyWire {
     pub code: String,
+    /// Código canónico completo (8): la cara pública es el alias de 6 de
+    /// `code`; `fullCode` permite a un cliente Metrolist leer el código real
+    /// de una sala creada desde BitChord (el cliente BitChord ignora claves
+    /// desconocidas).
+    #[serde(rename = "fullCode")]
+    pub full_code: String,
     pub created_at_ms: i64,
     pub max_members: i64,
     pub host_only_control: bool,

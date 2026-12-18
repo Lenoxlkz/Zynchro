@@ -1,17 +1,27 @@
-//! Normalización de códigos de sala compartida Metrolist ↔ BitChord.
+//! Códigos de sala compartida Metrolist ↔ BitChord: un código canónico por
+//! sala, dos caras públicas según el protocolo de entrada.
 //!
-//! BitChord normaliza códigos: mayúsculas, descarta todo lo que no sea
-//! alfanumérico, y asigna las letras ambiguas a dígitos (`O→0`, `I→1`, `L→1`).
-//! Metrolist solo fuerza mayúsculas. El puente aplica la regla más laxa
-//! (BitChord) en todos los puntos de entrada de ambos protocolos, de modo que
-//! una sala creada desde Metrolist pueda abrirse desde BitChord y viceversa.
+//! Metrolist valida `^[A-Za-z0-9]{8}$` en el cliente (8 celdas al unirse) y
+//! BitChord `CODE_LENGTH = 6` (el input trunca a 6 y `doJoinOnServer` rechaza
+//! cualquier otra longitud). El código lo genera el servidor en ambos, así
+//! que el puente genera **8 caracteres canónicos** y publica a BitChord el
+//! **alias de 6 = primeros 6 caracteres**. El propio input de BitChord ya
+//! trunca a 6 un código de 8 mecanografiado, de modo que el prefijo es
+//! exactamente lo que le llega al servidor cuando alguien comparte el código
+//! Metrolist a mano.
+//!
+//! BitChord normaliza (`O→0`, `I/L→1`, mayúsculas); Metrolist solo fuerza
+//! mayúsculas. Ambos alfabetos excluyen las letras ambiguas. La resolución de
+//! un alias de 6 exige prefijo único entre las salas vivas; la creación de
+//! salas rechaza candidatos cuyo alias de 6 choque con una sala viva.
 
 /// Alfabeto de generación común: 31 caracteres, sin `O`, `I`, `L` y sin
 /// caracteres ambiguos al margen de mayúsculas/dígitos.
 pub const CODE_ALPHABET: &str = "1234567890QWERTYUPASDFGHJKZXCVBNM";
-/// Longitud de código de BitChord; el puente genera siempre esta longitud para
-/// compatibilidad bidireccional.
-pub const CODE_LENGTH: usize = 6;
+/// Longitud canónica (la que exige el cliente Metrolist al unirse).
+pub const CODE_LENGTH: usize = 8;
+/// Longitud del alias BitChord (la que exige su input y `doJoinOnServer`).
+pub const ALIAS_LENGTH: usize = 6;
 
 /// Normaliza un código de sala con la regla BitChord (la más laxa):
 /// mayúsculas, se descartan los caracteres no alfanuméricos y `O/I/L` se
@@ -31,12 +41,50 @@ pub fn normalize_code(input: &str) -> String {
     out
 }
 
-/// Comprueba que un código ya normalizado es válido para ambos protocolos.
+/// Comprueba que un código ya normalizado es válido como canónico (8) o como
+/// alias BitChord (6): alfabeto común y longitud admitida por algún cliente.
 pub fn is_valid_code(normalized: &str) -> bool {
-    normalized.len() == CODE_LENGTH
+    (normalized.len() == CODE_LENGTH || normalized.len() == ALIAS_LENGTH)
         && normalized
             .bytes()
             .all(|b| CODE_ALPHABET.contains(b as char))
+}
+
+/// Alias BitChord de un código canónico: sus primeros `ALIAS_LENGTH`
+/// caracteres (el input de BitChord ya trunca a 6, así que comparte el
+/// mismo recorte).
+pub fn alias_of(code: &str) -> &str {
+    &code[..code.len().min(ALIAS_LENGTH)]
+}
+
+/// Resuelve una entrada normalizada de BitChord (alias de 6) al código
+/// canónico de la sala viva: prefijo único entre las salas registradas. Una
+/// entrada de 8 se acepta tal cual (ya es canónica). Las salas persistidas
+/// por versiones anteriores con código de 6 se aceptan como canónicas.
+pub fn resolve_alias<'a>(input: &str, registered: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut exact = None;
+    let mut prefix: Option<String> = None;
+    let mut prefix_count = 0usize;
+    for code in registered {
+        if code == input {
+            exact = Some(code.to_string());
+            break;
+        }
+        if input.len() == ALIAS_LENGTH && code.starts_with(input) {
+            prefix = Some(code.to_string());
+            prefix_count += 1;
+        }
+    }
+    if exact.is_some() {
+        return exact;
+    }
+    if input.len() == CODE_LENGTH {
+        return Some(input.to_string());
+    }
+    match prefix_count {
+        1 => prefix,
+        _ => None,
+    }
 }
 
 /// Genera un código aleatorio de `CODE_LENGTH` caracteres del alfabeto común
@@ -79,6 +127,51 @@ mod tests {
             let code = generate_code();
             assert!(is_valid_code(&code), "{code}");
             assert!(!code.contains(['O', 'I', 'L']));
+            assert_eq!(code.len(), CODE_LENGTH);
         }
+    }
+
+    #[test]
+    fn alias_de_canonico_es_prefijo_de_seis() {
+        let code = "QW7GHK42";
+        assert_eq!(alias_of(code), "QW7GHK");
+        // Un código más corto (no debería existir) no se corta en exceso.
+        assert_eq!(alias_of("QW7G"), "QW7G");
+    }
+
+    #[test]
+    fn valida_canonico_de_ocho_y_alias_de_seis() {
+        assert!(is_valid_code("QW7GHK42"));
+        assert!(is_valid_code("QW7GHK"));
+        assert!(!is_valid_code("QW7GH"));
+        assert!(!is_valid_code("QW7GHK421"));
+        // Letras ambiguas fuera del alfabeto común.
+        assert!(!is_valid_code("O12345"));
+    }
+
+    #[test]
+    fn resuelve_alias_de_seis_por_prefijo_unico() {
+        // Alias de 6 → prefijo único.
+        assert_eq!(
+            resolve_alias("QW7GHK", ["QW7GHK42", "ZXCVBN90"].into_iter()).as_deref(),
+            Some("QW7GHK42")
+        );
+        // Canónico de 8 directo.
+        assert_eq!(
+            resolve_alias("ZXCVBN90", ["QW7GHK42", "ZXCVBN90"].into_iter()).as_deref(),
+            Some("ZXCVBN90")
+        );
+        // Sin sala viva con ese prefijo: no resuelve.
+        assert_eq!(resolve_alias("QW7GHK", std::iter::empty()), None);
+        // Dos salas con el mismo prefijo de 6: ambiguo.
+        assert_eq!(
+            resolve_alias("QW7GHK", ["QW7GHK42", "QW7GHK99"].into_iter()),
+            None
+        );
+        // Sala persistida con código de 6 (versión anterior): exacta.
+        assert_eq!(
+            resolve_alias("QW7GHK", ["QW7GHK"].into_iter()).as_deref(),
+            Some("QW7GHK")
+        );
     }
 }

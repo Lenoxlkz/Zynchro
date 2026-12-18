@@ -1196,10 +1196,10 @@ fn generated_room_codes_ids_and_tokens_match_go_formats_and_do_not_repeat() {
     let mut ids = std::collections::HashSet::new();
     let mut tokens = std::collections::HashSet::new();
     for _ in 0..100 {
-        // Puente unificado Metrolist+BitChord: 6 caracteres del alfabeto
-        // compartido sin O/I/L (ver docs/technical-proposal.md §3.4).
+        // Puente unificado: canónico de 8 (Metrolist exige 8; BitChord usa
+        // el alias de 6 = prefijo). Ver docs/technical-proposal.md §3.4.
         let code = metrolist_bridge::server::generate_room_code();
-        assert_eq!(code.len(), 6);
+        assert_eq!(code.len(), 8);
         assert!(code.bytes().all(|b| b.is_ascii_alphanumeric()));
         assert!(!code.contains(['O', 'I', 'L']));
         for prefix in ["user", "sug"] {

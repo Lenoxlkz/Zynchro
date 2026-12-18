@@ -207,7 +207,7 @@ async fn rest_healthz_time_and_party_lifecycle() {
     let created: serde_json::Value = serde_json::from_str(&body).unwrap();
     let code = created["code"].as_str().unwrap().to_string();
     let token = created["token"].as_str().unwrap().to_string();
-    assert_eq!(code.len(), 6);
+    assert_eq!(code.len(), 6); // alias BitChord de un canónico de 8
     assert!(!code.contains(['O', 'I', 'L']));
     assert!(!token.is_empty());
     assert_eq!(created["party"]["members"].as_array().unwrap().len(), 1);
@@ -371,7 +371,7 @@ async fn shared_room_protobuf_host_and_json_guest_sync_playback() {
         .unwrap();
     let created: pb::RoomCreatedPayload = ws_next(&mut host_socket).await.decode_payload().unwrap();
     let code = created.room_code;
-    assert_eq!(code.len(), 6);
+    assert_eq!(code.len(), 8); // canónico Metrolist
 
     // --- Guest BitChord por REST (mismo código, sin ambigüedad O/I/L) ---
     let join_body = r#"{"userId":"u2","deviceId":"d2","displayName":"Bob"}"#;
@@ -683,4 +683,147 @@ async fn internal_clients_share_room_state_across_adapters() {
     );
     assert!(state.is_playing);
     assert_eq!(state.position, 10_000);
+}
+
+// ------------------------- Alias 6 / canónico 8 + reconexión -----------------
+
+/// Una sala creada por BitChord (REST) expone alias de 6 en `code`,
+/// canónico completo en `fullCode`/preview, y un Metrolist entra con el
+/// canónico de 8 a esa misma sala.
+#[tokio::test]
+async fn canonical_eight_with_six_alias_shared_across_apps() {
+    let running = Running::start().await;
+    let create_body = r#"{"userId":"u1","deviceId":"d1","displayName":"Alice"}"#;
+    let (status, body) = running
+        .request(
+            "POST",
+            "/api/parties",
+            "Content-Type: application/json\r\n",
+            Some(create_body),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let alias = created["code"].as_str().unwrap().to_string();
+    let full: String = created["party"]["fullCode"].as_str().unwrap().to_string();
+    assert_eq!(alias.len(), 6);
+    assert_eq!(full.len(), 8);
+    assert!(full.starts_with(&alias));
+
+    // Preview público: `fullCode` visible para usuarios de Metrolist.
+    let (status, body) = running
+        .request("GET", &format!("/api/parties/{alias}/preview"), "", None)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let preview: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(preview["fullCode"].as_str().unwrap(), full);
+
+    // Unirse con el alias de 6 (lo que teclea BitChord) y con el canónico
+    // de 8 (lo que teclea Metrolist en sus 8 celdas tras leer fullCode).
+    for code in [&alias, &full] {
+        let join_body = r#"{"userId":"g1","deviceId":"g1d","displayName":"Guest"}"#;
+        let (status, body) = running
+            .request(
+                "POST",
+                &format!("/api/parties/{code}/join"),
+                "Content-Type: application/json\r\n",
+                Some(join_body),
+            )
+            .await;
+        assert_eq!(status, 200, "{body} {code}");
+    }
+    running.stop().await;
+}
+
+/// El WS de BitChord acepta el upgrade con el **alias de 6** en la URL.
+#[tokio::test]
+async fn ws_accepts_six_char_alias_path() {
+    let running = Running::start().await;
+    let create_body = r#"{"userId":"u1","deviceId":"d1","displayName":"Alice"}"#;
+    let (status, body) = running
+        .request(
+            "POST",
+            "/api/parties",
+            "Content-Type: application/json\r\n",
+            Some(create_body),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let alias = created["code"].as_str().unwrap().to_string();
+    let token = created["token"].as_str().unwrap().to_string();
+
+    let mut request = format!("ws://{}/ws/parties/{alias}", running.address)
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let stream = tokio::net::TcpStream::connect(running.address)
+        .await
+        .unwrap();
+    let (mut socket, _) = tokio_tungstenite::client_async(request, stream)
+        .await
+        .unwrap();
+    let welcome = ws_next_text(&mut socket).await;
+    assert_eq!(welcome["type"], "welcome");
+    assert_eq!(welcome["party"]["code"].as_str().unwrap(), alias);
+    running.stop().await;
+}
+
+/// Reconexión BitChord: tras caer el socket, el reintento con el token viejo
+/// debe completar el upgrade (no un 401 pre-upgrade) y recibir `welcome` de
+/// la sesión revivida — la cura del "Reconectando…" eterno.
+#[tokio::test]
+async fn ws_reconnect_with_stale_session_token_upgrades_and_welcomes() {
+    let running = Running::start().await;
+    let create_body = r#"{"userId":"u1","deviceId":"d1","displayName":"Alice"}"#;
+    let (status, body) = running
+        .request(
+            "POST",
+            "/api/parties",
+            "Content-Type: application/json\r\n",
+            Some(create_body),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let alias = created["code"].as_str().unwrap().to_string();
+    let token = created["token"].as_str().unwrap().to_string();
+
+    // Conexión viva y caída del socket (sin /leave: sesión desconectada).
+    let mut request = format!("ws://{}/ws/parties/{alias}", running.address)
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let stream = tokio::net::TcpStream::connect(running.address)
+        .await
+        .unwrap();
+    let (mut socket, _) = tokio_tungstenite::client_async(request, stream)
+        .await
+        .unwrap();
+    let welcome = ws_next_text(&mut socket).await;
+    assert_eq!(welcome["type"], "welcome");
+    drop(socket);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Reintento con el mismo token: 101 + welcome (no 401 colgante).
+    let mut request = format!("ws://{}/ws/parties/{alias}", running.address)
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let stream = tokio::net::TcpStream::connect(running.address)
+        .await
+        .unwrap();
+    let (mut socket, _) = tokio_tungstenite::client_async(request, stream)
+        .await
+        .unwrap();
+    let welcome = ws_next_text(&mut socket).await;
+    assert_eq!(welcome["type"], "welcome");
+    assert_eq!(welcome["party"]["code"].as_str().unwrap(), alias);
+    running.stop().await;
 }

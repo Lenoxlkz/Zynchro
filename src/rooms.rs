@@ -53,7 +53,15 @@ impl Server {
         let mut code = None;
         for _ in 0..MAX_ROOM_CODE_ATTEMPTS {
             let candidate = generate_room_code();
-            if !self.registry.read().rooms.contains_key(&candidate) {
+            // El alias BitChord (prefijo de 6) debe identificar una sola sala
+            // viva: si otra sala comparte prefijo, el código se descarta.
+            let alias_taken = self
+                .registry
+                .read()
+                .rooms
+                .keys()
+                .any(|live| live.starts_with(crate::codes::alias_of(&candidate)));
+            if !alias_taken && !self.registry.read().rooms.contains_key(&candidate) {
                 code = Some(candidate);
                 break;
             }

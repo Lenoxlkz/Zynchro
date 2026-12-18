@@ -42,6 +42,37 @@ pub(crate) fn frame(payload: &[u8]) -> Bytes {
     out.freeze()
 }
 
+/// Escribe un frame **texto** (opcode 0x81) sin máscara — como los que envía
+/// el bucle JSON de BitChord — y hace flush del stream.
+pub(crate) async fn write_text_frame(
+    stream: &mut tokio::net::TcpStream,
+    payload: &[u8],
+) -> io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let frame = frame_text(payload);
+    stream.write_all(&frame).await?;
+    stream.flush().await
+}
+
+/// Construye un frame texto WS (opcode 0x81, sin máscara, servidor→cliente).
+pub(crate) fn frame_text(payload: &[u8]) -> Bytes {
+    let mut out = BytesMut::with_capacity(payload.len() + 10);
+    out.extend_from_slice(&[0x81, 0]);
+    match payload.len() {
+        0..=125 => out[1] = payload.len() as u8,
+        126..=65535 => {
+            out[1] = 126;
+            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        _ => {
+            out[1] = 127;
+            out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+    }
+    out.extend_from_slice(payload);
+    out.freeze()
+}
+
 #[derive(Debug)]
 pub(crate) struct Header {
     pub(crate) size: usize,

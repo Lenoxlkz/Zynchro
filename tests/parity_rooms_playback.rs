@@ -244,8 +244,8 @@ async fn room_validation_affiliation_and_pending_error_precedence() {
     .await;
     error(&host, "invalid_username", "Username is invalid");
     let created = create(&s, &host).await;
-    // Puente unificado: códigos de 6 caracteres (alfabeto sin O/I/L).
-    assert_eq!(created.room_code.len(), 6);
+    // Puente unificado: canónico de 8 (BitChord entra por el alias de 6).
+    assert_eq!(created.room_code.len(), 8);
     assert_eq!(created.session_token.len(), SESSION_TOKEN_BYTES * 2);
     let room = host.room().unwrap();
     assert_eq!(room.inner.read().state.volume, 1.0);
