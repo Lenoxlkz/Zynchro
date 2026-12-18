@@ -142,10 +142,14 @@ docker run -p 8080:8080 -v mb-data:/data metrolist-bridge
 ## Deploy troubleshooting
 
 - **`error[E0463]: can't find crate for core / std`** during the Docker
-  build: the `rust:1.100` image ships **without** the musl target. The
-  repo's `Dockerfile` already runs `rustup target add
-  x86_64-unknown-linux-musl` and installs `musl-tools` (plus `protobuf-compiler`
-  for prost) in the builder stage — if you deploy a fork, keep those lines.
+  build: two stacked causes. (1) The `rust:1.100` image ships **without**
+  the musl target. (2) `rustup target add` must run **after** `COPY . .`:
+  the repo pins toolchain `1.100.0` exactly (`rust-toolchain.toml`), so
+  rustup auto-installs that toolchain when the source lands — without the
+  musl target unless it was added to *that* toolchain. The repo's
+  `Dockerfile` does both (installs `musl-tools` + `protobuf-compiler`, then
+  `rustup target add x86_64-unknown-linux-musl` after the copy, right before
+  the build).
 - **Container reported unhealthy on Render**: the health check uses
   `http://127.0.0.1:${PORT}/healthz` with the runtime `PORT` injected by the
   platform; a port hardcoded to 8080 goes stale when Render assigns a

@@ -1,15 +1,17 @@
 # Multi-stage: compila estático con musl y empaqueta un contenedor mínimo.
 FROM rust:1.100 AS builder
 WORKDIR /build
-# protoc para prost-build (metroproto) y target musl + enlazador: la imagen
-# rust:1.100 NO incluye el target x86_64-unknown-linux-musl por defecto
-# (fallo E0463 "can't find crate for core" sin este paso).
+# protoc para prost-build (metroproto) y musl-tools (enlazador musl-gcc).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends protobuf-compiler musl-tools \
-    && rm -rf /var/lib/apt/lists/* \
-    && rustup target add x86_64-unknown-linux-musl
+    && rm -rf /var/lib/apt/lists/*
 COPY . .
-RUN cargo build --release --target x86_64-unknown-linux-musl
+# rust-toolchain.toml fija la toolchain exacta "1.100.0": el target musl hay
+# que añadirlo DESPUÉS del COPY, sobre esa toolchain. Si se añade antes, el
+# target cae en la toolchain default de la imagen y rustup luego auto-instala
+# la 1.100.0 del proyecto sin él (error E0463 "can't find crate for core").
+RUN rustup target add x86_64-unknown-linux-musl \
+    && cargo build --release --target x86_64-unknown-linux-musl
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/* \
