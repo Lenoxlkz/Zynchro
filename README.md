@@ -1,7 +1,7 @@
 # metrolist-bridge
 
 [![CI](https://github.com/Lenoxlkz/metrolist-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/Lenoxlkz/metrolist-bridge/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/tests-176%20passed-brightgreen)](#test-suite)
+[![Tests](https://img.shields.io/badge/tests-178%20passed-brightgreen)](#test-suite)
 [![Rust](https://img.shields.io/badge/rust-1.100-orange)](./rust-toolchain.toml)
 [![Deploy](https://img.shields.io/badge/deploy-Docker%20%7C%20Render%20%7C%20Railway%20%7C%20VPS-informational)](#deployment-render--railway--vps)
 
@@ -35,7 +35,8 @@ the original WebSocket/Protobuf+gzip protocol.
 - **Protocol-agnostic core**: `Server` / `Room` / `RoomState` from metroserver
   remain the single source of truth per room.
 - **Two adapters over the same core**:
-  - **Metrolist**: `/ws`, binary Protobuf (`metroproto`) with gzip envelopes.
+  - **Metrolist**: `/ws` (also `/ws/` and a root `/` upgrade alias), binary
+    Protobuf (`metroproto`) with gzip envelopes.
   - **BitChord**: REST (`/healthz`, `/api/time`, `POST /api/parties`,
     `/join`, `/leave`, `GET /api/parties/{code}` with Bearer, `/preview`) and
     `GET /ws/parties/{code}` authenticated via `Authorization: Bearer <token>`
@@ -71,12 +72,13 @@ the original WebSocket/Protobuf+gzip protocol.
 | `GET /api/parties/{code}` | full party snapshot (Bearer member) |
 | `GET /api/parties/{code}/preview` | public preview (no auth) |
 | `GET /ws/parties/{code}` | BitChord JSON WebSocket (Bearer or subprotocol) |
-| `GET /ws` | Metrolist Protobuf+gzip WebSocket |
+| `GET /ws` | Metrolist Protobuf+gzip WebSocket (also served on `/ws/` and `/`) |
+| `GET /` | service-info JSON for browsers; root WebSocket alias above |
 | `GET /health`, `GET /uas` | metroserver originals (liveness, UA stats with admin token) |
 
 ## Test suite
 
-`cargo test` — **176 tests, all green** (suite snapshot):
+`cargo test` — **178 tests, all green** (suite snapshot):
 
 | Suite | Tests | Covers |
 | --- | --- | --- |
@@ -84,7 +86,7 @@ the original WebSocket/Protobuf+gzip protocol.
 | `parity_protocol` | 15 | wire codec parity (gzip envelopes, protobuf fields) |
 | `parity_rooms_playback` | 29 | room/playback semantics parity |
 | `parity_lifecycle_sync` | 29 | reconnects, failover, cleanup, code formats |
-| `server_smoke` | 22 | end-to-end Metrolist WS flows |
+| `server_smoke` | 24 | end-to-end Metrolist WS flows incl. `/`, `/ws/` handshake aliases |
 | `bridge_integration` | 5 | REST lifecycle, auth, shared-room sync both ways |
 | `bitchord_native_controls` | 5 | welcome, setMaxMembers/roomLimits, kick, autoplay |
 | in-crate unit tests | 29 | codes, wire, models |
@@ -161,22 +163,40 @@ docker run -p 8080:8080 -v mb-data:/data metrolist-bridge
 
 ## Client setup
 
-- **Metrolist** → server URL: `http://<host>:<port>` (or the HTTPS domain in
-  front of it). The app connects to the URL **literally** — it does not append
-  any path. Both `wss://host` and `wss://host/ws` work: the bridge serves the
-  protobuf WebSocket on `/ws`, `/ws/` and `/` (root, when the request is a
-  WebSocket upgrade).
-- **BitChord** → server URL: same `http://<host>:<port>`. The app expects
-  `/healthz`, `/api/*`, and `/ws/parties/*` — all served by this instance.
+Each app expects the server URL in its own scheme — set it in the app's
+"custom server" setting exactly as follows:
+
+- **Metrolist** → server URL must start with **`wss://`** when pointing at a
+  public server (Render, Railway or a VPS behind HTTPS); use `ws://` only on
+  a local network.
+  Example: `wss://your-server.onrender.com`
+  The app takes the URL **literally** — it does not append any path, and its
+  URL policy only accepts `wss://` for public hosts. Both `wss://host` and
+  `wss://host/ws` work: the bridge serves the protobuf WebSocket on `/ws`,
+  `/ws/` and `/` (root, when the request is a WebSocket upgrade). A URL
+  without `wss://` is rejected by the app itself (and a plain `ws://` URL to
+  an HTTPS host fails the handshake).
+- **BitChord** → the server URL is simply the one Render, Railway or the
+  VPS assigns you.
+  Example: `https://your-server.onrender.com`
+  The app builds its own paths (`/healthz`, `/api/*`, `/ws/parties/*`) from
+  that base — all served by this instance.
+
+Quick check in a browser: `https://<your-server>/` returns a service-info
+JSON listing both protocols' endpoints.
 
 ## Beta-status notes
 
-Field-verified against both clients' sources; the beta program should
-validate on real devices: reconnect after airplane-mode (Metrolist), rejoin
-with a stale token (BitChord), shared-room playback drift over a few
-minutes, and host failover. Tuning knobs live in `src/config.rs` (timeouts,
-limits) and the heartbeat interval in `src/bitchord_api.rs`
-(`BC_HEARTBEAT_INTERVAL`, 5 s, matching the Go backend).
+**Field-tested on real devices** over a public deployment: stable, fluid
+connections from both Metrolist (protobuf WS) and BitChord (REST + JSON WS)
+into shared rooms on a single instance, with the root-alias fix verified
+against the shipped app sources (the client connects to the URL literally;
+a path-less URL used to fail the handshake with a 404). Remaining beta
+checklist: reconnect after airplane-mode (Metrolist), rejoin with a stale
+token (BitChord), shared-room playback drift over a few minutes, and host
+failover. Tuning knobs live in `src/config.rs` (timeouts, limits) and the
+heartbeat interval in `src/bitchord_api.rs` (`BC_HEARTBEAT_INTERVAL`, 5 s,
+matching the Go backend).
 
 ## Fork changelog vs. metroserver
 
@@ -185,7 +205,7 @@ limits) and the heartbeat interval in `src/bitchord_api.rs`
 | `src/codes.rs` | **new** — shared code alphabet/length/normalization |
 | `src/bitchord.rs` | **new** — JSON wire models (exact BitChord camelCase) |
 | `src/bitchord_api.rs` | **new** — REST endpoints, WS JSON loop, native controls, heartbeat, membership translation |
-| `src/http.rs` | new routes (`/healthz`, `/api/*`, `/ws/parties/*`), conditional subprotocol echo |
+| `src/http.rs` | new routes (`/healthz`, `/api/*`, `/ws/parties/*`), root `/` + `/ws/` WebSocket aliases, service-info JSON, conditional subprotocol echo |
 | `src/server.rs` | `RoomInner.bc` extension; `generate_room_code()` delegates to `codes` |
 | `src/rooms.rs` | unified code normalization on join; effective member limit |
 | `src/client.rs` | `is_bitchord` flag + JSON translation hook in `broadcast_with` |
@@ -213,7 +233,8 @@ al original WebSocket/Protobuf+gzip.
 
 - **Un listener TCP** (hyper 1.x + despachador manual de metroserver) con
   **dos adaptadores** sobre el mismo núcleo de salas (`Server`/`Room`/
-  `RoomState`): Metrolist (binario Protobuf+gzip en `/ws`) y BitChord
+  `RoomState`): Metrolist (binario Protobuf+gzip en `/ws`, con alias en
+  `/ws/` y `/` para URLs sin camino) y BitChord
   (REST + WS JSON en `/ws/parties/{code}` con `Authorization: Bearer`).
 - **Traducción bidireccional**: cada mutación se difunde en el formato
   nativo de cada socket. Controles nativos BitChord (`setMaxMembers`,
@@ -229,11 +250,12 @@ al original WebSocket/Protobuf+gzip.
 
 ## Suite de pruebas
 
-`cargo test` — **176 tests en verde**: 42 de persistencia, 15 de códec,
-29+29 de paridad de salas/ciclo de vida, 22 de humo end-to-end Metrolist,
-5 de integración híbrida (REST+auth+sala compartida) y 5 de controles
-nativos BitChord. La CI de GitHub Actions ejecuta `fmt --check`, `clippy`
-(cero avisos) y la suite completa en cada push.
+`cargo test` — **178 tests en verde**: 42 de persistencia, 15 de códec,
+29+29 de paridad de salas/ciclo de vida, 24 de humo end-to-end Metrolist
+(incluye el handshake por `/`, `/ws/` y `/ws`), 5 de integración híbrida
+(REST+auth+sala compartida) y 5 de controles nativos BitChord. La CI de
+GitHub Actions ejecuta `fmt --check`, `clippy` (cero avisos) y la suite
+completa en cada push.
 
 ## Ejecución y despliegue
 
@@ -251,27 +273,57 @@ docker build -t metrolist-bridge . && docker run -p 8080:8080 -v mb-data:/data m
   en `/data` y la misma variable `DATABASE_FILE`.
 - **VPS**: binario musl + `deploy/vps/metrolist-bridge.service` (systemd).
 
-Clientes: **Metrolist** → URL `http://<host>:<port>`; **BitChord** → la
-misma URL (consume `/healthz`, `/api/*` y `/ws/parties/*` de esta instancia).
+Clientes: ver **Configuración de clientes** al final — Metrolist usa
+`wss://<servidor>` y BitChord `https://<servidor>`.
 
 ## Estado beta
 
-Validado a nivel de campo contra el código de ambos clientes; el programa
-beta debe confirmar en dispositivos reales: reconexión tras modo avión,
-rejoin con token caducado, deriva de reproducción en salas compartidas
-largas y failover de host. Los puntos de ajuste están en `src/config.rs`
+**Probado en campo con dispositivos reales** sobre un despliegue público:
+conexiones estables y fluidas desde Metrolist (WS protobuf) y BitChord
+(REST + WS JSON) en salas compartidas sobre una misma instancia, con el fix
+del alias de raíz verificado contra las fuentes de la app publicada (el
+cliente conecta a la URL literal; una URL sin camino fallaba el handshake
+con 404). Pendiente del programa beta: reconexión tras modo avión, rejoin
+con token caducado, deriva de reproducción en salas compartidas largas y
+failover de host. Los puntos de ajuste están en `src/config.rs`
 (límites y timeouts) y en `BC_HEARTBEAT_INTERVAL` (5 s, paridad con Go).
 
 ## Cambios del fork frente a metroserver
 
 `src/codes.rs`, `src/bitchord.rs`, `src/bitchord_api.rs` (nuevos: códigos
 compartidos, modelos JSON y adaptador REST+WS con controles nativos y
-heartbeat); rutas nuevas en `src/http.rs`; `RoomInner.bc` + códigos
+heartbeat); rutas nuevas en `src/http.rs` — incluido el **alias de raíz `/`
+para el WebSocket de Metrolist** (la app usa la URL literal y una URL sin
+camino hacía fallar el handshake con 404; `/` y `/ws/` ahora comparten
+handler con `/ws`) y el JSON de info en `GET /`; `RoomInner.bc` + códigos
 unificados en `server.rs`/`rooms.rs`; flag `is_bitchord` + gancho de
 traducción en `client.rs`; quinto worker de heartbeat en `lifecycle.rs`;
 suites de tests híbridos nuevas; `Dockerfile`, `railway.json`, unidad
 systemd y CI de GitHub Actions. El detalle completo está arriba en la tabla
 en inglés y en `docs/technical-proposal.md` (decisiones + tabla de mapeo
 Protobuf↔JSON).
+
+## Configuración de clientes
+
+Cada app espera la URL del servidor con su propio esquema — ponla en el
+ajuste "servidor personalizado" de cada app exactamente así:
+
+- **Metrolist** → la URL del servidor debe empezar con **`wss://`** al
+  apuntar a un servidor público (Render, Railway o un VPS con HTTPS);
+  `ws://` solo para red local.
+  Ejemplo: `wss://tu-servidor.onrender.com`
+  La app usa la URL **literal** — no añade ningún camino, y su política de
+  URLs solo acepta `wss://` para hosts públicos. Funcionan igual
+  `wss://host` y `wss://host/ws`: el bridge sirve el WebSocket protobuf en
+  `/ws`, `/ws/` y `/` (raíz, cuando la petición es un upgrade WebSocket).
+  Una URL sin `wss://` la rechaza la propia app.
+- **BitChord** → la URL del servidor se sirve directamente con la URL que
+  le asigna Render, Railway o el VPS.
+  Ejemplo: `https://tu-servidor.onrender.com`
+  La app construye sus propios caminos (`/healthz`, `/api/*`,
+  `/ws/parties/*`) desde esa base — todos servidos por esta instancia.
+
+Verificación rápida en el navegador: `https://<tu-servidor>/` devuelve un
+JSON de info del servicio con los endpoints de ambos protocolos.
 
 [metroserver]: https://github.com/MetrolistGroup/metroserver
