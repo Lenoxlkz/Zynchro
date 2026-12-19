@@ -208,16 +208,29 @@ impl BcMemberMeta {
 
 fn playback_wire(inner: &RoomInner, now_ms: i64) -> bitchord::PlaybackWire {
     let state = &inner.state;
+    // Posición viva al instante del frame: el cliente BitChord computa
+    // `want = positionMs + (serverNow - anchorMs)` (PartySync.kt), así que
+    // `position_ms` debe anclarse exactamente a `anchor_ms`. Antes se
+    // enviaba el par (position, last_update) del último action sin
+    // recalcular: cada heartbeat llegaba con una posición ya recorrida y el
+    // cliente retrocedía el playhead de forma audible cada 5 s.
     let live = state.live_snapshot(now_ms);
+    // Índice de la pista actual dentro de la cola completa (−1 si no está o
+    // no hay cola): proyección del `queueIndex` del backend Go.
+    let queue_index = state
+        .current_track()
+        .and_then(|t| state.queue().iter().position(|q| q.id() == t.id()))
+        .map(|i| i as i64)
+        .unwrap_or(-1);
     bitchord::PlaybackWire {
         seq: state.revision as i64,
         track: state.current_track().map(TrackWire::from_core),
         queue_seq: state.revision as i64,
-        queue_index: -1,
+        queue_index,
         queue_length: state.queue().len() as i64,
         is_playing: state.is_playing,
-        position_ms: state.position,
-        anchor_ms: state.last_update,
+        position_ms: live.position,
+        anchor_ms: now_ms,
         effective_position_ms: live.position,
         updated_by: (!state.host_id.is_empty()).then(|| state.host_id.clone()),
         started_by: (!state.host_id.is_empty()).then(|| state.host_id.clone()),
@@ -226,7 +239,7 @@ fn playback_wire(inner: &RoomInner, now_ms: i64) -> bitchord::PlaybackWire {
             .iter()
             .find(|u| u.user_id == state.host_id)
             .map(|u| u.username.clone()),
-        autoplay_enabled: false,
+        autoplay_enabled: inner.bc.autoplay_enabled,
         updated_at_ms: state.last_update,
     }
 }
@@ -234,7 +247,12 @@ fn playback_wire(inner: &RoomInner, now_ms: i64) -> bitchord::PlaybackWire {
 fn queue_wire(inner: &RoomInner) -> QueueWire {
     QueueWire {
         seq: inner.state.revision as i64,
-        index: -1,
+        index: inner
+            .state
+            .current_track()
+            .and_then(|t| inner.state.queue().iter().position(|q| q.id() == t.id()))
+            .map(|i| i as i64)
+            .unwrap_or(-1),
         items: inner
             .state
             .queue()
@@ -1475,19 +1493,29 @@ async fn handle_control(
     }
     let request =
         wire::encode_envelope(MSG_TYPE_PLAYBACK_ACTION, payload.encode_to_vec(), 0, false);
-    // BitChord permite por defecto que cualquier miembro controle (equivalente
-    // a hostOnlyControl=false): si el emisor no es el host del núcleo, la
-    // acción se enruta a través del host de la sala para que el núcleo la
-    // acepte y la difunda a ambos protocolos.
+    // `MayControl` del backend Go original: el host siempre puede; los demás
+    // pueden salvo que el host haya activado `hostOnlyControl`. Antes se
+    // re-enrutaba toda acción de un invitado a través del host del núcleo —
+    // que además muere si el host está desconectado (`inner.host` vacío) — y
+    // eso desincronizaba a los invitados (seguían oyendo su propia selección
+    // sin enterarse) porque el echo les confirmaba un cambio que el núcleo
+    // nunca aplicó al broadcast. Ahora la acción se aplica con la identidad
+    // del emisor y el núcleo la difunde a ambos protocolos.
     let actor = {
         let room = client.room();
         match room {
             Some(room) => {
                 let inner = room.inner.read();
-                if inner.is_host(client) {
+                if inner.is_host(client) || !inner.bc.host_only_control {
                     client.clone()
                 } else {
-                    inner.host.clone().unwrap_or_else(|| client.clone())
+                    let blocked = ErrorFrame {
+                        kind: "error",
+                        error: "host_only".into(),
+                        message: "Only the host can control the music in this party.".into(),
+                    };
+                    enqueue_json(client, &blocked);
+                    return;
                 }
             }
             None => client.clone(),
@@ -1965,6 +1993,42 @@ fn broadcast_json(clients: &[Arc<Client>], frame: &impl serde::Serialize) {
             enqueue_json(client, frame);
         }
     }
+}
+
+/// Notifica `state` y `queue` a los sockets BitChord de una sala tras un
+/// cambio aplicado por el núcleo (p. ej. `approve_suggestion`, que difunde
+/// Protobuf a los Metrolist pero deja a los BitChord a la espera del
+/// heartbeat de 5 s). Emite ambos frames con el mismo `server_ms` para que
+/// la línea de playhead (`positionMs + serverNow - anchorMs`) no salte.
+pub async fn notify_bc_state_and_queue(room: &crate::server::Room, now_ms: i64) {
+    let members = {
+        let inner = room.inner.read();
+        inner
+            .clients()
+            .into_iter()
+            .filter(|c| c.is_bitchord())
+            .collect::<Vec<_>>()
+    };
+    if members.is_empty() {
+        return;
+    }
+    let (state, queue) = {
+        let inner = room.inner.read();
+        (
+            StateFrame {
+                kind: "state",
+                playback: playback_wire(&inner, now_ms),
+                server_ms: now_ms,
+            },
+            QueueFrame {
+                kind: "queue",
+                queue: queue_wire(&inner),
+                server_ms: now_ms,
+            },
+        )
+    };
+    broadcast_json(&members, &state);
+    broadcast_json(&members, &queue);
 }
 
 // ------------------- Gancho de traducción del broadcast núcleo ---------------

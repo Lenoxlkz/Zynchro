@@ -707,6 +707,12 @@ impl Server {
             (suggestion, payload, inner.clients())
         };
         broadcast_playback(&clients, &payload);
+        // Los sockets BitChord de la sala no reciben el broadcast Protobuf
+        // (`enqueue_json` los excluye del framing del núcleo): se les emite
+        // un frame `state`+`queue` fresco para que un anfitrión BitChord que
+        // aprobó una sugerencia desde Metrolist (u otro protocolo) vea la
+        // cola actualizarse al instante en vez de esperar al heartbeat de 5 s.
+        crate::bitchord_api::notify_bc_state_and_queue(&room, self.now_ms()).await;
         self.deliver_notice(
             &room,
             &suggestion.from_user_id,

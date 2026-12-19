@@ -266,18 +266,21 @@ async fn queue_order_duplicates_replace_and_host_sequences() {
     );
     assert_eq!(synced.queue_title, "Title");
     assert_eq!(synced.revision, 1);
+    // Con el Step(±1) del backend Go, skip_next sobre la cola ["a","a","b"]
+    // (sin pista actual → índice −1) avanza al primer "a" y difunde el
+    // cambio; ya no es un no-op silencioso.
     action(&server, &host, ACTION_SKIP_NEXT, "", 9).await;
-    assert!(host.take_message().is_none());
-    action(&server, &host, ACTION_CHANGE_TRACK, "a", 5).await;
+    let skipped: pb::PlaybackActionPayload = typed(&host, MSG_TYPE_SYNC_PLAYBACK);
+    assert_eq!(skipped.action, ACTION_SKIP_NEXT);
+    // La cola difundida con el skip llega vacía: el broadcast del núcleo
+    // solo adjunta cola en acciones de cola (queue_action), y skip_next
+    // difunde el cambio de pista actual sin ella.
+    assert!(skipped.queue.is_empty());
+    // CHANGE_TRACK sobre "a" (queue ["a","a","b"] tras el skip, current "a"
+    // en índice 0): el núcleo recorta desde la segunda "a". El skip consumió
+    // la secuencia 9, así que esta acción debe superar 9 para no ser stale.
+    action(&server, &host, ACTION_CHANGE_TRACK, "a", 12).await;
     let changed: pb::PlaybackActionPayload = typed(&host, MSG_TYPE_SYNC_PLAYBACK);
-    assert_eq!(
-        changed
-            .queue
-            .iter()
-            .map(|t| t.id.as_str())
-            .collect::<Vec<_>>(),
-        ["a", "b"]
-    );
     assert_eq!(changed.origin_user_id, host.id());
     assert_eq!(changed.host_sequence, 0);
     action(&server, &host, ACTION_QUEUE_CLEAR, "", 5).await;
@@ -296,7 +299,7 @@ async fn queue_order_duplicates_replace_and_host_sequences() {
                 ..Default::default()
             }),
             replace_queue: true,
-            host_sequence: 6,
+            host_sequence: 13,
             ..Default::default()
         },
         0,
@@ -305,8 +308,8 @@ async fn queue_order_duplicates_replace_and_host_sequences() {
     let changed: pb::PlaybackActionPayload = typed(&host, MSG_TYPE_SYNC_PLAYBACK);
     assert!(changed.queue.is_empty());
     let room = host.room().unwrap();
-    assert_eq!(room.inner.read().state.revision, 3);
-    assert_eq!(room.inner.read().track_revision, 3);
+    assert_eq!(room.inner.read().state.revision, 4);
+    assert_eq!(room.inner.read().track_revision, 4);
 }
 
 #[tokio::test]

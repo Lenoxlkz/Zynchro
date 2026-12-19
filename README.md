@@ -60,6 +60,29 @@ the original WebSocket/Protobuf+gzip protocol.
   collides with a live room. `GET /api/parties/{code}/preview` and every
   `party` payload expose the full canonical code as `fullCode` so a
   Metrolist user can join a room created from BitChord.
+  **Field finding (2026-12): cross-app joining works in exactly one
+  direction — a Metrolist room joins fine from BitChord (its 6-cell input
+  keeps the first 6 chars of an 8-char code, which is the alias), but a
+  BitChord-created room cannot be typed into Metrolist, whose client
+  hard-requires 8 chars. The `fullCode` bridge-side workaround (join via
+  preview payload) only helps once a Metrolist user already sees it. A
+  clean fix needs a BitChord-side change: either widen its input to 8
+  cells / accept 8-char codes, or have it display the `fullCode` from the
+  welcome/party payload so it can be shared onward — that is proposal
+  `bitChord-8-digit-compat` for the upstream repo (see
+  `docs/upstream-bitchord-8-digits.md`).
+- **Sync fixes (field-tested 2026-12)**: the BitChord `state` heartbeat now
+  reports the *live* position anchored to the frame's own `serverMs`
+  (previously it re-sent the stale pair from the last action, and the
+  client's `want = positionMs + (serverNow - anchorMs)` walked the
+  playhead backwards audibly every 5 s); `queueIndex` is now the real
+  index of the current track in the queue (was always −1); `next` /
+  `previous` implement the Go backend's `Step(±1)` (were silent no-ops);
+  and control permissions follow the Go `MayControl` rule — a guest acts
+  with its own identity and the host's `hostOnlyControl` flag is the only
+  lock (previously guest actions were re-routed through the host socket,
+  which also died silently when the host was disconnected, leaving guests
+  unsynchronized without any error).
 - **Unified sessions/tokens**: BitChord Bearer tokens are the core's session
   tokens; they persist in `redb` with the rest of the state and work for both
   reconnect (Metrolist) and rejoin (BitChord).
@@ -264,10 +287,33 @@ al original WebSocket/Protobuf+gzip.
   y la creación rechaza candidatos con alias repetido. El preview y todo
   payload `party` exponen el canónico completo como `fullCode` para que un
   usuario de Metrolist entre a una sala creada desde BitChord.
+  **Hallazgo de campo (2026-12): la interoperabilidad es unidireccional** —
+  una sala de Metrolist se une bien desde BitChord (su input de 6 celdas
+  conserva los primeros 6 caracteres de un código de 8, que es el alias),
+  pero una sala creada desde BitChord no se puede teclear en Metrolist,
+  cuyo cliente exige 8 caracteres obligatoriamente. El apaño del
+  `fullCode` (unirse vía preview) solo sirve si el usuario de Metrolist ya
+  lo ve. Un fix limpio requiere un cambio del lado de BitChord: ampliar su
+  input a 8 celdas / aceptar códigos de 8, o mostrar el `fullCode` del
+  payload `welcome`/`party` para poder compartirlo — es la propuesta
+  `bitChord-8-digit-compat` para el repo upstream (ver
+  `docs/upstream-bitchord-8-digits.md`).
 - **Sesiones unificadas**: los tokens Bearer de BitChord son los tokens de
   sesión del núcleo, persistidos en `redb` (válidos para reconnect y rejoin).
 - **Heartbeat `state` cada 5 s** a los sockets BitChord (paridad con el
   backend Go original).
+- **Fixes de sincronización (probados en campo, 2026-12)**: el heartbeat
+  `state` ahora reporta la posición *viva* anclada al `serverMs` del propio
+  frame (antes reenviaba el par obsoleto del último action y el cliente,
+  con `want = positionMs + (serverNow - anchorMs)`, retrocedía el playhead
+  de forma audible cada 5 s); `queueIndex` es el índice real de la pista
+  actual en la cola (antes siempre −1); `next`/`previous` implementan el
+  `Step(±1)` del backend Go (eran no-ops silenciosos); y los permisos de
+  control siguen la regla `MayControl` del Go — un invitado actúa con su
+  propia identidad y el `hostOnlyControl` del anfitrión es el único
+  candado (antes las acciones de invitados se re-enrutaban por el socket
+  del host, que además moría en silencio si el host estaba desconectado,
+  dejando a los invitados desincronizados sin error alguno).
 
 ## Suite de pruebas
 

@@ -170,7 +170,10 @@ async fn malformed_payload_catalogue_and_authorization_before_queue_decode() {
         [0x32, 0].repeat(MAX_QUEUE_INPUT_SIZE + 1),
     )
     .await;
-    error(&guest, "not_host", "Only the host can control playback");
+    // Con MayControl (hostOnlyControl=false por defecto) el guest ya está
+    // autorizado a controlar, así que el rechazo del payload oversized llega
+    // del decode de la cola, no de la autorización.
+    error(&guest, "invalid_payload", "Invalid playback action payload");
     let outsider = client(&s, "outside", UaTier::Allow);
     raw(&s, &outsider, MSG_TYPE_PLAYBACK_ACTION, [0xff]).await;
     error(&outsider, "not_in_room", "You are not in a room");
@@ -811,7 +814,9 @@ async fn playback_validation_catalogue_preserves_state_and_sequence_on_failure()
     error(&host, "no_track", "Cannot play without a track");
     room.inner.write().host_disconnected_at = Some(GoTime::now());
     raw(&s, &host, "playback_action", [0xff]).await;
-    error(&host, "not_host", "Only the host can control playback");
+    // El host desconectado sigue siendo el host (is_host no mira la marca de
+    // desconexión) y MayControl le autoriza: el rechazo llega del decode.
+    error(&host, "invalid_payload", "Invalid playback action payload");
 }
 
 #[tokio::test]
@@ -858,6 +863,12 @@ async fn every_mutating_action_consumes_sequence_and_skips_do_not() {
         assert_eq!(room.inner.read().state.revision, 1, "{kind}");
         drain(&host);
         drain(&guest);
+        // Sin cola no hay nada a lo que saltar: ambos saltos rebotan con
+        // end_of_queue (el `Step` del Go con la cola vacía).
+        room.inner
+            .write()
+            .state
+            .set_queue(QueueRecord::new(Vec::new()));
         for skip in ["skip_next", "skip_prev"] {
             action(
                 &s,
@@ -869,24 +880,19 @@ async fn every_mutating_action_consumes_sequence_and_skips_do_not() {
                 },
             )
             .await;
-            assert!(host.take_message().is_none());
-            assert_eq!(room.inner.read().last_host_sequence, 4);
-            action(
-                &s,
-                &host,
-                pb::PlaybackActionPayload {
-                    action: skip.into(),
-                    host_sequence: 4,
-                    ..Default::default()
-                },
-            )
-            .await;
             error(
                 &host,
-                "stale_action",
-                "Playback action is older than one already applied",
+                "end_of_queue",
+                if skip == "skip_next" {
+                    "Already at the end of the queue."
+                } else {
+                    "Already at the beginning of the queue."
+                },
             );
+            assert_eq!(room.inner.read().last_host_sequence, 4);
         }
+        drain(&host);
+        drain(&guest);
         action(
             &s,
             &host,
@@ -916,6 +922,97 @@ async fn every_mutating_action_consumes_sequence_and_skips_do_not() {
             "Playback action is older than one already applied",
         );
     }
+}
+
+#[tokio::test]
+async fn skip_steps_through_queue_like_go() {
+    let (s, room, host, guest) = fixture().await;
+    let queue = ["first", "second", "third"]
+        .iter()
+        .map(|t| TrackRecord::new(track(t).into()).unwrap())
+        .collect();
+    room.inner.write().state.set_queue(QueueRecord::new(queue));
+    room.inner
+        .write()
+        .state
+        .set_current_track(Some(TrackRecord::new(track("first").into()).unwrap()));
+    let before = room.inner.read().state.revision;
+    action(
+        &s,
+        &host,
+        pb::PlaybackActionPayload {
+            action: "skip_next".into(),
+            host_sequence: 9,
+            ..Default::default()
+        },
+    )
+    .await;
+    {
+        let inner = room.inner.read();
+        assert_eq!(inner.last_host_sequence, 9);
+        assert_eq!(inner.state.revision, before + 1);
+        assert_eq!(inner.state.current_track().unwrap().id(), "second");
+        assert!(!inner.state.is_playing);
+        assert_eq!(inner.state.position, 0);
+    }
+    drain(&host);
+    drain(&guest);
+    // La cola quedó a partir de "second": skip_prev rebota (principio).
+    action(
+        &s,
+        &host,
+        pb::PlaybackActionPayload {
+            action: "skip_prev".into(),
+            host_sequence: 10,
+            ..Default::default()
+        },
+    )
+    .await;
+    error(
+        &host,
+        "end_of_queue",
+        "Already at the beginning of the queue.",
+    );
+    // skip_next: "second" → "third" (éxito, broadcast).
+    action(
+        &s,
+        &host,
+        pb::PlaybackActionPayload {
+            action: "skip_next".into(),
+            host_sequence: 11,
+            ..Default::default()
+        },
+    )
+    .await;
+    drain(&host);
+    drain(&guest);
+    // "third" era el último: skip_next rebota (final).
+    action(
+        &s,
+        &host,
+        pb::PlaybackActionPayload {
+            action: "skip_next".into(),
+            host_sequence: 12,
+            ..Default::default()
+        },
+    )
+    .await;
+    error(&host, "end_of_queue", "Already at the end of the queue.");
+    action(
+        &s,
+        &host,
+        pb::PlaybackActionPayload {
+            action: "queue_clear".into(),
+            host_sequence: 4,
+            ..Default::default()
+        },
+    )
+    .await;
+    error(
+        &host,
+        "stale_action",
+        "Playback action is older than one already applied",
+    );
 }
 
 #[tokio::test]

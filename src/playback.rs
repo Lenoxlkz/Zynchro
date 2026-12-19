@@ -156,7 +156,57 @@ fn mutate(
             p.track_id = track.id().to_owned();
             track_info = Some(track);
         }
-        ACTION_SKIP_NEXT | ACTION_SKIP_PREV => return Ok(None),
+        ACTION_SKIP_NEXT | ACTION_SKIP_PREV => {
+            // `Step(±1)` del backend Go original: avanza (o retrocede) sobre
+            // la cola desde la pista actual. La posición del cursor es el
+            // índice de la pista actual en la cola (−1 si no está); el salto
+            // reemplaza la cola a partir del destino y es un cambio de pista
+            // completo (posición 0, sin autoplay). Antes esto era un no-op
+            // silencioso y "next" no hacía nada.
+            let delta = if p.action == ACTION_SKIP_NEXT { 1 } else { -1 };
+            let current = inner.state.current_track();
+            let current_id = current.map(|t| t.id().to_string()).unwrap_or_default();
+            let current_index = inner
+                .state
+                .queue()
+                .iter()
+                .position(|t| t.id() == current_id)
+                .map(|i| i as i64)
+                .unwrap_or(-1);
+            let target = current_index + delta;
+            let queue_len = inner.state.queue().len() as i64;
+            if target < 0 || target >= queue_len {
+                return Err(error(
+                    "end_of_queue",
+                    if delta > 0 {
+                        "Already at the end of the queue."
+                    } else {
+                        "Already at the beginning of the queue."
+                    },
+                ));
+            }
+            let Some(track) = inner.state.queue().get(target as usize).cloned() else {
+                return Err(error("end_of_queue", "Already at the end of the queue."));
+            };
+            let title = inner.state.queue_title.clone();
+            inner.state.set_queue(QueueRecord::new(
+                inner.state.queue()[target as usize..].to_vec(),
+            ));
+            inner.state.queue_title = title;
+            inner.state.set_current_track(Some(track.clone()));
+            inner.state.position = 0;
+            inner.state.is_playing = false;
+            inner.state.last_update = now;
+            p.track_id = track.id().to_owned();
+            p.queue = inner
+                .state
+                .queue()
+                .tracks()
+                .iter()
+                .map(|t| pb::TrackInfo::from(&t.to_info()))
+                .collect();
+            track_info = Some(track);
+        }
         ACTION_QUEUE_ADD => {
             let track = p.track_info.take().ok_or_else(|| {
                 error("missing_track_info", "Track info is required for queue add")
@@ -279,7 +329,13 @@ impl Server {
         let room = client
             .room()
             .ok_or_else(|| error("not_in_room", "You are not in a room"))?;
-        if !room.inner.read().is_host(client) {
+        // `MayControl` del backend Go de BitChord: el host siempre puede; un
+        // invitado puede mientras el anfitrión no haya activado
+        // `hostOnlyControl` para la sala (flag de la extensión BitChord; el
+        // núcleo Metrolist puro solo conoce al host). El chequeo va antes del
+        // decode para no decodificar colas de mensajes no autorizados.
+        let may_control = |inner: &RoomInner| inner.is_host(client) || !inner.bc.host_only_control;
+        if !may_control(&room.inner.read()) {
             return Err(error("not_host", "Only the host can control playback"));
         }
         let mut p = request
@@ -295,7 +351,7 @@ impl Server {
         let _gate = room.sync_gate.lock().await;
         let (payload, clients) = {
             let mut inner = room.inner.write();
-            if !inner.is_host(client) {
+            if !may_control(&inner) {
                 return Err(error("not_host", "Only the host can control playback"));
             }
             let Some(payload) = mutate(&mut inner, p, self.now_ms(), client)? else {

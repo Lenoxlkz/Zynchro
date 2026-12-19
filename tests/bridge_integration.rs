@@ -474,7 +474,9 @@ async fn shared_room_protobuf_host_and_json_guest_sync_playback() {
     stream.set_nodelay(true).unwrap();
     let (mut bc_socket, _resp) = client_async(request, stream).await.unwrap();
     // El guest pide el estado completo: el frame JSON debe reflejar la misma
-    // pista y posición que vio el host Protobuf.
+    // pista y posición que vio el host Protobuf. La posición llega *viva*
+    // (avanza con el tiempo desde el anchor del action), así que se acepta
+    // un margen de deriva corto en vez del valor congelado exacto.
     bc_socket
         .send(Message::Text(r#"{"type":"sync"}"#.into()))
         .await
@@ -483,7 +485,11 @@ async fn shared_room_protobuf_host_and_json_guest_sync_playback() {
     assert_eq!(state["playback"]["track"]["videoId"], "dQw4w9WgXcQ");
     assert_eq!(state["playback"]["track"]["durationMs"], 213_000);
     assert!(state["playback"]["isPlaying"].as_bool().unwrap(), "{state}");
-    assert_eq!(state["playback"]["positionMs"], 42_000);
+    let reported = state["playback"]["positionMs"].as_i64().unwrap();
+    assert!(
+        (42_000..=42_050).contains(&reported),
+        "posición viva fuera de margen: {reported}"
+    );
 
     // --- Dirección inversa: el guest BitChord hace seek JSON ---
     bc_socket
