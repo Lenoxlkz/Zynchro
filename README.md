@@ -1,7 +1,7 @@
 # metrolist-bridge
 
 [![CI](https://github.com/Lenoxlkz/metrolist-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/Lenoxlkz/metrolist-bridge/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/tests-184%20passed-brightgreen)](#test-suite)
+[![Tests](https://img.shields.io/badge/tests-187%20passed-brightgreen)](#test-suite)
 [![Rust](https://img.shields.io/badge/rust-1.100-orange)](./rust-toolchain.toml)
 [![Deploy](https://img.shields.io/badge/deploy-Docker%20%7C%20Render%20%7C%20Railway%20%7C%20VPS-informational)](#deployment-render--railway--vps)
 
@@ -83,6 +83,15 @@ the original WebSocket/Protobuf+gzip protocol.
   lock (previously guest actions were re-routed through the host socket,
   which also died silently when the host was disconnected, leaving guests
   unsynchronized without any error).
+- **Round-2 field fixes (2026-12)**: `setHostOnlyControl` (the exact frame
+  the BitChord UI's "Only I control the music" toggle sends) is a native
+  host-only control that flips the flag and broadcasts `members` — it used
+  to bounce as `Unknown action`; and a track change published with
+  `isPlaying:true` (song end / next / previous) now chains a follow-up
+  `PLAY` at the frame's position, because the Metrolist core always
+  pauses on `change_track` — without it playback stopped at the end of
+  every song and required a manual play (the Go `Step(±1)` sets
+  `isPlaying=true` for the same reason).
 - **Unified sessions/tokens**: BitChord Bearer tokens are the core's session
   tokens; they persist in `redb` with the rest of the state and work for both
   reconnect (Metrolist) and rejoin (BitChord).
@@ -107,17 +116,17 @@ the original WebSocket/Protobuf+gzip protocol.
 
 ## Test suite
 
-`cargo test` — **184 tests, all green** (suite snapshot):
+`cargo test` — **187 tests, all green** (suite snapshot):
 
 | Suite | Tests | Covers |
 | --- | --- | --- |
 | `store_tests` | 42 | redb persistence, migrations, legacy formats |
 | `parity_protocol` | 15 | wire codec parity (gzip envelopes, protobuf fields) |
-| `parity_rooms_playback` | 29 | room/playback semantics parity |
+| `parity_rooms_playback` | 30 | room/playback semantics parity incl. queue `Step(±1)` skips |
 | `parity_lifecycle_sync` | 29 | reconnects, failover, cleanup, code formats |
 | `server_smoke` | 24 | end-to-end Metrolist WS flows incl. `/`, `/ws/` handshake aliases |
 | `bridge_integration` | 8 | REST lifecycle, auth, shared-room sync both ways, 6↔8 code alias, stale-token WS reconnect |
-| `bitchord_native_controls` | 5 | welcome, setMaxMembers/roomLimits, kick, autoplay |
+| `bitchord_native_controls` | 7 | welcome, setMaxMembers/roomLimits, kick, autoplay, setHostOnlyControl + lock, setTrack+isPlaying auto-play |
 | in-crate unit tests | 29 | codes, wire, models |
 
 CI runs `fmt --check`, `clippy` (zero warnings) and the full suite on every
@@ -218,19 +227,44 @@ JSON listing both protocols' endpoints.
 
 **Field-tested on real devices** over a public deployment: stable, fluid
 connections from both apps into shared rooms on a single instance, with the
-root-alias fix verified against the shipped app sources. Two critical
-findings from that field testing are now fixed and covered by tests:
+root-alias fix verified against the shipped app sources. Critical findings
+from field testing are fixed and covered by tests:
 (1) the room-code length mismatch — Metrolist joins with exactly 8 chars,
 BitChord with exactly 6 — solved with canonical 8-char codes plus the
-6-char prefix alias (see Architecture); (2) BitChord's reconnect loop
-retried the WebSocket forever with the old bearer token while the bridge
-answered 401 *before* the upgrade — the client only exits "Reconnecting…"
-on a JSON `error`/`bye` frame — so the WS upgrade now accepts a session
-token inside the 15-minute grace window and completes the core `reconnect`
-(welcome frame included), or sends `error bad_token` and closes when the
-session really is gone. Remaining beta checklist: reconnect after airplane-mode (Metrolist), rejoin with a stale
-token (BitChord), shared-room playback drift over a few minutes, and host
-failover. Tuning knobs live in `src/config.rs` (timeouts, limits) and the
+6-char prefix alias (see Architecture);
+(2) BitChord's reconnect loop retried the WebSocket forever with the old
+bearer token while the bridge answered 401 *before* the upgrade — the
+client only exits "Reconnecting…" on a JSON `error`/`bye` frame — so the
+WS upgrade now accepts a session token inside the 15-minute grace window
+and completes the core `reconnect` (welcome frame included), or sends
+`error bad_token` and closes when the session really is gone;
+(3) the 5-second heartbeat sent a stale position/anchor pair, which the
+BitChord client turned into an audible backwards playhead jump every 5 s
+(see Architecture: sync fixes);
+(4) the BitChord toggle "Only I control the music" sends
+`setHostOnlyControl`+`enabled` — an action the bridge did not implement
+(the UI showed `Unknown action: setHostOnlyControl`); it is now a native
+host-only control that flips `hostOnlyControl` and broadcasts `members`,
+exactly like the Go backend;
+(5) playback stopped at the end of every song: BitChord publishes the
+advance as `setTrack` with `isPlaying:true`, while the Metrolist core
+always pauses on a track change — the adapter now chains a follow-up
+`PLAY` with the frame's position so shared rooms keep playing (and
+`next`/`previous` with `isPlaying:true` resume too, matching the Go
+`Step(±1)` which sets `isPlaying=true`).
+
+**Field-verified checklist (two rounds of on-device testing by the
+maintainer):** room security after host leave/room close (rejoin with an
+expired/revoked token rejected — the room stops existing), reconnect
+after airplane-mode, the 15-minute rejoin window, fluid playback with no
+audible heartbeat (previously a "heartbeat" click every 5 s), and
+`setHostOnlyControl` locking/unlocking guest controls. The cross-app
+code-length finding is documented in
+`docs/upstream-bitchord-8-digits.md`. Remaining to watch on-device:
+host failover (host drops mid-party — the core reassigns and announces
+the new host in `members`), and multi-minute drift in shared rooms (the
+client measures it via `pong`; none reported so far after the heartbeat
+fix). Tuning knobs live in `src/config.rs` (timeouts, limits) and the
 heartbeat interval in `src/bitchord_api.rs` (`BC_HEARTBEAT_INTERVAL`, 5 s,
 matching the Go backend).
 
@@ -314,13 +348,25 @@ al original WebSocket/Protobuf+gzip.
   candado (antes las acciones de invitados se re-enrutaban por el socket
   del host, que además moría en silencio si el host estaba desconectado,
   dejando a los invitados desincronizados sin error alguno).
+- **Fixes de la segunda ronda de campo (2026-12)**:
+  `setHostOnlyControl` — el frame exacto que envía el toggle de BitChord
+  «Solo yo controlo la música» — pasa a ser un control nativo host-only
+  que voltea el flag y difunde `members` (antes rebotaba con
+  `Unknown action`); y un cambio de pista publicado con `isPlaying:true`
+  (fin de canción / next / previous) encadena ahora un `PLAY` de
+  seguimiento con la posición del frame, porque el núcleo Metrolist
+  siempre pausa en `change_track` — sin él la reproducción paraba al
+  final de cada canción y exigía un play manual (el `Step(±1)` del Go
+  fija `isPlaying=true` por la misma razón).
 
 ## Suite de pruebas
 
-`cargo test` — **184 tests en verde**: 42 de persistencia, 15 de códec,
-29+29 de paridad de salas/ciclo de vida, 24 de humo end-to-end Metrolist
-(incluye el handshake por `/`, `/ws/` y `/ws`), 5 de integración híbrida
-(REST+auth+sala compartida) y 5 de controles nativos BitChord. La CI de
+`cargo test` — **187 tests en verde**: 42 de persistencia, 15 de códec,
+30+29 de paridad de salas/ciclo de vida, 24 de humo end-to-end Metrolist
+(incluye el handshake por `/`, `/ws/` y `/ws`), 8 de integración híbrida
+(REST+auth+sala compartida) y 7 de controles nativos BitChord
+(`setHostOnlyControl` con bloqueo de invitado y `setTrack`+`isPlaying`
+con auto-play). La CI de
 GitHub Actions ejecuta `fmt --check`, `clippy` (cero avisos) y la suite
 completa en cada push.
 
@@ -347,7 +393,7 @@ Clientes: ver **Configuración de clientes** al final — Metrolist usa
 
 **Probado en campo con dispositivos reales** sobre un despliegue público:
 conexiones estables y fluidas desde ambas apps en salas compartidas sobre
-una misma instancia. Dos hallazgos críticos de esas pruebas ya están
+una misma instancia. Los hallazgos críticos de esas pruebas están
 corregidos y cubiertos por tests: (1) la incompatibilidad de longitud de
 código — Metrolist entra con 8 caracteres exactos, BitChord con 6 —
 resuelta con canónico de 8 + alias de 6 por prefijo (ver Arquitectura);
@@ -356,11 +402,37 @@ siempre con el token viejo mientras el puente contestaba 401 *antes* del
 upgrade — el cliente solo sale de «Reconectando…» con un frame JSON
 `error`/`bye` — así que el upgrade ahora acepta un token de sesión dentro
 de la gracia de 15 min y completa el `reconnect` del núcleo (con
-`welcome`), o envía `error bad_token` y cierra si la sesión ya murió.
-Pendiente del programa beta: reconexión tras modo avión, rejoin
-con token caducado, deriva de reproducción en salas compartidas largas y
-failover de host. Los puntos de ajuste están en `src/config.rs`
-(límites y timeouts) y en `BC_HEARTBEAT_INTERVAL` (5 s, paridad con Go).
+`welcome`), o envía `error bad_token` y cierra si la sesión ya murió;
+(3) el heartbeat de 5 s enviaba el par posición/ancla obsoleto y el
+cliente lo convertía en un salto audible del playhead hacia atrás cada
+5 s (ver Arquitectura: fixes de sincronización);
+(4) el toggle de BitChord «Solo yo controlo la música» envía
+`setHostOnlyControl`+`enabled` — una acción que el puente no tenía (la UI
+mostraba `Unknown action: setHostOnlyControl`); ahora es un control
+nativo host-only que voltea `hostOnlyControl` y difunde `members`, igual
+que el backend Go;
+(5) la música paraba al final de cada canción: BitChord publica el
+avance como `setTrack` con `isPlaying:true`, mientras que el núcleo
+Metrolist siempre pausa en un cambio de pista — el adaptador ahora
+encadena un `PLAY` de seguimiento con la posición del frame para que las
+salas compartidas sigan sonando (y `next`/`previous` con `isPlaying:true`
+también reanudan, igual que el `Step(±1)` del Go, que fija
+`isPlaying=true`).
+
+**Checklist verificado en campo (dos rondas de pruebas del mantenedor
+en dispositivos reales):** seguridad de sala tras salida/cierre del
+anfitrión (rejoin con token caducado/revocado rechazado — la sala deja de
+existir), reconexión tras modo avión, ventana de rejoin de 15 min,
+reproducción fluida sin latido audible (antes un «tic» cada 5 s) y
+`setHostOnlyControl` bloqueando/liberando los controles del invitado. El
+hallazgo de longitud de código entre apps está documentado en
+`docs/upstream-bitchord-8-digits.md`. Pendiente de observar en campo:
+failover de host (anfitrión se cae a mitad de fiesta — el núcleo
+reasigna y anuncia el nuevo host en `members`) y deriva en salas
+compartidas de varios minutos (el cliente la mide vía `pong`; ninguna
+reportada hasta ahora tras el fix del heartbeat). Los puntos de ajuste
+están en `src/config.rs` (límites y timeouts) y en `BC_HEARTBEAT_INTERVAL`
+(5 s, paridad con Go).
 
 ## Cambios del fork frente a metroserver
 

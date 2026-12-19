@@ -1444,6 +1444,68 @@ async fn handle_control(
             handle_room_limits(server, client, &action, &frame).await;
             return;
         }
+        "setHostOnlyControl" => {
+            // Control nativo del protocolo Go (protocol.ActionSetHostOnly-
+            // Control): el host bloquea o libera el control de la música con
+            // `enabled`, y el frame `members` resultante es el que la UI de
+            // BitChord lee para su toggle "Solo yo controlo la música".
+            // Sin esta acción el frontend mostraba `Unknown action`.
+            let Some(enabled) = frame.enabled else {
+                let error = ErrorFrame {
+                    kind: "error",
+                    error: "invalid_control_policy".into(),
+                    message: "Host-only control must be enabled or disabled.".into(),
+                };
+                enqueue_json(client, &error);
+                return;
+            };
+            let Some(room) = client.room() else {
+                let error = ErrorFrame {
+                    kind: "error",
+                    error: "not_in_party".into(),
+                    message: "You are not in a party.".into(),
+                };
+                enqueue_json(client, &error);
+                return;
+            };
+            {
+                let _gate = room.sync_gate.lock().await;
+                let result = {
+                    let mut inner = room.inner.write();
+                    if !inner.is_host(client) {
+                        Err(error(
+                            "not_host",
+                            "Only the host can change the control policy",
+                        ))
+                    } else {
+                        inner.bc.host_only_control = enabled;
+                        inner.bc.last_activity_ms = server.now_ms();
+                        Ok(())
+                    }
+                };
+                if let Err(app) = result {
+                    enqueue_json(
+                        client,
+                        &ErrorFrame {
+                            kind: "error",
+                            error: map_core_error(app.code).into(),
+                            message: app.message,
+                        },
+                    );
+                    return;
+                }
+            }
+            let (members, max, host_only, sockets) = bc_room_members(server, &room);
+            let frame_out = MembersFrame {
+                kind: "members",
+                members,
+                max_members: max,
+                host_only_control: host_only,
+                server_ms: server.now_ms(),
+            };
+            broadcast_json(&sockets, &frame_out);
+            return;
+        }
         "setAutoplay" => {
             let Some(enabled) = frame.enabled else {
                 let error = ErrorFrame {
@@ -1491,6 +1553,22 @@ async fn handle_control(
     if frame.play_next == Some(true) {
         payload.insert_next = true;
     }
+    // BitChord trata el cambio de pista como parte de la reproducción: el
+    // fin de una canción se publica como `setTrack`+`isPlaying:true` (y el
+    // `Step(±1)` del Go aplica `SetTrack(..., isPlaying=true)`), con la
+    // posición a la que arrancar. El protocolo Metrolist, en cambio, deja la
+    // pista en pausa tras un cambio y la reanuda vía `buffer_ready`, así que
+    // el núcleo siempre deja `is_playing=false`. Sin el `PLAY` encadenado la
+    // música paraba al terminar cada canción y había que darle al play a
+    // mano. Se emite como acción de seguimiento inmediata (el mismo patrón
+    // de las pistas múltiples de `queueAdd`), heredando el emisor.
+    let follow_up_play = matches!(action.as_str(), "setTrack" | "next" | "previous")
+        && frame.is_playing.unwrap_or(false)
+        && matches!(
+            payload.action.as_str(),
+            ACTION_CHANGE_TRACK | ACTION_SKIP_NEXT | ACTION_SKIP_PREV
+        )
+        && frame.position_ms.is_some_and(|pos| pos >= 0);
     let request =
         wire::encode_envelope(MSG_TYPE_PLAYBACK_ACTION, payload.encode_to_vec(), 0, false);
     // `MayControl` del backend Go original: el host siempre puede; los demás
@@ -1522,6 +1600,32 @@ async fn handle_control(
         }
     };
     server.handle_message(&actor, request, received_at).await;
+    // Acción de seguimiento `PLAY` cuando BitChord pidió el cambio de pista
+    // "ya reproduciendo" (fin de canción auto-publicado, next/previous): el
+    // `CHANGE_TRACK` del núcleo pausa siempre, así que aquí se reanuda con
+    // la posición que trajo el frame. Solo se emite si la acción principal
+    // no devolvió error (un `error` en la cola del emisor aborta la cadena).
+    if follow_up_play && client.take_message().is_none() {
+        let play_payload = pb::PlaybackActionPayload {
+            action: ACTION_PLAY.into(),
+            track_id: frame
+                .track
+                .as_ref()
+                .map(|t| t.video_id.clone())
+                .unwrap_or_default(),
+            position: frame.position_ms.unwrap_or(0).clamp(0, i64::MAX),
+            ..Default::default()
+        };
+        let play_request = wire::encode_envelope(
+            MSG_TYPE_PLAYBACK_ACTION,
+            play_payload.encode_to_vec(),
+            0,
+            false,
+        );
+        server
+            .handle_message(&actor, play_request, received_at)
+            .await;
+    }
     // Difunde el estado resultante a los sockets BitChord de la sala (el
     // broadcast Protobuf ya los excluye).
     broadcast_bc_state(server, client).await;

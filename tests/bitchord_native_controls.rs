@@ -146,6 +146,20 @@ async fn party_and_socket(
     (code, token, socket)
 }
 
+/// Abre un WS BitChord a la sala con el token dado (p. ej. de un join).
+async fn bc_socket(running: &Running, code: &str, token: &str) -> WebSocketStream<TcpStream> {
+    let mut request = format!("ws://{}/ws/parties/{}", running.address, code)
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let stream = TcpStream::connect(running.address).await.unwrap();
+    stream.set_nodelay(true).unwrap();
+    let (socket, _resp) = client_async(request, stream).await.unwrap();
+    socket
+}
+
 #[tokio::test]
 async fn welcome_frame_on_connect_and_heartbeat_visible() {
     let running = Running::start().await;
@@ -380,5 +394,116 @@ async fn create_room_max_members_validation() {
         .await;
     assert_eq!(status, 422, "{body}");
     assert!(body.contains("maxMembers"), "{body}");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn set_host_only_control_toggles_flag_and_locks_guest() {
+    let running = Running::start().await;
+    let (code, _token, mut host) = party_and_socket(&running, "Alice", None).await;
+    let _ = ws_text_of(&mut host, "welcome").await;
+
+    // El toggle del frontend ("Solo yo controlo la música") manda
+    // setHostOnlyControl+enabled: antes rebotaba con `Unknown action`.
+    host.send(Message::Text(
+        r#"{"type":"control","action":"setHostOnlyControl","enabled":true}"#.into(),
+    ))
+    .await
+    .unwrap();
+    let members = ws_text_of(&mut host, "members").await;
+    assert_eq!(members["hostOnlyControl"], true);
+
+    // Un invitado entra y queda bloqueado: su control rebota con host_only.
+    let (status, body) = running
+        .request(
+            "POST",
+            &format!("/api/parties/{code}/join"),
+            "Content-Type: application/json\r\n",
+            Some(r#"{"userId":"g1","deviceId":"gd","displayName":"Bob"}"#),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let joined: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let guest_token = joined["token"].as_str().unwrap().to_string();
+    let mut guest = bc_socket(&running, &code, &guest_token).await;
+    let _ = ws_text_of(&mut guest, "welcome").await;
+    guest
+        .send(Message::Text(
+            r#"{"type":"control","action":"pause","positionMs":0}"#.into(),
+        ))
+        .await
+        .unwrap();
+    let error = ws_text_of(&mut guest, "error").await;
+    assert_eq!(error["error"], "host_only");
+
+    // El host lo desactiva y el invitado vuelve a poder controlar. Antes se
+    // leen los `members` pendientes (el join del invitado difundió uno con
+    // el flag aún en true) para leer el definitivo.
+    host.send(Message::Text(
+        r#"{"type":"control","action":"setHostOnlyControl","enabled":false}"#.into(),
+    ))
+    .await
+    .unwrap();
+    let mut members = ws_text_of(&mut host, "members").await;
+    while members["hostOnlyControl"] != false {
+        members = ws_text_of(&mut host, "members").await;
+    }
+    guest
+        .send(Message::Text(
+            r#"{"type":"control","action":"pause","positionMs":0}"#.into(),
+        ))
+        .await
+        .unwrap();
+    let state = ws_text_of(&mut guest, "state").await;
+    assert_eq!(state["playback"]["isPlaying"], false);
+
+    // Sin enabled → invalid_control_policy (paridad con el Go).
+    host.send(Message::Text(
+        r#"{"type":"control","action":"setHostOnlyControl"}"#.into(),
+    ))
+    .await
+    .unwrap();
+    let error = ws_text_of(&mut host, "error").await;
+    assert_eq!(error["error"], "invalid_control_policy");
+
+    host.close(None).await.unwrap();
+    guest.close(None).await.unwrap();
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn set_track_with_is_playing_follows_with_play() {
+    let running = Running::start().await;
+    let (_code, _token, mut host) = party_and_socket(&running, "Alice", None).await;
+    let _ = ws_text_of(&mut host, "welcome").await;
+
+    // El fin de canción del cliente BitChord publica setTrack+isPlaying:true
+    // con la siguiente pista: el estado resultante debe quedar REPRODUCIENDO
+    // (el CHANGE_TRACK del núcleo Metrolist siempre pausa, así que el
+    // adaptador encadena un PLAY de seguimiento con la posición del frame).
+    host.send(Message::Text(
+        r#"{"type":"control","action":"setTrack","track":{"videoId":"next1","title":"Next","durationMs":200000},"queue":[{"videoId":"next1"},{"videoId":"next2"}],"positionMs":500,"isPlaying":true}"#
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let state = ws_text_of(&mut host, "state").await;
+    assert_eq!(state["playback"]["track"]["videoId"], "next1");
+    assert_eq!(state["playback"]["isPlaying"], true, "{state}");
+    assert_eq!(state["playback"]["positionMs"], 500);
+
+    // Sin isPlaying (o false) el comportamiento Metrolist se conserva:
+    // la pista queda en pausa y el play sigue siendo manual.
+    host.send(Message::Text(
+        r#"{"type":"control","action":"setTrack","track":{"videoId":"later","title":"Later","durationMs":200000},"positionMs":0,"isPlaying":false}"#
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let state = ws_text_of(&mut host, "state").await;
+    assert_eq!(state["playback"]["track"]["videoId"], "later");
+    assert_eq!(state["playback"]["isPlaying"], false);
+
+    host.close(None).await.unwrap();
     running.stop().await;
 }
