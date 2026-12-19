@@ -833,3 +833,199 @@ async fn ws_reconnect_with_stale_session_token_upgrades_and_welcomes() {
     assert_eq!(welcome["party"]["code"].as_str().unwrap(), alias);
     running.stop().await;
 }
+
+#[tokio::test]
+async fn bc_guest_actions_become_suggestions_to_metro_host() {
+    let running = Running::start().await;
+
+    // --- Host Metrolist (Protobuf) sobre /ws ---
+    let mut request = format!("ws://{}/ws", running.address)
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("user-agent", "Metrolist/test".parse().unwrap());
+    let stream = TcpStream::connect(running.address).await.unwrap();
+    stream.set_nodelay(true).unwrap();
+    let (mut host_socket, _resp) = client_async(request, stream).await.unwrap();
+    host_socket
+        .send(Message::Binary(wire::encode_envelope(
+            MSG_TYPE_CLIENT_CAPABILITIES,
+            pb::ClientCapabilities {
+                supports_protobuf: true,
+                supports_compression: false,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            0,
+            false,
+        )))
+        .await
+        .unwrap();
+    assert_eq!(
+        ws_next(&mut host_socket).await.msg_type,
+        MSG_TYPE_SERVER_CAPABILITIES
+    );
+    host_socket
+        .send(Message::Binary(wire::encode_envelope(
+            MSG_TYPE_CREATE_ROOM,
+            pb::CreateRoomPayload {
+                username: "Host".into(),
+            }
+            .encode_to_vec(),
+            7,
+            false,
+        )))
+        .await
+        .unwrap();
+    let created: pb::RoomCreatedPayload = ws_next(&mut host_socket).await.decode_payload().unwrap();
+    let code = created.room_code;
+
+    // --- Guest BitChord por REST + auto-aprobación del puente ---
+    let join_body = r#"{"userId":"u2","deviceId":"d2","displayName":"Bob"}"#;
+    let (status, body) = running
+        .request(
+            "POST",
+            &format!("/api/parties/{code}/join"),
+            "Content-Type: application/json\r\n",
+            Some(join_body),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let joined: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let bob_token = joined["token"].as_str().unwrap().to_string();
+    // Consumir el join_request+user_joined que ve el host por la aprobación.
+    let _join: pb::JoinRequestPayload = ws_next(&mut host_socket).await.decode_payload().unwrap();
+    let _uj: pb::UserJoinedPayload = ws_next(&mut host_socket).await.decode_payload().unwrap();
+
+    // El host publica una pista inicial (para que haya algo que "cambiar").
+    host_socket
+        .send(Message::Binary(wire::encode_envelope(
+            MSG_TYPE_PLAYBACK_ACTION,
+            pb::PlaybackActionPayload {
+                action: ACTION_CHANGE_TRACK.into(),
+                track_info: Some(pb::TrackInfo {
+                    id: "trkHost".into(),
+                    title: "Host track".into(),
+                    duration: 180_000,
+                    ..Default::default()
+                }),
+                host_sequence: 1,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            0,
+            false,
+        )))
+        .await
+        .unwrap();
+    let _change: pb::PlaybackActionPayload =
+        ws_next(&mut host_socket).await.decode_payload().unwrap();
+
+    // --- Guest BitChord abre WS e intenta cambiar la pista (setTrack) ---
+    let mut request = format!("ws://{}/ws/parties/{}", running.address, code)
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {bob_token}").parse().unwrap(),
+    );
+    let stream = TcpStream::connect(running.address).await.unwrap();
+    stream.set_nodelay(true).unwrap();
+    let (mut bc_socket, _resp) = client_async(request, stream).await.unwrap();
+    let _welcome = ws_next_text(&mut bc_socket).await;
+    bc_socket
+        .send(Message::Text(
+            r#"{"type":"control","action":"setTrack","track":{"videoId":"trkBob","title":"Bob track","durationMs":200000},"queue":[{"videoId":"trkBob"},{"videoId":"trkNext"}],"positionMs":0,"isPlaying":true}"#
+                .into(),
+        ))
+        .await
+        .unwrap();
+
+    // El setTrack de un invitado NO cambia la pista global con anfitrión
+    // Metrolist: llega como suggestion_received al host (su toggle o su
+    // banner deciden), y el estado del núcleo conserva la pista del anfitrión.
+    let suggestion: pb::SuggestionReceivedPayload =
+        ws_next(&mut host_socket).await.decode_payload().unwrap();
+    assert_eq!(suggestion.from_username, "Bob");
+    assert!(
+        suggestion
+            .track_info
+            .as_ref()
+            .is_some_and(|t| t.id == "trkBob"),
+        "la sugerencia debe traer la pista pedida: {suggestion:?}"
+    );
+    // El invitado BitChord recibe su estado: la pista sigue siendo la del
+    // anfitrión, no la suya (invariante solo-el-host-cambia-pista).
+    let state = ws_text_of(&mut bc_socket, "state").await;
+    assert_eq!(
+        state["playback"]["track"]["videoId"], "trkHost",
+        "la pista global no debe cambiar por un setTrack de invitado"
+    );
+
+    // El PLAY periódico del anfitrión con SU trackId sigue siendo aceptado:
+    // sin aluvión stale_track.
+    host_socket
+        .send(Message::Binary(wire::encode_envelope(
+            MSG_TYPE_PLAYBACK_ACTION,
+            pb::PlaybackActionPayload {
+                action: ACTION_PLAY.into(),
+                track_id: "trkHost".into(),
+                position: 5_000,
+                host_sequence: 2,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            0,
+            false,
+        )))
+        .await
+        .unwrap();
+    let mut msg = ws_next(&mut host_socket).await;
+    while msg.msg_type == MSG_TYPE_ERROR {
+        msg = ws_next(&mut host_socket).await;
+    }
+    let play: pb::PlaybackActionPayload = msg.decode_payload().unwrap();
+    assert_eq!(play.action, ACTION_PLAY, "el PLAY del host debe aceptarse");
+
+    // --- queueAdd del invitado BitChord → sugerencia al host Metrolist ---
+    bc_socket
+        .send(Message::Text(
+            r#"{"type":"control","action":"queueAdd","track":{"videoId":"trkSugg","title":"Suggested","durationMs":150000}}"#
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let suggestion2: pb::SuggestionReceivedPayload =
+        ws_next(&mut host_socket).await.decode_payload().unwrap();
+    assert_eq!(suggestion2.from_username, "Bob");
+    assert!(
+        suggestion2
+            .track_info
+            .as_ref()
+            .is_some_and(|t| t.id == "trkSugg"),
+        "la sugerencia de cola debe traer pista: {suggestion2:?}"
+    );
+
+    // El anfitrión aprueba la sugerencia (toggle auto-approve de la app): la
+    // pista entra a la cola y se difunde como queue_add.
+    host_socket
+        .send(Message::Binary(wire::encode_envelope(
+            MSG_TYPE_APPROVE_SUGGESTION,
+            pb::ApproveSuggestionPayload {
+                suggestion_id: suggestion2.suggestion_id,
+            }
+            .encode_to_vec(),
+            0,
+            false,
+        )))
+        .await
+        .unwrap();
+    let queue_add: pb::PlaybackActionPayload =
+        ws_next(&mut host_socket).await.decode_payload().unwrap();
+    assert_eq!(queue_add.action, ACTION_QUEUE_ADD);
+
+    bc_socket.close(None).await.unwrap();
+    host_socket.close(None).await.unwrap();
+    running.stop().await;
+}

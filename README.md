@@ -116,18 +116,18 @@ the original WebSocket/Protobuf+gzip protocol.
 
 ## Test suite
 
-`cargo test` — **187 tests, all green** (suite snapshot):
+`cargo test` — **189 tests, all green** (suite snapshot):
 
 | Suite | Tests | Covers |
 | --- | --- | --- |
-| `store_tests` | 42 | redb persistence, migrations, legacy formats |
+| `store_tests` | 22 | redb persistence, migrations, legacy formats |
 | `parity_protocol` | 15 | wire codec parity (gzip envelopes, protobuf fields) |
 | `parity_rooms_playback` | 30 | room/playback semantics parity incl. queue `Step(±1)` skips |
 | `parity_lifecycle_sync` | 29 | reconnects, failover, cleanup, code formats |
-| `server_smoke` | 24 | end-to-end Metrolist WS flows incl. `/`, `/ws/` handshake aliases |
-| `bridge_integration` | 8 | REST lifecycle, auth, shared-room sync both ways, 6↔8 code alias, stale-token WS reconnect |
+| `server_smoke` | 30 | end-to-end Metrolist WS flows incl. `/`, `/ws/` handshake aliases |
+| `bridge_integration` | 9 | REST lifecycle, auth, shared-room sync both ways, 6↔8 code alias, stale-token WS reconnect, guest BitChord actions → suggestions with a Metrolist host (round 3) |
 | `bitchord_native_controls` | 7 | welcome, setMaxMembers/roomLimits, kick, autoplay, setHostOnlyControl + lock, setTrack+isPlaying auto-play |
-| in-crate unit tests | 29 | codes, wire, models |
+| in-crate unit tests | 45 | codes, wire, models |
 
 CI runs `fmt --check`, `clippy` (zero warnings) and the full suite on every
 push (see [ci.yml](.github/workflows/ci.yml)).
@@ -253,6 +253,32 @@ always pauses on a track change — the adapter now chains a follow-up
 `next`/`previous` with `isPlaying:true` resume too, matching the Go
 `Step(±1)` which sets `isPlaying=true`).
 
+Round 3 of field testing — cross-protocol collaboration. Three reports
+from live testing, all root-caused in the shipped app sources and fixed:
+(6) a flood of `stale_track` warnings in the host Metrolist app's log,
+one every ~3 s: the host's own publication loop re-sends `PLAY` with its
+local trackId every position bucket; when a BitChord guest's `setTrack`
+changed the core's track, the Metrolist host app **cannot** adopt a
+third-party track change (its `handlePlaybackAction` only applies
+`CHANGE_TRACK` as a *guest*, per upstream), so its trackId diverged
+forever and the core rejected every periodic `PLAY`. Fix: with a
+Metrolist host, a guest BitChord's `setTrack`/`next`/`previous`/`queueAdd`
+no longer mutate the shared state — they are delivered to the host as a
+**suggestion** (`suggestion_received`), restoring the Metrolist
+invariant "only the host changes the track" (the Go backend has the same
+invariant: guests cannot set the track). The host's "auto-approve
+suggestions" toggle then approves them automatically, or the host
+decides from the banner. (7) The Metrolist host settings "auto-approve
+join requests", "auto-approve song suggestions" and "sync host volume"
+are client-side in the host app — they work over this bridge unchanged;
+the join-request and suggestion notifications are delivered to the host
+exactly as the upstream protocol defines (verified against the app's own
+`handleJoinRequest`/`handleSuggestion`). (8) `setHostOnlyControl` from a
+non-host is rejected as `host_only`/`not_host`, and with the flag on the
+core blocks guest playback actions from **both** protocols
+(`MayControl` = `!hostOnlyControl || isHost`, matching the Go
+`ControlActions` gating).
+
 **Field-verified checklist (two rounds of on-device testing by the
 maintainer):** room security after host leave/room close (rejoin with an
 expired/revoked token rejected — the room stops existing), reconnect
@@ -361,10 +387,11 @@ al original WebSocket/Protobuf+gzip.
 
 ## Suite de pruebas
 
-`cargo test` — **187 tests en verde**: 42 de persistencia, 15 de códec,
-30+29 de paridad de salas/ciclo de vida, 24 de humo end-to-end Metrolist
-(incluye el handshake por `/`, `/ws/` y `/ws`), 8 de integración híbrida
-(REST+auth+sala compartida) y 7 de controles nativos BitChord
+`cargo test` — **189 tests en verde**: 22 de persistencia, 15 de códec,
+30+29 de paridad de salas/ciclo de vida, 30 de humo end-to-end Metrolist
+(incluye el handshake por `/`, `/ws/` y `/ws`), 9 de integración híbrida
+(REST+auth+sala compartida y sugerencias cross-protocol), 7 de controles
+nativos BitChord y 45 de unidad internas
 (`setHostOnlyControl` con bloqueo de invitado y `setTrack`+`isPlaying`
 con auto-play). La CI de
 GitHub Actions ejecuta `fmt --check`, `clippy` (cero avisos) y la suite
@@ -418,6 +445,37 @@ encadena un `PLAY` de seguimiento con la posición del frame para que las
 salas compartidas sigan sonando (y `next`/`previous` con `isPlaying:true`
 también reanudan, igual que el `Step(±1)` del Go, que fija
 `isPlaying=true`).
+
+**Ronda 3 de pruebas en campo — colaboración entre protocolos.** Tres
+reportes de pruebas reales, todos con causa raíz localizada en el código
+de las apps y corregidos:
+(6) un aluvión de avisos `stale_track` en el log de la app anfitriona
+Metrolist, uno cada ~3 s: el bucle de publicación del anfitrión reenvía
+`PLAY` con su trackId local cada bucket de posición; cuando el
+`setTrack` de un invitado BitChord cambiaba la pista del núcleo, la app
+anfitriona Metrolist **no puede** adoptar un cambio de pista de terceros
+(su `handlePlaybackAction` solo aplica el `CHANGE_TRACK` siendo
+*invitada*, como el upstream), así que su trackId divergía para siempre
+y el núcleo rechazaba cada `PLAY` periódico. Corrección: con anfitrión
+Metrolist, el `setTrack`/`next`/`previous`/`queueAdd` de un invitado
+BitChord ya no muta el estado compartido — se entrega al anfitrión como
+**sugerencia** (`suggestion_received`), restaurando el invariante de
+Metrolist «solo el anfitrión cambia la pista» (el backend Go tiene el
+mismo invariante: los invitados no pueden fijar la pista). El toggle del
+anfitrión «aprobar sugerencias automáticamente» las aprueba solo, o el
+anfitrión decide desde el banner.
+(7) los ajustes del anfitrión Metrolist «aprobar automáticamente
+solicitudes de unión», «aprobar automáticamente sugerencias» y
+«sincronizar el volumen del anfitrión» son client-side en la app
+anfitriona — funcionan sobre este puente sin cambios; las notificaciones
+de solicitud de unión y de sugerencia se entregan al anfitrión
+exactamente como define el protocolo upstream (verificado contra el
+`handleJoinRequest`/`handleSuggestion` propios de la app).
+(8) `setHostOnlyControl` de un no-anfitrión se rechaza como
+`host_only`/`not_host`, y con el flag activo el núcleo bloquea las
+acciones de reproducción de invitados de **ambos** protocolos
+(`MayControl` = `!hostOnlyControl || isHost`, igual que el gating de
+`ControlActions` del Go).
 
 **Checklist verificado en campo (dos rondas de pruebas del mantenedor
 en dispositivos reales):** seguridad de sala tras salida/cierre del

@@ -1275,6 +1275,16 @@ async fn handle_control(
                 enqueue_json(client, &error);
                 return;
             };
+            // Invariante cross-protocol: con anfitrión Metrolist un invitado
+            // BitChord no cambia la pista global — la pide como sugerencia
+            // (ver `suggest_to_metro_host`). Con anfitrión BitChord (o sin
+            // sala Metrolist) sigue el flujo Go normal.
+            if suggest_to_metro_host(server, client, std::slice::from_ref(&track)).await {
+                send_control_activity(server, client, "setTrack").await;
+                broadcast_bc_state(server, client).await;
+                send_direct_state(server, client).await;
+                return;
+            }
             payload.action = ACTION_CHANGE_TRACK.into();
             payload.track_info = Some(pb::TrackInfo::from(&incoming_track_info(&track)));
             payload.position = frame.position_ms.unwrap_or(0);
@@ -1316,6 +1326,23 @@ async fn handle_control(
                     return;
                 }
             };
+            // Colaboración cross-protocol: si el anfitrión es Metrolist, un
+            // invitado BitChord no debe meter su pista directamente en la
+            // cola — la app Metrolist del anfitrión tiene el ajuste
+            // «Aprobar y poner en cola automáticamente sugerencias de
+            // canciones de los invitados», y el backend Go de BitChord no
+            // tiene sugerencias (todo entra directo). Cuando el anfitrión
+            // es Metrolist, la adición se entrega como sugerencia
+            // (SUGGESTION_RECEIVED al host): el toggle del anfitrión la
+            // aprueba sola si está activo, o espera su decisión si no. Con
+            // anfitrión BitChord se mantiene el comportamiento Go (entrada
+            // directa a la cola).
+            if suggest_to_metro_host(server, client, &tracks).await {
+                send_control_activity(server, client, "queueAdd").await;
+                broadcast_bc_state(server, client).await;
+                send_direct_state(server, client).await;
+                return;
+            }
             payload.action = ACTION_QUEUE_ADD.into();
             // Una adición por frame: la primera pista; las demás se aplican
             // en cascada con acciones adicionales.
@@ -1429,11 +1456,26 @@ async fn handle_control(
             send_control_activity(server, client, "queueMove").await;
             return;
         }
-        "next" => {
-            payload.action = ACTION_SKIP_NEXT.into();
-        }
-        "previous" => {
-            payload.action = ACTION_SKIP_PREV.into();
+        "next" | "previous" => {
+            // Con anfitrión Metrolist el salto no avanza la cola global (solo
+            // el anfitrión cambia la pista): el invitado pide la pista
+            // siguiente/anterior de la cola del núcleo como sugerencia, y el
+            // anfitrión decide con su toggle o el banner. Sin cola que saltar
+            // (fin/inicio), el error `end_of_queue` del núcleo sería igual al
+            // del Go, así que se deja pasar al flujo normal.
+            if let Some(track) = queue_step_track(server, client, action.as_str()).await
+                && suggest_to_metro_host(server, client, &[track]).await
+            {
+                send_control_activity(server, client, &action).await;
+                broadcast_bc_state(server, client).await;
+                send_direct_state(server, client).await;
+                return;
+            }
+            payload.action = if action == "next" {
+                ACTION_SKIP_NEXT.into()
+            } else {
+                ACTION_SKIP_PREV.into()
+            };
         }
         "setMaxMembers" | "roomLimits" => {
             // Control nativo (no playback): muta la extensión BitChord de la
@@ -2033,6 +2075,105 @@ fn map_core_error(code: &str) -> &'static str {
         "cannot_kick_self" => "bad_request",
         _ => "unknown_action",
     }
+}
+
+/// Resuelve la pista destino de un `Step(±1)` de BitChord (`next`/`previous`)
+/// sobre la cola del núcleo, con el mismo cursor que usa el `ACTION_SKIP_*`
+/// del núcleo: el índice de la pista actual dentro de la cola completa (−1 si
+/// no está). Devuelve `None` en fin/inicio de cola — el caso en el que el
+/// núcleo respondería `end_of_queue` igual que el Go, y no hay pista que
+/// pedir como sugerencia.
+async fn queue_step_track(
+    _server: &Arc<Server>,
+    client: &Arc<Client>,
+    action: &str,
+) -> Option<bitchord::IncomingTrack> {
+    let room = client.room()?;
+    let inner = room.inner.read();
+    let delta = if action == "next" { 1 } else { -1 };
+    let current_id = inner
+        .state
+        .current_track()
+        .map(|t| t.id().to_string())
+        .unwrap_or_default();
+    let current_index = inner
+        .state
+        .queue()
+        .iter()
+        .position(|t| t.id() == current_id)
+        .map(|i| i as i64)
+        .unwrap_or(-1);
+    let target = current_index + delta;
+    let queue_len = inner.state.queue().len() as i64;
+    if target < 0 || target >= queue_len {
+        return None;
+    }
+    let track = inner.state.queue().get(target as usize)?;
+    let info = track.to_info();
+    Some(bitchord::IncomingTrack {
+        video_id: info.id,
+        title: info.title,
+        artist: info.artist,
+        duration_ms: info.duration,
+        thumbnail_url: info.thumbnail,
+        from_autoplay: false,
+    })
+}
+
+/// Colaboración cross-protocol: cuando el emisor BitChord es un invitado y
+/// el anfitrión de la sala es un socket Metrolist, las acciones que en el
+/// protocolo Go cambian la cola o la pista (`queueAdd`, `setTrack`,
+/// `next`/`previous`) se entregan como SUGERENCIA en lugar de mutar el
+/// estado compartido. El protocolo Metrolist tiene el invariante de que
+/// SOLO el anfitrión cambia la pista: la app anfitriona ignora el
+/// CHANGE_TRACK de terceros, así que si un invitado BitChord la cambiara
+/// aquí, el anfitrión seguiría publicando PLAY con su viejo trackId y el
+/// núcleo lo rechazaría con `stale_track` cada 3 s para siempre. Como
+/// sugerencia, el ajuste «Aprobar automáticamente sugerencias» de la app
+/// anfitriona decide: la aprueba sola si está activo, o muestra el banner
+/// de sugerencia si no. Devuelve `true` cuando la(s) pista(s) se entregó
+/// como sugerencia (el flujo de la acción original no debe continuar).
+async fn suggest_to_metro_host(
+    server: &Arc<Server>,
+    client: &Arc<Client>,
+    tracks: &[bitchord::IncomingTrack],
+) -> bool {
+    let Some(room) = client.room() else {
+        return false;
+    };
+    // Solo invitados; el anfitrión BitChord muta su propia sala.
+    let (is_guest, host) = {
+        let inner = room.inner.read();
+        (inner.is_host(client), inner.host.clone())
+    };
+    if is_guest {
+        return false;
+    }
+    // Colaboración solo con anfitrión Metrolist (protocolo con sugerencias):
+    // su presencia es la condición, la notificación al host la hace el
+    // núcleo dentro de `suggest_track` (SUGGESTION_RECEIVED).
+    if !host.filter(|h| !h.is_bitchord()).is_some() {
+        return false;
+    }
+    // Una sugerencia por pista (el núcleo deduplica por pista+usuario).
+    for track in tracks {
+        let info = pb::TrackInfo::from(&incoming_track_info(track));
+        let payload = pb::SuggestTrackPayload {
+            track_info: Some(info),
+        };
+        let request =
+            wire::encode_envelope(MSG_TYPE_SUGGEST_TRACK, payload.encode_to_vec(), 0, false);
+        // La sugerencia se envía con la identidad del emisor BitChord: el
+        // núcleo la registra y notifica SUGGESTION_RECEIVED al anfitrión
+        // Metrolist (el host decide con su toggle o banner).
+        server
+            .handle_message(client, request.clone(), server.now_ms())
+            .await;
+        // Consumir el posible error de vuelta (duplicada/límite) para no
+        // ensuciar la cola del emisor: para BitChord la pista ya "se envió".
+        while client.take_message().is_some() {}
+    }
+    true
 }
 
 /// Difunde un frame `activity` con el detalle textual del original Go.
