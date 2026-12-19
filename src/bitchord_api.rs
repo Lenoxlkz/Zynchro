@@ -16,7 +16,7 @@ use crate::{
     codes::{alias_of, is_valid_code, normalize_code, resolve_alias},
     config::*,
     model::*,
-    server::{RoomInner, Server, error, wall_ms},
+    server::{RoomInner, Server, error, generate_id, wall_ms},
     validation::sanitize_string,
     wire::{self, pb},
 };
@@ -44,6 +44,12 @@ pub const BC_PLAY_LEAD_MS: i64 = 350;
 pub const BC_IDLE_TIMEOUT_MS: u64 = 900_000;
 /// Cadencia del heartbeat `state` hacia sockets BitChord (paridad con Go).
 pub const BC_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+/// Espera máxima del `POST /join` a la decisión del anfitrión Metrolist
+/// (toggle «aprobar automáticamente» o banner manual) antes de responder
+/// `pending: true` con el token de sesión del solicitante.
+pub const BC_JOIN_DECISION_WAIT: Duration = Duration::from_secs(15);
+/// Intervalo de sondeo interno mientras se espera la decisión del host.
+pub const BC_JOIN_DECISION_POLL: Duration = Duration::from_millis(100);
 
 /// Extensión de sala para el protocolo BitChord, en memoria (como el backend
 /// Go original): límite de miembros por sala, `hostOnlyControl` y avisos de
@@ -388,7 +394,7 @@ impl Server {
                 "maxMembers must be between 2 and 10.",
             );
         }
-        let client = match self.bc_client_for_rest(&display_name, body.avatar_url.clone()) {
+        let client = match self.bc_client_for_rest(&display_name, body.avatar_url.clone(), None) {
             Some(client) => client,
             None => {
                 return json_error(
@@ -445,6 +451,10 @@ impl Server {
         // Fijar la extensión BitChord de la sala recién creada: límite de
         // miembros solicitado (2–10) y hostOnlyControl=false por defecto.
         if let Some(room) = client.room() {
+            // El creador REST es anfitrión BitChord a todos los efectos
+            // (el protocolo no tiene prompt de aprobación): marca su socket
+            // para que joins posteriores del mismo protocolo se autoaprueben.
+            client.mark_bitchord();
             let mut inner = room.inner.write();
             inner.bc = BcRoomExt {
                 max_members: body
@@ -506,13 +516,25 @@ impl Server {
     }
 
     /// Crea un `Client` interno (sin socket) para una operación REST; se
-    /// elimina tras la petición si no acaba uniéndose a una sala.
-    fn bc_client_for_rest(&self, username: &str, _avatar: Option<String>) -> Option<Arc<Client>> {
+    /// elimina tras la petición si no acaba uniéndose a una sala. El `id`
+    /// opcional es el userId del body: preserva el asiento del dispositivo
+    /// en reingresos (sin duplicados de identidad).
+    fn bc_client_for_rest(
+        &self,
+        username: &str,
+        _avatar: Option<String>,
+        id: Option<&str>,
+    ) -> Option<Arc<Client>> {
         if self.registry.read().clients.len() >= MAX_CLIENTS {
             return None;
         }
+        let id = id
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| generate_id("user"));
         let client = self.new_client(String::new(), "bitchord-rest");
         let mut identity = client.identity.write();
+        identity.id = id;
         identity.username = username.to_string();
         identity.affiliation_started = true; // REST no negocia capabilities
         drop(identity);
@@ -542,8 +564,12 @@ fn validate_join_body(body: &JoinRequestBody) -> Result<String, ()> {
 // --------------------------- join / leave / snapshot -------------------------
 
 impl Server {
-    /// `POST /api/parties/{code}/join` — une un participante (BitChord no
-    /// requiere aprobación del host; se aprueba automáticamente).
+    /// `POST /api/parties/{code}/join` — une un participante. La aprobación
+    /// depende del anfitrión: con anfitrión Metrolist la solicitud queda
+    /// pendiente para su app (toggle «aprobar automáticamente» o banner) y
+    /// la respuesta espera su decisión; BitChord (sala creada por su REST o
+    /// anfitrión de su protocolo) no tiene aprobación → autoaprueba, como
+    /// el backend Go original.
     pub async fn bc_join_party(
         self: &Arc<Self>,
         request: &mut Request<hyper::body::Incoming>,
@@ -587,16 +613,17 @@ impl Server {
             if let Some(session) = session
                 && session.room_code == code
             {
-                let client = match self.bc_client_for_rest(&display_name, body.avatar_url.clone()) {
-                    Some(client) => client,
-                    None => {
-                        return json_error(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "server_full",
-                            "The party server is busy. Please try again in a few minutes.",
-                        );
-                    }
-                };
+                let client =
+                    match self.bc_client_for_rest(&display_name, body.avatar_url.clone(), None) {
+                        Some(client) => client,
+                        None => {
+                            return json_error(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "server_full",
+                                "The party server is busy. Please try again in a few minutes.",
+                            );
+                        }
+                    };
                 let request = wire::encode_envelope(
                     MSG_TYPE_RECONNECT,
                     pb::ReconnectPayload {
@@ -638,8 +665,125 @@ impl Server {
                 self.remove_client(&client).await;
             }
         }
-        // Unión nueva: join_room + aprobación automática por el host del núcleo.
-        let client = match self.bc_client_for_rest(&display_name, body.avatar_url.clone()) {
+        // Unión nueva: join_room sobre el núcleo; la aprobación depende del
+        // anfitrión. BitChord no tiene prompt de aprobación en su protocolo:
+        // con anfitrión BitChord el servidor autoaprueba (paridad Go). Con
+        // anfitrión **Metrolist** la solicitud queda PENDIENTE para que su
+        // app decida con el toggle «aprobar automáticamente» (1.1) o el
+        // banner manual — así el prompt aparece de verdad y el «Usuario
+        // unido» solo llega tras la aprobación real.
+        // Reingreso de un miembro previo: si el userId del body tiene una
+        // sesión desconectada revivible, se reconecta ese asiento (mismo
+        // user_id) en vez de crear uno nuevo — sin duplicados ni fantasma
+        // «Desconectado» en la lista.
+        let requested_id = body
+            .user_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        if let Some(id) = requested_id.as_deref() {
+            // Rejoin por userId: sesión desconectada revivible con ese id.
+            let revived_token = {
+                let inner = room.inner.read();
+                inner
+                    .disconnected
+                    .get(id)
+                    .filter(|_| !inner.clients.contains_key(id))
+                    .map(|_| ())
+            };
+            if let Some(()) = revived_token {
+                // Buscar el token de sesión activo-indexado para ese asiento.
+                let token = {
+                    let registry = self.registry.read();
+                    registry
+                        .user_tokens
+                        .get(&(code.clone(), id.to_owned()))
+                        .and_then(|tokens| tokens.iter().next().cloned())
+                };
+                if let Some(token) = token {
+                    let client = match self.bc_client_for_rest(
+                        &display_name,
+                        body.avatar_url.clone(),
+                        requested_id.as_deref(),
+                    ) {
+                        Some(client) => client,
+                        None => {
+                            return json_error(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "server_full",
+                                "The party server is busy. Please try again in a few minutes.",
+                            );
+                        }
+                    };
+                    let request = wire::encode_envelope(
+                        MSG_TYPE_RECONNECT,
+                        pb::ReconnectPayload {
+                            session_token: token,
+                        }
+                        .encode_to_vec(),
+                        0,
+                        false,
+                    );
+                    self.handle_message(&client, request, self.now_ms()).await;
+                    if client.room().is_some() {
+                        let now = self.now_ms();
+                        let (party, you) = {
+                            let room = client.room().unwrap();
+                            let inner = room.inner.read();
+                            let metas = self.bc_metas(&inner);
+                            (
+                                party_wire(&inner, &metas, now),
+                                members_wire(&inner, &metas)
+                                    .into_iter()
+                                    .find(|m| m.user_id == id)
+                                    .unwrap_or_default(),
+                            )
+                        };
+                        let user_token = {
+                            let identity = client.identity.read();
+                            identity.token.clone()
+                        };
+                        let body = serde_json::json!({
+                            // Cara pública BitChord: alias de 6 (ver bc_create_party).
+                            "code": alias_of(&code),
+                            "token": user_token,
+                            "you": you,
+                            "party": party,
+                        });
+                        return json_response(StatusCode::OK, serde_json::to_vec(&body).unwrap());
+                    }
+                    // Sesión ya no revivable: limpiar y caer al join normal.
+                    self.remove_client(&client).await;
+                }
+            } else if inner_seat_held(&room, id) {
+                // Asiento vivo con el mismo userId (la app BitChord re-entra
+                // tras salir sin /leave o con un WS caído): se expulsa la
+                // sesión muerta — disconnect del núcleo — y el join de abajo
+                // toma el asiento con el mismo userId (sin duplicado).
+                let old = {
+                    let inner = room.inner.read();
+                    inner.clients.get(id).cloned()
+                };
+                if let Some(old) = old {
+                    if old.is_closed() {
+                        let _gate = room.sync_gate.lock().await;
+                        self.disconnect_locked(&old, &room);
+                    } else {
+                        // Sesión viva con socket abierto: sustitución de
+                        // asiento (rejoin forzado) como hace el Go con el
+                        // mismo userId de dispositivo.
+                        old.hard_close();
+                        let _gate = room.sync_gate.lock().await;
+                        self.disconnect_locked(&old, &room);
+                    }
+                }
+            }
+        }
+        let client = match self.bc_client_for_rest(
+            &display_name,
+            body.avatar_url.clone(),
+            requested_id.as_deref(),
+        ) {
             Some(client) => client,
             None => {
                 return json_error(
@@ -649,6 +793,7 @@ impl Server {
                 );
             }
         };
+        // Identidad estable: bc_client_for_rest ya fijó el userId del body.
         let request = wire::encode_envelope(
             MSG_TYPE_JOIN_ROOM,
             pb::JoinRoomPayload {
@@ -682,83 +827,174 @@ impl Server {
             return json_error(status, code_out, &message);
         };
         drop(room_ref);
-        // La aprobación automática no debe tomar `sync_gate` aquí: el núcleo
-        // `join_room` ya tomó el gate al procesar la petición, y `handle_message`
-        // (APPROVE_JOIN) lo vuelve a tomar — un tercer lock en este punto
-        // interbloquearía la petición REST.
-        let approved = {
-            // Aprobar automáticamente el join pendiente desde el lado host.
-            let pending: Option<(String, String)> = {
+        // ¿Autoaprueba el servidor? Solo con anfitrión BitChord (sin prompt).
+        let host_is_bitchord = {
+            let inner = room.inner.read();
+            inner.host.as_ref().is_some_and(|h| h.is_bitchord())
+        };
+        if !host_is_bitchord {
+            // Anfitrión Metrolist: el join queda pendiente para su app y la
+            // respuesta HTTP espera su decisión (long-poll). El toggle 1.1
+            // «aprobar automáticamente» de la app anfitriona emite el
+            // APPROVE_JOIN del núcleo apenas llega el join_request; el banner
+            // manual emite APPROVE/REJECT al tocar aceptar/rechazar. Aquí se
+            // observa el destino de la solicitud hasta 15 s.
+            let deadline = tokio::time::Instant::now() + BC_JOIN_DECISION_WAIT;
+            loop {
+                if client.room().is_some() {
+                    // Aprobado por el anfitrión (toggle o banner): sesión viva.
+                    let token = {
+                        let identity = client.identity.read();
+                        identity.token.clone()
+                    };
+                    let now = self.now_ms();
+                    let (party, you) = {
+                        let room = client.room().unwrap();
+                        let inner = room.inner.read();
+                        let metas = self.bc_metas(&inner);
+                        (
+                            party_wire(&inner, &metas, now),
+                            members_wire(&inner, &metas)
+                                .into_iter()
+                                .find(|m| m.user_id == client.id())
+                                .unwrap_or_default(),
+                        )
+                    };
+                    let body = serde_json::json!({
+                        // Cara pública BitChord: alias de 6 (ver bc_create_party).
+                        "code": alias_of(&code),
+                        "token": token,
+                        "you": you,
+                        "party": party,
+                    });
+                    return json_response(StatusCode::OK, serde_json::to_vec(&body).unwrap());
+                }
+                // Rechazo explícito: el núcleo emitió join_rejected al invitado.
+                let rejected = client
+                    .take_message()
+                    .and_then(|m| wire::decode_request(m).ok())
+                    .map(|m| m.msg_type == MSG_TYPE_JOIN_REJECTED);
+                if let Some(true) = rejected {
+                    self.remove_client(&client).await;
+                    return json_error(
+                        StatusCode::FORBIDDEN,
+                        "join_rejected",
+                        "The host rejected the join request.",
+                    );
+                }
+                // Desconexión de la sala (p. ej. sala cerrada) o timeout.
+                if client.is_closed() || tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(BC_JOIN_DECISION_POLL).await;
+            }
+            // Timeout sin decisión del anfitrión: la solicitud sigue
+            // pendiente (el banner puede aprobarla más tarde); el cliente
+            // BitChord reintenta con su token de sesión al reconectar WS.
+            let pending_alive = {
                 let inner = room.inner.read();
-                inner
-                    .pending_joins
-                    .get(&client.id())
-                    .map(|c| (c.id(), c.username()))
+                inner.pending_joins.contains_key(&client.id())
             };
-            pending.map(|(user_id, _)| user_id)
-        };
-        let Some(user_id) = approved else {
-            self.remove_client(&client).await;
-            return json_error(
-                StatusCode::NOT_FOUND,
-                "no_such_party",
-                "No party with that code.",
+            if pending_alive {
+                let token = {
+                    let identity = client.identity.read();
+                    identity.token.clone()
+                };
+                let now = self.now_ms();
+                let party = {
+                    let inner = room.inner.read();
+                    party_wire(&inner, &self.bc_metas(&inner), now)
+                };
+                let body = serde_json::json!({
+                    // Cara pública BitChord: alias de 6 (ver bc_create_party).
+                    "code": alias_of(&code),
+                    "token": token,
+                    "party": party,
+                    "pending": true,
+                });
+                json_response(StatusCode::OK, serde_json::to_vec(&body).unwrap())
+            } else {
+                // La solicitud desapareció (sala cerrada/limpieza): no colgar.
+                self.remove_client(&client).await;
+                json_error(
+                    StatusCode::NOT_FOUND,
+                    "no_such_party",
+                    "No party with that code.",
+                )
+            }
+        } else {
+            // La aprobación automática no debe tomar `sync_gate` aquí: el núcleo
+            // `join_room` ya tomó el gate al procesar la petición, y `handle_message`
+            // (APPROVE_JOIN) lo vuelve a tomar — un tercer lock en este punto
+            // interbloquearía la petición REST.
+            let approved = {
+                // Aprobar automáticamente el join pendiente desde el lado host.
+                let inner = room.inner.read();
+                inner.pending_joins.get(&client.id()).map(|c| c.id())
+            };
+            let Some(user_id) = approved else {
+                self.remove_client(&client).await;
+                return json_error(
+                    StatusCode::NOT_FOUND,
+                    "no_such_party",
+                    "No party with that code.",
+                );
+            };
+            let request = wire::encode_envelope(
+                MSG_TYPE_APPROVE_JOIN,
+                pb::ApproveJoinPayload { user_id }.encode_to_vec(),
+                0,
+                false,
             );
-        };
-        let request = wire::encode_envelope(
-            MSG_TYPE_APPROVE_JOIN,
-            pb::ApproveJoinPayload { user_id }.encode_to_vec(),
-            0,
-            false,
-        );
-        let host_client = {
-            let inner = room.inner.read();
-            inner.host.clone()
-        };
-        let Some(host_client) = host_client else {
-            self.remove_client(&client).await;
-            return json_error(
-                StatusCode::NOT_FOUND,
-                "no_such_party",
-                "No party with that code.",
-            );
-        };
-        self.handle_message(&host_client, request, self.now_ms())
-            .await;
-        // El cliente debe estar ahora en la sala con su token.
-        if client.room().is_none() {
-            self.remove_client(&client).await;
-            return json_error(
-                StatusCode::NOT_FOUND,
-                "no_such_party",
-                "No party with that code.",
-            );
+            let host_client = {
+                let inner = room.inner.read();
+                inner.host.clone()
+            };
+            let Some(host_client) = host_client else {
+                self.remove_client(&client).await;
+                return json_error(
+                    StatusCode::NOT_FOUND,
+                    "no_such_party",
+                    "No party with that code.",
+                );
+            };
+            self.handle_message(&host_client, request, self.now_ms())
+                .await;
+            // El cliente debe estar ahora en la sala con su token.
+            if client.room().is_none() {
+                self.remove_client(&client).await;
+                return json_error(
+                    StatusCode::NOT_FOUND,
+                    "no_such_party",
+                    "No party with that code.",
+                );
+            }
+            let token = {
+                let identity = client.identity.read();
+                identity.token.clone()
+            };
+            let now = self.now_ms();
+            let (party, you) = {
+                let room = client.room().unwrap();
+                let inner = room.inner.read();
+                let metas = self.bc_metas(&inner);
+                (
+                    party_wire(&inner, &metas, now),
+                    members_wire(&inner, &metas)
+                        .into_iter()
+                        .find(|m| m.user_id == client.id())
+                        .unwrap_or_default(),
+                )
+            };
+            let body = serde_json::json!({
+                // Cara pública BitChord: alias de 6 (ver bc_create_party).
+                "code": alias_of(&code),
+                "token": token,
+                "you": you,
+                "party": party,
+            });
+            json_response(StatusCode::OK, serde_json::to_vec(&body).unwrap())
         }
-        let token = {
-            let identity = client.identity.read();
-            identity.token.clone()
-        };
-        let now = self.now_ms();
-        let (party, you) = {
-            let room = client.room().unwrap();
-            let inner = room.inner.read();
-            let metas = self.bc_metas(&inner);
-            (
-                party_wire(&inner, &metas, now),
-                members_wire(&inner, &metas)
-                    .into_iter()
-                    .find(|m| m.user_id == client.id())
-                    .unwrap_or_default(),
-            )
-        };
-        let body = serde_json::json!({
-            // Cara pública BitChord: alias de 6 (ver bc_create_party).
-            "code": alias_of(&code),
-            "token": token,
-            "you": you,
-            "party": party,
-        });
-        json_response(StatusCode::OK, serde_json::to_vec(&body).unwrap())
     }
 
     /// `POST /api/parties/{code}/leave` — desconexión limpia vía token.
@@ -922,7 +1158,7 @@ pub(crate) async fn bc_reconnect_socket(
 ) {
     // La sesión solo es reclamable una vez; si otra reconexión ganó la
     // carrera, el núcleo rechazará y este socket se cierra limpio.
-    let Some(client) = server.bc_client_for_rest(&session.username, None) else {
+    let Some(client) = server.bc_client_for_rest(&session.username, None, None) else {
         let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
         return;
     };
@@ -1002,6 +1238,56 @@ pub(crate) async fn run_bitchord_socket(
             )
         };
         enqueue_json(&client, &welcome);
+    }
+    // Bienvenida diferida: un solicitante pendiente (aún sin asiento) la
+    // recibe cuando el anfitrión lo aprueba. `join_approved` del núcleo ya
+    // está encolado (fase REST sin framing): se purga arriba y aquí se
+    // observa el asiento hasta 15 s, hora en la que el banner decide.
+    let deferred_welcome = client.room().is_none();
+    let welcome_deadline = tokio::time::Instant::now() + BC_JOIN_DECISION_WAIT;
+    while deferred_welcome && tokio::time::Instant::now() < welcome_deadline {
+        if client.aborted.load(Ordering::Acquire) || client.is_closed() {
+            break;
+        }
+        if let Some(room) = client.room() {
+            let now = server.now_ms();
+            let welcome = {
+                let inner = room.inner.read();
+                let metas = server.bc_metas(&inner);
+                let user_id = client.id();
+                let you = members_wire(&inner, &metas)
+                    .into_iter()
+                    .find(|m| m.user_id == user_id)
+                    .unwrap_or_default();
+                WelcomeFrame {
+                    kind: "welcome",
+                    you,
+                    party: party_wire(&inner, &metas, now),
+                    server_ms: now,
+                }
+            };
+            enqueue_json(&client, &welcome);
+            break;
+        }
+        if client
+            .take_message()
+            .and_then(|m| wire::decode_request(m).ok())
+            .is_some_and(|m| m.msg_type == MSG_TYPE_JOIN_REJECTED)
+        {
+            // Rechazado: frame `bye` + cierre, la señal que la app BitChord
+            // entiende para salir del estado «uniéndose».
+            let bye = serde_json::json!({
+                "type": "bye",
+                "reason": "join_rejected",
+            });
+            if let Ok(payload) = serde_json::to_vec(&bye) {
+                let _ = crate::websocket::write_text_frame(&mut stream, &payload).await;
+            }
+            client.close(1008, "join_rejected");
+            server.remove_client(&client).await;
+            return;
+        }
+        tokio::time::sleep(BC_JOIN_DECISION_POLL).await;
     }
     let mut input = bytes::BytesMut::with_capacity(512);
     input.extend_from_slice(&initial);
@@ -2226,6 +2512,12 @@ fn return_activity_default(other: &str) -> &str {
         "queueRemove" => "Removed a track from the queue",
         _ => other,
     }
+}
+
+/// ¿El asiento `id` está vivo (conectado) en la sala? Auxiliar del flujo
+/// de join REST para distinguir reingresos con userId ya ocupado.
+fn inner_seat_held(room: &crate::server::Room, id: &str) -> bool {
+    room.inner.read().clients.contains_key(id)
 }
 
 /// Difunde un frame JSON a una lista de sockets (solo BitChord; los sockets

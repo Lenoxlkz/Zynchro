@@ -1,7 +1,7 @@
 # metrolist-bridge
 
 [![CI](https://github.com/Lenoxlkz/metrolist-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/Lenoxlkz/metrolist-bridge/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/tests-189%20passed-brightgreen)](#test-suite)
+[![Tests](https://img.shields.io/badge/tests-191%20passed-brightgreen)](#test-suite)
 [![Rust](https://img.shields.io/badge/rust-1.100-orange)](./rust-toolchain.toml)
 [![Deploy](https://img.shields.io/badge/deploy-Docker%20%7C%20Render%20%7C%20Railway%20%7C%20VPS-informational)](#deployment-render--railway--vps)
 
@@ -116,7 +116,7 @@ the original WebSocket/Protobuf+gzip protocol.
 
 ## Test suite
 
-`cargo test` — **189 tests, all green** (suite snapshot):
+`cargo test` — **191 tests, all green** (suite snapshot):
 
 | Suite | Tests | Covers |
 | --- | --- | --- |
@@ -125,7 +125,7 @@ the original WebSocket/Protobuf+gzip protocol.
 | `parity_rooms_playback` | 30 | room/playback semantics parity incl. queue `Step(±1)` skips |
 | `parity_lifecycle_sync` | 29 | reconnects, failover, cleanup, code formats |
 | `server_smoke` | 30 | end-to-end Metrolist WS flows incl. `/`, `/ws/` handshake aliases |
-| `bridge_integration` | 9 | REST lifecycle, auth, shared-room sync both ways, 6↔8 code alias, stale-token WS reconnect, guest BitChord actions → suggestions with a Metrolist host (round 3) |
+| `bridge_integration` | 12 | REST lifecycle, auth, shared-room sync both ways, 6↔8 code alias, stale-token WS reconnect, guest BitChord actions → suggestions with a Metrolist host, manual host approval/rejection of pending joins and duplicate-free rejoin with the same userId (round 3) |
 | `bitchord_native_controls` | 7 | welcome, setMaxMembers/roomLimits, kick, autoplay, setHostOnlyControl + lock, setTrack+isPlaying auto-play |
 | in-crate unit tests | 45 | codes, wire, models |
 
@@ -387,10 +387,11 @@ al original WebSocket/Protobuf+gzip.
 
 ## Suite de pruebas
 
-`cargo test` — **189 tests en verde**: 22 de persistencia, 15 de códec,
+`cargo test` — **191 tests en verde**: 22 de persistencia, 15 de códec,
 30+29 de paridad de salas/ciclo de vida, 30 de humo end-to-end Metrolist
-(incluye el handshake por `/`, `/ws/` y `/ws`), 9 de integración híbrida
-(REST+auth+sala compartida y sugerencias cross-protocol), 7 de controles
+(incluye el handshake por `/`, `/ws/` y `/ws`), 12 de integración híbrida
+(REST+auth+sala compartida, sugerencias cross-protocol y aprobación
+manual de joins del anfitrión Metrolist), 7 de controles
 nativos BitChord y 45 de unidad internas
 (`setHostOnlyControl` con bloqueo de invitado y `setTrack`+`isPlaying`
 con auto-play). La CI de
@@ -471,6 +472,16 @@ anfitriona — funcionan sobre este puente sin cambios; las notificaciones
 de solicitud de unión y de sugerencia se entregan al anfitrión
 exactamente como define el protocolo upstream (verificado contra el
 `handleJoinRequest`/`handleSuggestion` propios de la app).
+**Corrección de campo (ronda 4):** con el 1.1 desactivado, el `POST /join`
+de un invitado BitChord quedaba auto-aprobado por el servidor (el
+protocolo BitChord no tiene banner), así que el anfitrión Metrolist nunca
+veía la solicitud — y su approve posterior rebotaba con «Join request not
+found»; el reingreso forjaba un `user_id` nuevo y dejaba el asiento viejo
+como «Desconectado» duplicado. Ahora el join con anfitrión Metrolist queda
+PENDIENTE de verdad: el `POST` espera la decisión real (long-poll 15 s),
+el banner del anfitrión aprueba/rechaza, el reingreso reutiliza el
+`userId` del cuerpo y reemplaza el asiento muerto (sin duplicados), y
+`approve_join` reactiva el asiento existente en vez de añadir otro.
 (8) `setHostOnlyControl` de un no-anfitrión se rechaza como
 `host_only`/`not_host`, y con el flag activo el núcleo bloquea las
 acciones de reproducción de invitados de **ambos** protocolos

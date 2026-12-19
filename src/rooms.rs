@@ -201,7 +201,7 @@ impl Server {
         let _gate = room.sync_gate.lock().await;
         let id = client.id();
         let host = {
-            let registry = self.registry.write();
+            let mut registry = self.registry.write();
             if !registry.registered(&room) {
                 return Err(error("room_not_found", "Room not found"));
             }
@@ -237,6 +237,18 @@ impl Server {
                 identity.pending = Arc::downgrade(&room);
             }
             inner.pending_joins.insert(id.clone(), client.clone());
+            // El token de sesión se genera aquí (identidad del solicitante)
+            // y se indexa a la sala de inmediato: los clientes BitChord que
+            // quedan a la espera de aprobación del anfitrión ya pueden abrir
+            // su WS (la validación pre-upgrade reconoce el asiento).
+            if client.identity.read().token.is_empty() {
+                let pending_token = generate_token();
+                client.identity.write().token = pending_token.clone();
+                registry
+                    .active_tokens
+                    .insert(pending_token.clone(), client.clone());
+                registry.index_token(&room.code, &id, &pending_token);
+            }
             if inner.host_disconnected_at.is_none() {
                 inner.host.clone()
             } else {
@@ -268,7 +280,7 @@ impl Server {
             .room()
             .ok_or_else(|| error("not_in_room", "You are not in a room"))?;
         let _gate = room.sync_gate.lock().await;
-        let token = generate_token();
+        let token;
         let (joining, state, clients, username) = {
             let mut registry = self.registry.write();
             let mut inner = room.inner.write();
@@ -303,18 +315,40 @@ impl Server {
                 }
                 identity.room = Arc::downgrade(&room);
                 identity.pending = Weak::new();
-                identity.token = token.clone();
+                // Token de la sesión pendiente (join_room ya lo generó e
+                // indexó; el cliente BitChord espera su WS con él). Si faltara
+                // (client del protocolo Metrolist puro), se genera uno.
+                if identity.token.is_empty() {
+                    identity.token = generate_token();
+                }
+                token = identity.token.clone();
                 identity.username.clone()
             };
             inner.pending_joins.remove(&p.user_id);
             inner.clients.insert(p.user_id.clone(), joining.clone());
             inner.empty_since = None;
-            inner.state.users.push(UserInfo {
-                user_id: p.user_id.clone(),
-                username: username.clone(),
-                is_host: false,
-                is_connected: true,
-            });
+            // Sin duplicados en la lista de miembros: el reingreso de un
+            // usuario desconectado reactiva su asiento (el mismo user_id ya
+            // está en users con is_connected=false) y no añade una entrada
+            // nueva — el fantasma «Desconectado» desaparece al aprobar.
+            if let Some(user) = inner
+                .state
+                .users
+                .iter_mut()
+                .find(|user| user.user_id == p.user_id)
+            {
+                user.is_connected = true;
+                user.username = username.clone();
+                user.is_host = false;
+            } else {
+                inner.state.users.push(UserInfo {
+                    user_id: p.user_id.clone(),
+                    username: username.clone(),
+                    is_host: false,
+                    is_connected: true,
+                });
+            }
+            inner.disconnected.remove(&p.user_id);
             registry
                 .active_tokens
                 .insert(token.clone(), joining.clone());

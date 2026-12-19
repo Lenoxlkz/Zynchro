@@ -484,8 +484,25 @@ impl Server {
                         .cloned()
                         .filter(|c| c.room().is_some_and(|r| r.code == code))
                 };
+                // Unión pendiente de aprobación (host Metrolist con el 1.1
+                // desactivado): el token ya está indexado a la sala aunque el
+                // cliente aún no ocupa el asiento. Se acepta el upgrade: el
+                // socket abre y recibe `members`/`state` cuando el host lo
+                // aprueba (el `welcome` se envía al hallar el asiento).
+                let pending_member = member.is_none()
+                    && !{
+                        let registry = self.registry.read();
+                        registry.sessions.contains_key(&token)
+                    }
+                    && {
+                        let registry = self.registry.read();
+                        registry
+                            .room_tokens
+                            .get(&code)
+                            .is_some_and(|tokens| tokens.contains(&token))
+                    };
                 let mut session_reconnect: Option<crate::model::Session> = None;
-                if member.is_none() {
+                if member.is_none() && !pending_member {
                     let known_party = self.registry.read().rooms.contains_key(&code);
                     if !known_party {
                         return Ok(crate::bitchord_api::bc_ws_text_error(
@@ -542,6 +559,13 @@ impl Server {
                         .await;
                     });
                 } else {
+                    let member = member.or_else(|| {
+                        // Miembro pendiente de aprobación: el token indexado
+                        // apunta al cliente en espera (join_room lo dejó en
+                        // active_tokens); reusar su asiento para el socket.
+                        let registry = self.registry.read();
+                        registry.active_tokens.get(&token).cloned()
+                    });
                     let Some(member) = member else {
                         return Ok(crate::bitchord_api::bc_ws_text_error(
                             StatusCode::UNAUTHORIZED,

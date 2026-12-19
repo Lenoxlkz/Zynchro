@@ -374,25 +374,46 @@ async fn shared_room_protobuf_host_and_json_guest_sync_playback() {
     assert_eq!(code.len(), 8); // canónico Metrolist
 
     // --- Guest BitChord por REST (mismo código, sin ambigüedad O/I/L) ---
-    let join_body = r#"{"userId":"u2","deviceId":"d2","displayName":"Bob"}"#;
-    let path = format!("/api/parties/{code}/join");
-    let (status, body) = running
-        .request(
-            "POST",
-            &path,
-            "Content-Type: application/json\r\n",
-            Some(join_body),
-        )
-        .await;
-    assert_eq!(status, 200, "{body}");
-    let joined: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(joined["party"]["members"].as_array().unwrap().len(), 2);
-    let bob_token = joined["token"].as_str().unwrap().to_string();
-
-    // El host Metrolist recibe el join_request del huésped BitChord y lo aprueba.
+    // Host Metrolist → el join queda PENDIENTE: el POST no responde hasta
+    // que el anfitrión decide (long-poll). Se lanza la petición y el host
+    // aprueba desde su banner (el toggle 1.1 de su app emite APPROVE_JOIN).
+    let join_handle = {
+        let address = running.address;
+        let path = format!("/api/parties/{code}/join");
+        let join_body = r#"{"userId":"u2","deviceId":"d2","displayName":"Bob"}"#;
+        tokio::spawn(async move {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let body_bytes = join_body.as_bytes();
+            let head = format!(
+                "POST {path} HTTP/1.1\r\nHost: {address}\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n",
+                body_bytes.len(),
+            );
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(body_bytes).await.unwrap();
+            let mut response = Vec::new();
+            tokio::time::timeout(Duration::from_secs(20), stream.read_to_end(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            let text = String::from_utf8_lossy(&response).into_owned();
+            let status = text
+                .split_once(' ')
+                .and_then(|(_, rest)| rest.split_once(' '))
+                .map(|(code, _)| code.parse::<u16>().unwrap())
+                .unwrap_or(0);
+            let body = text
+                .split_once("\r\n\r\n")
+                .map(|(_, body)| body.to_string())
+                .unwrap_or_default();
+            (status, body)
+        })
+    };
+    // El host Metrolist recibe el join_request del huésped BitChord...
     let join_request: pb::JoinRequestPayload =
         ws_next(&mut host_socket).await.decode_payload().unwrap();
     assert_eq!(join_request.username, "Bob");
+    // ...y lo aprueba desde el banner (o su toggle 1.1 auto).
     host_socket
         .send(Message::Binary(wire::encode_envelope(
             MSG_TYPE_APPROVE_JOIN,
@@ -405,7 +426,14 @@ async fn shared_room_protobuf_host_and_json_guest_sync_playback() {
         )))
         .await
         .unwrap();
-    // user_joined llega al host.
+    // La respuesta REST se completa con la aprobación.
+    let (status, body) = join_handle.await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    let joined: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(joined["party"]["members"].as_array().unwrap().len(), 2);
+    let bob_token = joined["token"].as_str().unwrap().to_string();
+
+    // user_joined llega al host (solo tras la aprobación real).
     let user_joined: pb::UserJoinedPayload =
         ws_next(&mut host_socket).await.decode_payload().unwrap();
     assert_eq!(user_joined.username, "Bob");
@@ -726,14 +754,16 @@ async fn canonical_eight_with_six_alias_shared_across_apps() {
 
     // Unirse con el alias de 6 (lo que teclea BitChord) y con el canónico
     // de 8 (lo que teclea Metrolist en sus 8 celdas tras leer fullCode).
-    for code in [&alias, &full] {
-        let join_body = r#"{"userId":"g1","deviceId":"g1d","displayName":"Guest"}"#;
+    // Host BitChord (sala creada por REST): autoaprobado por el servidor.
+    for (code, uid) in [(&alias, "g1"), (&full, "g2")] {
+        let join_body =
+            format!(r#"{{"userId":"{uid}","deviceId":"{uid}d","displayName":"Guest"}}"#);
         let (status, body) = running
             .request(
                 "POST",
                 &format!("/api/parties/{code}/join"),
                 "Content-Type: application/json\r\n",
-                Some(join_body),
+                Some(&join_body),
             )
             .await;
         assert_eq!(status, 200, "{body} {code}");
@@ -881,21 +911,61 @@ async fn bc_guest_actions_become_suggestions_to_metro_host() {
     let created: pb::RoomCreatedPayload = ws_next(&mut host_socket).await.decode_payload().unwrap();
     let code = created.room_code;
 
-    // --- Guest BitChord por REST + auto-aprobación del puente ---
-    let join_body = r#"{"userId":"u2","deviceId":"d2","displayName":"Bob"}"#;
-    let (status, body) = running
-        .request(
-            "POST",
-            &format!("/api/parties/{code}/join"),
-            "Content-Type: application/json\r\n",
-            Some(join_body),
-        )
-        .await;
+    // --- Guest BitChord por REST; host Metrolist → aprobación del banner ---
+    // El POST queda a la espera (long-poll) hasta que el anfitrión decide.
+    let join_handle = {
+        let address = running.address;
+        let path = format!("/api/parties/{code}/join");
+        let join_body = r#"{"userId":"u2","deviceId":"d2","displayName":"Bob"}"#;
+        tokio::spawn(async move {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let body_bytes = join_body.as_bytes();
+            let head = format!(
+                "POST {path} HTTP/1.1\r\nHost: {address}\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n",
+                body_bytes.len(),
+            );
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(body_bytes).await.unwrap();
+            let mut response = Vec::new();
+            tokio::time::timeout(Duration::from_secs(20), stream.read_to_end(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            let text = String::from_utf8_lossy(&response).into_owned();
+            let status = text
+                .split_once(' ')
+                .and_then(|(_, rest)| rest.split_once(' '))
+                .map(|(code, _)| code.parse::<u16>().unwrap())
+                .unwrap_or(0);
+            let body = text
+                .split_once("\r\n\r\n")
+                .map(|(_, body)| body.to_string())
+                .unwrap_or_default();
+            (status, body)
+        })
+    };
+    // El host ve la solicitud real y la aprueba (banner / toggle 1.1).
+    let join_request: pb::JoinRequestPayload =
+        ws_next(&mut host_socket).await.decode_payload().unwrap();
+    assert_eq!(join_request.username, "Bob");
+    host_socket
+        .send(Message::Binary(wire::encode_envelope(
+            MSG_TYPE_APPROVE_JOIN,
+            pb::ApproveJoinPayload {
+                user_id: join_request.user_id,
+            }
+            .encode_to_vec(),
+            0,
+            false,
+        )))
+        .await
+        .unwrap();
+    let (status, body) = join_handle.await.unwrap();
     assert_eq!(status, 200, "{body}");
     let joined: serde_json::Value = serde_json::from_str(&body).unwrap();
     let bob_token = joined["token"].as_str().unwrap().to_string();
-    // Consumir el join_request+user_joined que ve el host por la aprobación.
-    let _join: pb::JoinRequestPayload = ws_next(&mut host_socket).await.decode_payload().unwrap();
+    // Consumir el user_joined que ve el host tras su aprobación.
     let _uj: pb::UserJoinedPayload = ws_next(&mut host_socket).await.decode_payload().unwrap();
 
     // El host publica una pista inicial (para que haya algo que "cambiar").
@@ -1028,4 +1098,266 @@ async fn bc_guest_actions_become_suggestions_to_metro_host() {
     bc_socket.close(None).await.unwrap();
     host_socket.close(None).await.unwrap();
     running.stop().await;
+}
+
+// --------------------- Regresión bug 1.1: aprobación manual -----------------
+
+/// Con anfitrión Metrolist y el 1.1 desactivado, el join de un invitado
+/// BitChord queda PENDIENTE: el host ve el `join_request` (banner) y la
+/// respuesta REST del invitado no llega hasta su decisión. Al aprobar,
+/// llega `user_joined` al host y el join REST responde 200 con `you`.
+/// Antes: el servidor autoaprueba siempre, el banner nunca aparece y el
+/// approve del host rebota con "Join request not found".
+#[tokio::test]
+async fn metro_host_pending_join_requires_manual_approval() {
+    let running = Running::start().await;
+    let mut host_socket = metro_host_socket(&running).await;
+
+    let created: pb::RoomCreatedPayload = ws_next(&mut host_socket).await.decode_payload().unwrap();
+    let code = created.room_code;
+
+    // Join REST del invitado: queda a la espera del anfitrión.
+    let join_handle = {
+        let address = running.address;
+        let path = format!("/api/parties/{code}/join");
+        let join_body = r#"{"userId":"u2","deviceId":"d2","displayName":"Bob"}"#;
+        tokio::spawn(async move { http_join(address, path, join_body.to_string()).await })
+    };
+    // El host recibe la solicitud en su banner.
+    let join_request: pb::JoinRequestPayload =
+        ws_next(&mut host_socket).await.decode_payload().unwrap();
+    assert_eq!(join_request.username, "Bob");
+    // Sin decisión aún: el join sigue pendiente (nada más que leer).
+    // El host aprueba desde el banner.
+    host_socket
+        .send(Message::Binary(wire::encode_envelope(
+            MSG_TYPE_APPROVE_JOIN,
+            pb::ApproveJoinPayload {
+                user_id: join_request.user_id,
+            }
+            .encode_to_vec(),
+            0,
+            false,
+        )))
+        .await
+        .unwrap();
+    // user_joined solo llega tras la aprobación real.
+    let user_joined: pb::UserJoinedPayload =
+        ws_next(&mut host_socket).await.decode_payload().unwrap();
+    assert_eq!(user_joined.username, "Bob");
+    // La respuesta REST se completa con la aprobación.
+    let (status, body) = join_handle.await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    let joined: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(joined["you"]["displayName"], "Bob");
+    assert_eq!(joined["party"]["members"].as_array().unwrap().len(), 2);
+
+    host_socket.close(None).await.unwrap();
+    running.stop().await;
+}
+
+/// Rechazo explícito del anfitrión: la respuesta REST del invitado es 403
+/// `join_rejected` y NO queda fantasma en la lista de miembros.
+#[tokio::test]
+async fn metro_host_pending_join_reject_returns_403() {
+    let running = Running::start().await;
+    let mut host_socket = metro_host_socket(&running).await;
+
+    let created: pb::RoomCreatedPayload = ws_next(&mut host_socket).await.decode_payload().unwrap();
+    let code = created.room_code;
+
+    let join_handle = {
+        let address = running.address;
+        let path = format!("/api/parties/{code}/join");
+        let join_body = r#"{"userId":"u2","deviceId":"d2","displayName":"Bob"}"#;
+        tokio::spawn(async move { http_join(address, path, join_body.to_string()).await })
+    };
+    let join_request: pb::JoinRequestPayload =
+        ws_next(&mut host_socket).await.decode_payload().unwrap();
+    host_socket
+        .send(Message::Binary(wire::encode_envelope(
+            MSG_TYPE_REJECT_JOIN,
+            pb::RejectJoinPayload {
+                user_id: join_request.user_id,
+                reason: "no".into(),
+            }
+            .encode_to_vec(),
+            0,
+            false,
+        )))
+        .await
+        .unwrap();
+    let (status, body) = join_handle.await.unwrap();
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains("join_rejected"), "{body}");
+
+    // Preview: solo el anfitrión — sin miembros fantasma.
+    let (_status, body) = running
+        .request("GET", &format!("/api/parties/{code}/preview"), "", None)
+        .await;
+    let preview: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(preview["memberCount"], 1);
+
+    host_socket.close(None).await.unwrap();
+    running.stop().await;
+}
+
+/// Regresión del duplicado: un invitado aprobado se cae sin leave (asiento
+/// «Desconectado»), reingresa con su userId → revive su asiento (un solo
+/// miembro con ese id, sin duplicado) y su WS recibe `welcome`.
+#[tokio::test]
+async fn rejoin_with_same_user_id_revives_seat_without_duplicate() {
+    let running = Running::start().await;
+    let mut host_socket = metro_host_socket(&running).await;
+
+    let created: pb::RoomCreatedPayload = ws_next(&mut host_socket).await.decode_payload().unwrap();
+    let code = created.room_code;
+
+    // Primer ingreso aprobado.
+    let join_handle = {
+        let address = running.address;
+        let path = format!("/api/parties/{code}/join");
+        let join_body = r#"{"userId":"u2","deviceId":"d2","displayName":"Bob"}"#;
+        tokio::spawn(async move { http_join(address, path, join_body.to_string()).await })
+    };
+    let join_request: pb::JoinRequestPayload =
+        ws_next(&mut host_socket).await.decode_payload().unwrap();
+    host_socket
+        .send(Message::Binary(wire::encode_envelope(
+            MSG_TYPE_APPROVE_JOIN,
+            pb::ApproveJoinPayload {
+                user_id: join_request.user_id.clone(),
+            }
+            .encode_to_vec(),
+            0,
+            false,
+        )))
+        .await
+        .unwrap();
+    let _uj: pb::UserJoinedPayload = ws_next(&mut host_socket).await.decode_payload().unwrap();
+    let (status, body) = join_handle.await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    // El invitado aprobado nunca abrió su WS: su asiento vive sin socket.
+
+    // Reingreso con el MISMO userId (nueva sesión de la app): la sesión
+    // muerta se expulsa y el join pasa de nuevo por el anfitrión (banner),
+    // con un solo asiento para ese userId — sin duplicado.
+    let join_handle = {
+        let address = running.address;
+        let path = format!("/api/parties/{code}/join");
+        let join_body = r#"{"userId":"u2","deviceId":"d2","displayName":"Bob"}"#;
+        tokio::spawn(async move { http_join(address, path, join_body.to_string()).await })
+    };
+    let join_request: pb::JoinRequestPayload =
+        ws_next(&mut host_socket).await.decode_payload().unwrap();
+    assert_eq!(join_request.user_id, "u2");
+    host_socket
+        .send(Message::Binary(wire::encode_envelope(
+            MSG_TYPE_APPROVE_JOIN,
+            pb::ApproveJoinPayload {
+                user_id: join_request.user_id,
+            }
+            .encode_to_vec(),
+            0,
+            false,
+        )))
+        .await
+        .unwrap();
+    let _uj2: pb::UserJoinedPayload = ws_next(&mut host_socket).await.decode_payload().unwrap();
+    let (status, body) = join_handle.await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    let rejoined: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        rejoined["party"]["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["userId"] == "u2" || m["user_id"] == "u2")
+            .count(),
+        1,
+        "un solo asiento para el mismo userId: {body}"
+    );
+    assert_eq!(rejoined["you"]["displayName"], "Bob");
+
+    host_socket.close(None).await.unwrap();
+    running.stop().await;
+}
+
+/// Join REST crudo en background: idéntico patrón al inline de los tests
+/// de sala compartida; devuelve (status, body) al resolverse la petición.
+async fn http_join(
+    address: std::net::SocketAddr,
+    path: String,
+    join_body: String,
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    let body_bytes = join_body.as_bytes();
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {address}\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n",
+        body_bytes.len(),
+    );
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(body_bytes).await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(20), stream.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8_lossy(&response).into_owned();
+    let status = text
+        .split_once(' ')
+        .and_then(|(_, rest)| rest.split_once(' '))
+        .map(|(code, _)| code.parse::<u16>().unwrap())
+        .unwrap_or(0);
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_string())
+        .unwrap_or_default();
+    (status, body)
+}
+
+/// Abre el WS del anfitrión Metrolist (capabilities + create) y devuelve
+/// el socket listo para leer respuestas.
+async fn metro_host_socket(running: &Running) -> WebSocketStream<TcpStream> {
+    let mut request = format!("ws://{}/ws", running.address)
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("user-agent", "Metrolist/test".parse().unwrap());
+    let stream = TcpStream::connect(running.address).await.unwrap();
+    stream.set_nodelay(true).unwrap();
+    let (mut socket, _resp) = client_async(request, stream).await.unwrap();
+    socket
+        .send(Message::Binary(wire::encode_envelope(
+            MSG_TYPE_CLIENT_CAPABILITIES,
+            pb::ClientCapabilities {
+                supports_protobuf: true,
+                supports_compression: false,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            0,
+            false,
+        )))
+        .await
+        .unwrap();
+    assert_eq!(
+        ws_next(&mut socket).await.msg_type,
+        MSG_TYPE_SERVER_CAPABILITIES
+    );
+    socket
+        .send(Message::Binary(wire::encode_envelope(
+            MSG_TYPE_CREATE_ROOM,
+            pb::CreateRoomPayload {
+                username: "Host".into(),
+            }
+            .encode_to_vec(),
+            7,
+            false,
+        )))
+        .await
+        .unwrap();
+    socket
 }
