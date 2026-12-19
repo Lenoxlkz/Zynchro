@@ -1,7 +1,7 @@
 # metrolist-bridge
 
 [![CI](https://github.com/Lenoxlkz/metrolist-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/Lenoxlkz/metrolist-bridge/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/tests-187%20passed-brightgreen)](#test-suite)
+[![Tests](https://img.shields.io/badge/tests-189%20passed-brightgreen)](#test-suite)
 [![Rust](https://img.shields.io/badge/rust-1.100-orange)](./rust-toolchain.toml)
 [![Deploy](https://img.shields.io/badge/deploy-Docker%20%7C%20Render%20%7C%20Railway%20%7C%20VPS-informational)](#deployment-render--railway--vps)
 
