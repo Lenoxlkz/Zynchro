@@ -554,9 +554,11 @@ JSON de info del servicio con los endpoints de ambos protocolos.
 ## License / Licencia
 
 Metro-Bitch is licensed under the GNU General Public License v3.0 only
-(GPL-3.0-only). See [LICENSE](./LICENSE) for the complete terms.
+(GPL-3.0-only). Copyright (C) 2026 Lenoxlkz. See [LICENSE](./LICENSE) for
+the complete terms.
 
 Metro-Bitch está publicado bajo la Licencia Pública General GNU v3.0
-(GPL-3.0-only). Consulta [LICENSE](./LICENSE) para ver los términos completos.
+(GPL-3.0-only). Copyright (C) 2026 Lenoxlkz. Consulta [LICENSE](./LICENSE)
+para ver los términos completos.
 
 [metroserver]: https://github.com/MetrolistGroup/metroserver

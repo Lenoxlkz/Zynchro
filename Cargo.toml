@@ -1,6 +1,7 @@
 [package]
 name = "metrolist-bridge"
 version = "0.1.0"
+authors = ["Lenoxlkz"]
 edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-only"
