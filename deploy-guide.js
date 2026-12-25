@@ -3,6 +3,10 @@ const repoUrl = document.querySelector('#repo-url');
 const copyStatus = document.querySelector('#copy-status');
 const translateText = (key, fallback) => window.MetroBitchI18n?.t(key) || fallback;
 
+if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+  document.querySelectorAll('.signal-circuits animateMotion').forEach((motion) => motion.remove());
+}
+
 copyButton?.addEventListener('click', async () => {
   const value = repoUrl?.textContent?.trim();
   if (!value || !copyStatus) return;

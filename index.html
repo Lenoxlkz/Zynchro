@@ -50,9 +50,24 @@
         </div>
 
         <div class="protocol-art" aria-label="Metrolist y BitChord se conectan a una sala compartida" data-i18n-aria="hero.artaria">
+          <svg class="signal-circuits" viewBox="0 0 400 300" aria-hidden="true">
+            <path class="circuit-wire wire-out" d="M60 100H110Q126 100 126 84V58H274V84Q274 100 290 100H340"/>
+            <path class="circuit-wire wire-back" d="M340 200H290Q274 200 274 216V242H126V216Q126 200 110 200H60"/>
+            <circle class="circuit-port" cx="60" cy="100" r="3"/><circle class="circuit-port" cx="340" cy="200" r="3"/>
+            <circle class="signal-dot signal-dot-out" r="4"><animateMotion dur="3.6s" repeatCount="indefinite" path="M60 100H110Q126 100 126 84V58H274V84Q274 100 290 100H340"/></circle>
+            <circle class="signal-dot signal-dot-back" r="4"><animateMotion dur="3.9s" begin="-1.8s" repeatCount="indefinite" path="M340 200H290Q274 200 274 216V242H126V216Q126 200 110 200H60"/></circle>
+            <text class="flow-caption caption-out" x="200" y="43" text-anchor="middle">PROTOBUF → JSON</text>
+            <text class="flow-caption caption-back" x="200" y="264" text-anchor="middle">JSON → PROTOBUF</text>
+          </svg>
           <div class="orbit orbit-one"></div><div class="orbit orbit-two"></div>
-          <div class="node node-left"><span class="node-symbol">M</span><span>METROLIST</span></div>
-          <div class="node node-right"><span class="node-symbol node-b">B</span><span>BITCHORD</span></div>
+          <a class="node node-left client-link" href="https://github.com/MetrolistGroup/Metrolist" target="_blank" rel="noopener noreferrer" aria-label="Conoce Metrolist en su repositorio oficial" data-i18n-aria="hero.metrolist.aria">
+            <span class="node-kicker" data-i18n="hero.meet">CONOCE A</span>
+            <span class="node-identity"><span class="node-symbol">M</span><span class="node-name">METROLIST</span><span class="node-arrow" aria-hidden="true">↗</span></span>
+          </a>
+          <a class="node node-right client-link" href="https://github.com/TeamBitChord/BitChord" target="_blank" rel="noopener noreferrer" aria-label="Conoce BitChord en su repositorio oficial" data-i18n-aria="hero.bitchord.aria">
+            <span class="node-kicker" data-i18n="hero.meet">CONOCE A</span>
+            <span class="node-identity"><span class="node-symbol node-b">B</span><span class="node-name">BITCHORD</span><span class="node-arrow" aria-hidden="true">↗</span></span>
+          </a>
           <div class="room"><span class="room-dot"></span><strong>ROOM</strong><small>SYNC / LIVE</small></div>
           <div class="connection connection-left"></div><div class="connection connection-right"></div>
           <span class="art-coordinate coord-top" data-i18n="hero.arttop">01 / ONE CORE</span><span class="art-coordinate coord-bottom">TCP · HTTP · WS</span>
