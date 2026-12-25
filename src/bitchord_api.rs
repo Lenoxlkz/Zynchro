@@ -805,6 +805,36 @@ impl Server {
             false,
         );
         self.handle_message(&client, request, self.now_ms()).await;
+        // Con anfitrión BitChord/Mochy el núcleo ya autoaprueba dentro del
+        // join_room (sin banner en esos protocolos): el cliente llega con
+        // asiento asignado y este flujo responde directo.
+        if client.room().is_some() {
+            let token = {
+                let identity = client.identity.read();
+                identity.token.clone()
+            };
+            let now = self.now_ms();
+            let (party, you) = {
+                let room = client.room().unwrap();
+                let inner = room.inner.read();
+                let metas = self.bc_metas(&inner);
+                (
+                    party_wire(&inner, &metas, now),
+                    members_wire(&inner, &metas)
+                        .into_iter()
+                        .find(|m| m.user_id == client.id())
+                        .unwrap_or_default(),
+                )
+            };
+            let body = serde_json::json!({
+                // Cara pública BitChord: alias de 6 (ver bc_create_party).
+                "code": alias_of(&code),
+                "token": token,
+                "you": you,
+                "party": party,
+            });
+            return json_response(StatusCode::OK, serde_json::to_vec(&body).unwrap());
+        }
         let Some(room_ref) = client.pending_room() else {
             let message = client
                 .take_message()

@@ -1,7 +1,7 @@
 # Metro-Bitch
 
 [![CI](https://github.com/Lenoxlkz/Metro-Bitch/actions/workflows/ci.yml/badge.svg)](https://github.com/Lenoxlkz/Metro-Bitch/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/tests-191%20passed-brightgreen)](#test-suite)
+[![Tests](https://img.shields.io/badge/tests-195%20passed-brightgreen)](#test-suite)
 [![Rust](https://img.shields.io/badge/rust-1.100-orange)](./rust-toolchain.toml)
 [![Deploy](https://img.shields.io/badge/deploy-Docker%20%7C%20Render%20%7C%20Railway%20%7C%20VPS-informational)](#deployment-render--railway--vps)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](./LICENSE)
@@ -130,11 +130,13 @@ the original WebSocket/Protobuf+gzip protocol.
 | `GET /ws/parties/{code}` | BitChord JSON WebSocket (Bearer or subprotocol) |
 | `GET /ws` | Metrolist Protobuf+gzip WebSocket (also served on `/ws/` and `/`) |
 | `GET /` | service-info JSON for browsers; root WebSocket alias above |
+| `GET /l2g/health`, `POST /l2g/rooms`, `GET /l2g/rooms/{code}` | Mochy «listen 2gather» REST (health/crear/info) |
+| `GET /l2g/rooms/{code}/ws` | Mochy l2g JSON WebSocket (auth en el `hello`: hostKey/memberId/password) |
 | `GET /health`, `GET /uas` | metroserver originals (liveness, UA stats with admin token) |
 
 ## Test suite
 
-`cargo test` — **191 tests, all green** (suite snapshot):
+`cargo test` — **195 tests, all green** (suite snapshot):
 
 | Suite | Tests | Covers |
 | --- | --- | --- |
@@ -144,6 +146,7 @@ the original WebSocket/Protobuf+gzip protocol.
 | `parity_lifecycle_sync` | 29 | reconnects, failover, cleanup, code formats |
 | `server_smoke` | 30 | end-to-end Metrolist WS flows incl. `/`, `/ws/` handshake aliases |
 | `bridge_integration` | 12 | REST lifecycle, auth, shared-room sync both ways, 6↔8 code alias, stale-token WS reconnect, guest BitChord actions → suggestions with a Metrolist host, manual host approval/rejection of pending joins and duplicate-free rejoin with the same userId (round 3) |
+| `mochy_integration` | 4 | Mochy l2g v1: `/l2g/health`, room creation/info, hello (hostKey/memberId/spectate) → welcome, suggestions, host play → native sync, Metrolist guest sharing the l2g room, and the «00» padded-code trick (round 5) |
 | `bitchord_native_controls` | 7 | welcome, setMaxMembers/roomLimits, kick, autoplay, setHostOnlyControl + lock, setTrack+isPlaying auto-play |
 | in-crate unit tests | 45 | codes, wire, models |
 
@@ -407,12 +410,14 @@ al original WebSocket/Protobuf+gzip.
 
 ## Suite de pruebas
 
-`cargo test` — **191 tests en verde**: 22 de persistencia, 15 de códec,
+`cargo test` — **195 tests en verde**: 22 de persistencia, 15 de códec,
 30+29 de paridad de salas/ciclo de vida, 30 de humo end-to-end Metrolist
 (incluye el handshake por `/`, `/ws/` y `/ws`), 12 de integración híbrida
 (REST+auth+sala compartida, sugerencias cross-protocol y aprobación
 manual de joins del anfitrión Metrolist), 7 de controles
-nativos BitChord y 45 de unidad internas
+nativos BitChord, 45 de unidad internas y 4 del protocolo Mochy l2g
+(health/creación/hello/sugerencias/invitado Metrolist compartiendo sala
+y el truco «00» de códigos)
 (`setHostOnlyControl` con bloqueo de invitado y `setTrack`+`isPlaying`
 con auto-play). La CI de
 GitHub Actions ejecuta `fmt --check`, `clippy` (cero avisos) y la suite
@@ -502,6 +507,29 @@ PENDIENTE de verdad: el `POST` espera la decisión real (long-poll 15 s),
 el banner del anfitrión aprueba/rechaza, el reingreso reutiliza el
 `userId` del cuerpo y reemplaza el asiento muerto (sin duplicados), y
 `approve_join` reactiva el asiento existente en vez de añadir otro.
+
+**Ronda 5 — tercer protocolo: Mochy (l2g v1) y el truco «00».** Mochy
+(github.com/realidkroo/Mochy-Music) saca su audio de YouTube Music y trae
+su propio protocolo de salas «listen 2gather»: REST + WebSocket JSON con
+`/l2g/health`, `POST /l2g/rooms` (crea y devuelve `{code, socket,
+hostKey}`), `GET /l2g/rooms/{code}` (info pre-WS) y
+`/l2g/rooms/{code}/ws` con frames `hello/welcome/members/state/suggest/…`
+(estudiado del código fuente de su app y de `LocalRoom`, su servidor de
+referencia; los fixtures del repo describen la semántica exacta). El
+adaptador `mochy_api` lo monta sobre el mismo núcleo: el `hello` con
+`hostKey` reclama el asiento de anfitrión (rejoin de su sesión), el
+`memberId` revive un asiento caído en gracia, `spectate` entra como
+espectador sin asiento, y `suggest/play/state/kick/transfer/end` se
+traducen a los mensajes nativos del núcleo — de modo que una sala puede
+mezclar anfitrión Mochy con invitados Metrolist y BitChord a la vez
+(auto-aprobación de joins con anfitrión BitChord/Mochy, integrada al
+núcleo `join_room`; con anfitrión Metrolist el banner decide igual que
+con BitChord). El truco «00» de campo: para invitar de BitChord a
+Metrolist, el código de 6 se comparte con «00» añadidos («Seis dígitos
+funcionan en todas partes; Metrolist usa el mismo código con 00») — el
+resolvedor de códigos revierte ese relleno cuando no existe sala exacta,
+así que el usuario Metrolist entra tecleando esos 8 celdas.
+
 (8) `setHostOnlyControl` de un no-anfitrión se rechaza como
 `host_only`/`not_host`, y con el flag activo el núcleo bloquea las
 acciones de reproducción de invitados de **ambos** protocolos

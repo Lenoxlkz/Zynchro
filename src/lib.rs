@@ -18,6 +18,9 @@ pub mod bitchord;
 pub mod bitchord_api;
 pub mod codes;
 
+// Puente Mochy (l2g): adaptador del protocolo listen 2gather.
+pub mod mochy_api;
+
 mod websocket;
 
 mod persistence;

@@ -12,6 +12,7 @@ use crate::{
     validation::sanitize_string,
     wire::{self, DecodedRequest, PlaybackAction, pb},
 };
+use prost::Message as _;
 use std::{
     sync::{Arc, Weak},
     time::Instant,
@@ -191,79 +192,111 @@ impl Server {
         if code.is_empty() {
             return Err(error("invalid_room_code", "Room code is invalid"));
         }
-        let room = self
-            .registry
-            .read()
-            .rooms
-            .get(&code)
-            .cloned()
-            .ok_or_else(|| error("room_not_found", "Room not found"))?;
-        let _gate = room.sync_gate.lock().await;
-        let id = client.id();
-        let host = {
-            let mut registry = self.registry.write();
-            if !registry.registered(&room) {
-                return Err(error("room_not_found", "Room not found"));
-            }
-            client.identity.write().username = username.clone();
-            let mut inner = room.inner.write();
-            if inner.clients.contains_key(&id) {
-                return Err(error("already_in_room", "You are already in this room"));
-            }
-            if inner.pending_joins.contains_key(&id) {
-                return Err(error(
-                    "already_pending",
-                    "Your join request is already pending",
-                ));
-            }
-            if inner.members() >= crate::bitchord_api::effective_max_members(&inner) as usize {
-                return Err(error("room_full", "Room is full"));
-            }
-            if inner.pending_joins.len() >= MAX_PENDING_JOINS {
-                return Err(error("too_many_pending", "Too many pending join requests"));
-            }
-            if inner.state.host_id.is_empty() {
-                return Err(error("room_invalid", "Room is no longer valid"));
-            }
-            {
-                let mut identity = client.identity.write();
-                identity.affiliation_started = true;
-                if identity.room.upgrade().is_some() || identity.pending.upgrade().is_some() {
+        // Resolución del código compartido: exacta, alias de 6 BitChord o el
+        // truco «00» (un invitado BitChord comparte su código de 6 con «00»
+        // añadidos para que quepa en las 8 celdas de Metrolist: el usuario
+        // Metrolist teclea esos 8 y aquí se revierte el relleno).
+        let room = {
+            let registry = self.registry.read();
+            let resolved =
+                crate::codes::resolve_alias(&code, registry.rooms.keys().map(String::as_str));
+            resolved.and_then(|resolved| registry.rooms.get(&resolved).cloned())
+        }
+        .ok_or_else(|| error("room_not_found", "Room not found"))?;
+        // El gate vive solo en el bloque de registro: el auto-approve final
+        // (anfitrión BitChord/Mochy) despacha APPROVE_JOIN al núcleo, que
+        // toma el gate de nuevo — mantenerlo aquí interbloquearía.
+        let (id, host, auto_approve) = {
+            let _gate = room.sync_gate.lock().await;
+            let id = client.id();
+            let host = {
+                let mut registry = self.registry.write();
+                if !registry.registered(&room) {
+                    return Err(error("room_not_found", "Room not found"));
+                }
+                client.identity.write().username = username.clone();
+                let mut inner = room.inner.write();
+                if inner.clients.contains_key(&id) {
+                    return Err(error("already_in_room", "You are already in this room"));
+                }
+                if inner.pending_joins.contains_key(&id) {
                     return Err(error(
                         "already_pending",
-                        "You already have a pending join request",
+                        "Your join request is already pending",
                     ));
                 }
-                identity.pending = Arc::downgrade(&room);
-            }
-            inner.pending_joins.insert(id.clone(), client.clone());
-            // El token de sesión se genera aquí (identidad del solicitante)
-            // y se indexa a la sala de inmediato: los clientes BitChord que
-            // quedan a la espera de aprobación del anfitrión ya pueden abrir
-            // su WS (la validación pre-upgrade reconoce el asiento).
-            if client.identity.read().token.is_empty() {
-                let pending_token = generate_token();
-                client.identity.write().token = pending_token.clone();
-                registry
-                    .active_tokens
-                    .insert(pending_token.clone(), client.clone());
-                registry.index_token(&room.code, &id, &pending_token);
-            }
-            if inner.host_disconnected_at.is_none() {
-                inner.host.clone()
-            } else {
-                None
+                if inner.members() >= crate::bitchord_api::effective_max_members(&inner) as usize {
+                    return Err(error("room_full", "Room is full"));
+                }
+                if inner.pending_joins.len() >= MAX_PENDING_JOINS {
+                    return Err(error("too_many_pending", "Too many pending join requests"));
+                }
+                if inner.state.host_id.is_empty() {
+                    return Err(error("room_invalid", "Room is no longer valid"));
+                }
+                {
+                    let mut identity = client.identity.write();
+                    identity.affiliation_started = true;
+                    if identity.room.upgrade().is_some() || identity.pending.upgrade().is_some() {
+                        return Err(error(
+                            "already_pending",
+                            "You already have a pending join request",
+                        ));
+                    }
+                    identity.pending = Arc::downgrade(&room);
+                }
+                inner.pending_joins.insert(id.clone(), client.clone());
+                // El token de sesión se genera aquí (identidad del solicitante)
+                // y se indexa a la sala de inmediato: los clientes BitChord que
+                // quedan a la espera de aprobación del anfitrión ya pueden abrir
+                // su WS (la validación pre-upgrade reconoce el asiento).
+                if client.identity.read().token.is_empty() {
+                    let pending_token = generate_token();
+                    client.identity.write().token = pending_token.clone();
+                    registry
+                        .active_tokens
+                        .insert(pending_token.clone(), client.clone());
+                    registry.index_token(&room.code, &id, &pending_token);
+                }
+                let auto = inner
+                    .host
+                    .as_ref()
+                    .is_some_and(|h| h.is_bitchord() || h.is_mochy());
+                if inner.host_disconnected_at.is_none() {
+                    inner.host.clone()
+                } else {
+                    None
+                }
+                .map(|host| (host, auto))
+            };
+            match host {
+                Some((host, auto)) => (id, Some(host), auto),
+                None => (id, None, false),
             }
         };
-        if let Some(host) = host {
+        if let Some(host) = &host {
             host.send(
                 MSG_TYPE_JOIN_REQUEST,
                 &pb::JoinRequestPayload {
-                    user_id: id,
+                    user_id: id.clone(),
                     username,
                 },
                 0,
             );
+        }
+        // Anfitrión BitChord/Mochy: sus protocolos no tienen banner de
+        // aprobación (el backend Go original aprueba directo), así que el
+        // servidor resuelve la solicitud en el acto desde el lado host.
+        // El APPROVE se despacha FUERA del gate (el approve_join del núcleo
+        // toma el suyo propio); el Box::pin rompe la recursión async.
+        if auto_approve && let Some(host_client) = host {
+            let request = wire::encode_envelope(
+                MSG_TYPE_APPROVE_JOIN,
+                pb::ApproveJoinPayload { user_id: id }.encode_to_vec(),
+                0,
+                false,
+            );
+            Box::pin(self.handle_message(&host_client, request, self.now_ms())).await;
         }
         Ok(())
     }

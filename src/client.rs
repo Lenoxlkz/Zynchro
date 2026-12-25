@@ -79,6 +79,9 @@ pub struct Client {
     /// Puente BitChord: el broadcast del núcleo debe entregarle frames JSON
     /// en lugar de tramas Protobuf.
     pub(crate) is_bitchord: AtomicBool,
+    /// Puente Mochy (l2g): mismo tratamiento que BitChord — frames JSON
+    /// en el socket, no tramas Protobuf del núcleo.
+    pub(crate) is_mochy: AtomicBool,
 }
 impl Client {
     pub fn new(
@@ -109,6 +112,7 @@ impl Client {
             rtt_ms: AtomicI64::new(0),
             last_ping_sent: AtomicI64::new(0),
             is_bitchord: AtomicBool::new(false),
+            is_mochy: AtomicBool::new(false),
         })
     }
     pub fn id(&self) -> String {
@@ -134,6 +138,13 @@ impl Client {
     }
     pub(crate) fn mark_bitchord(&self) {
         self.is_bitchord.store(true, Ordering::Relaxed);
+    }
+    /// Puente Mochy (l2g): frames JSON en su socket.
+    pub fn is_mochy(&self) -> bool {
+        self.is_mochy.load(Ordering::Relaxed)
+    }
+    pub(crate) fn mark_mochy(&self) {
+        self.is_mochy.store(true, Ordering::Relaxed);
     }
     pub fn can_host(&self) -> bool {
         self.tier == UaTier::Allow && !self.is_closed()

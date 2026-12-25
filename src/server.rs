@@ -46,6 +46,10 @@ pub struct RoomInner {
     // Extensión BitChord (no persistida en redb; el backend Go original de
     // BitChord también mantiene estos campos solo en memoria).
     pub bc: crate::bitchord_api::BcRoomExt,
+    // Extensión Mochy l2g: presente solo cuando la sala nació por su REST
+    // (asientos, password, hostKey y modo roomBased viven en memoria, como
+    // el resto de extensiones de protocolo).
+    pub mochy: Option<crate::mochy_api::MochyRoomExt>,
 }
 impl RoomInner {
     pub fn active(&self, client: &Arc<Client>) -> bool {

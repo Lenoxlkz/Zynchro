@@ -22,6 +22,9 @@ pub const CODE_ALPHABET: &str = "1234567890QWERTYUPASDFGHJKZXCVBNM";
 pub const CODE_LENGTH: usize = 8;
 /// Longitud del alias BitChord (la que exige su input y `doJoinOnServer`).
 pub const ALIAS_LENGTH: usize = 6;
+/// Relleno «00» que añade un invitado BitChord al compartir su código de 6
+/// con un usuario Metrolist (que teclea 8 celdas).
+pub const PADDING_DIGITS: &str = "00";
 
 /// Normaliza un código de sala con la regla BitChord (la más laxa):
 /// mayúsculas, se descartan los caracteres no alfanuméricos y `O/I/L` se
@@ -61,7 +64,43 @@ pub fn alias_of(code: &str) -> &str {
 /// canónico de la sala viva: prefijo único entre las salas registradas. Una
 /// entrada de 8 se acepta tal cual (ya es canónica). Las salas persistidas
 /// por versiones anteriores con código de 6 se aceptan como canónicas.
-pub fn resolve_alias<'a>(input: &str, registered: impl Iterator<Item = &'a str>) -> Option<String> {
+///
+/// Truco «00» para invitar de BitChord a Metrolist: como el input de
+/// Metrolist exige 8 caracteres, un invitado BitChord comparte su código
+/// de 6 **añadiendo “00” al final** («Seis dígitos funcionan en todas
+/// partes. Metrolist usa el mismo código con 00»); aquí se revierte ese
+/// relleno — un 8 terminado en 00 sin sala exacta se reintenta con su
+/// prefijo de 6 como alias BitChord.
+pub fn resolve_alias<'a>(
+    input: &str,
+    registered: impl Iterator<Item = &'a str> + Clone,
+) -> Option<String> {
+    // «00» de relleno (truco BitChord→Metrolist): un 8 terminado en 00 se
+    // prueba primero tal cual (puede ser un canónico legítimo) y, si no
+    // existe sala exacta, se reintenta con su prefijo de 6 como alias.
+    let padded = input.len() == CODE_LENGTH && input.ends_with(PADDING_DIGITS);
+    if padded {
+        let mut exact = None;
+        for code in registered.clone() {
+            if code == input {
+                exact = Some(code.to_string());
+                break;
+            }
+        }
+        if exact.is_some() {
+            return exact;
+        }
+        let stripped = &input[..ALIAS_LENGTH];
+        return resolve_alias_exact(stripped, registered);
+    }
+    resolve_alias_exact(input, registered)
+}
+
+/// Resolución sin relleno: exacta, canónica de 8 o prefijo único de 6.
+fn resolve_alias_exact<'a>(
+    input: &str,
+    registered: impl Iterator<Item = &'a str>,
+) -> Option<String> {
     let mut exact = None;
     let mut prefix: Option<String> = None;
     let mut prefix_count = 0usize;

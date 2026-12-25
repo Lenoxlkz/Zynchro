@@ -370,6 +370,33 @@ impl Server {
             }
             "/healthz" => self.bc_healthz(),
             "/api/time" => self.bc_time(),
+            // Protocolo Mochy (l2g): la app antepone /l2g al servidor elegido.
+            "/l2g/health" => self.mochy_health(),
+            "/l2g/rooms" => {
+                if request.method() != Method::POST {
+                    return Ok(crate::bitchord_api::bc_method_not_allowed_for(
+                        request.method(),
+                    ));
+                }
+                self.clone().mochy_create_room(&mut request).await
+            }
+            path if path.starts_with("/l2g/rooms/") => {
+                let rest = path.trim_start_matches("/l2g/rooms/").to_string();
+                if request.method() != Method::GET {
+                    return Ok(crate::bitchord_api::bc_method_not_allowed_for(
+                        request.method(),
+                    ));
+                }
+                if let Some(code) = rest.strip_suffix("/ws") {
+                    // Upgrade del WebSocket l2g del protocolo Mochy.
+                    match self.mochy_ws_upgrade(request, peer, code).await {
+                        Ok(response) => response,
+                        Err(response) => return Ok(response),
+                    }
+                } else {
+                    self.mochy_room_info(&rest)
+                }
+            }
             "/api/parties" => {
                 if request.method() != Method::POST {
                     return Ok(crate::bitchord_api::bc_method_not_allowed_for(
@@ -639,6 +666,88 @@ impl Server {
         };
         Ok(response)
     }
+
+    /// Upgrade del WebSocket l2g de Mochy: `/l2g/rooms/{code}/ws`. A diferencia
+    /// de BitChord, no hay token pre-upgrade — la app Mochy se autentica en el
+    /// `hello` (hostKey / memberId / password) tras el 101, como su
+    /// `LocalSocketServer` de referencia.
+    async fn mochy_ws_upgrade(
+        self: Arc<Self>,
+        mut request: Request<hyper::body::Incoming>,
+        peer: std::net::SocketAddr,
+        raw_code: &str,
+    ) -> Result<Response<Body>, Response<Body>> {
+        let Some((code, room)) = self.resolve_mochy_room(raw_code) else {
+            return Ok(crate::bitchord_api::bc_ws_text_error(
+                StatusCode::NOT_FOUND,
+                "no such room",
+            ));
+        };
+        let _ = code;
+        let source = extract_request_source(
+            &peer.to_string(),
+            request
+                .headers()
+                .get("cf-connecting-ip")
+                .and_then(|h| h.to_str().ok()),
+            &self.config.trusted_proxies,
+        );
+        let reservation = match Reservation::acquire(self.clone(), source.clone()) {
+            Ok(reservation) => reservation,
+            Err(response) => return Ok(response),
+        };
+        if let Err(status) = validate_upgrade(&request) {
+            return Ok(upgrade_error(status));
+        }
+        let key = request.headers().get(header::SEC_WEBSOCKET_KEY).unwrap();
+        let accept = derive_accept_key(key.as_bytes());
+        let ua = request
+            .headers()
+            .get(header::USER_AGENT)
+            .map(|h| String::from_utf8_lossy(h.as_bytes()).into_owned())
+            .unwrap_or_default();
+        // Cliente puente Mochy: la identidad nace aquí y el `hello` decide
+        // si es anfitrión (hostKey), rejoin (memberId) o invitado/visitante.
+        let client = match self.mochy_ws_client(&room.code) {
+            Some(client) => client,
+            None => {
+                return Ok(crate::bitchord_api::bc_ws_text_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "server_full",
+                ));
+            }
+        };
+        let upgrade = hyper::upgrade::on(&mut request);
+        let server = self.clone();
+        tokio::spawn(async move {
+            let _reservation = reservation;
+            let Ok(upgraded) = upgrade.await else {
+                server.remove_client(&client).await;
+                return;
+            };
+            let Ok(parts) = upgraded.downcast::<TokioIo<HttpIo>>() else {
+                server.remove_client(&client).await;
+                return;
+            };
+            let stream = parts.io.into_inner().stream;
+            let _ = server.store.record_user_agent_async(&ua).await;
+            crate::mochy_api::run_mochy_socket(server.clone(), client, stream, parts.read_buf)
+                .await;
+        });
+        let mut response = Response::builder()
+            .status(StatusCode::SWITCHING_PROTOCOLS)
+            .header(header::CONNECTION, "Upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header(header::SEC_WEBSOCKET_ACCEPT, accept)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        response.headers_mut().insert(
+            "x-content-type-options",
+            header::HeaderValue::from_static("nosniff"),
+        );
+        Ok(response)
+    }
+
     pub async fn serve(self: Arc<Self>, listener: TcpListener) -> io::Result<()> {
         let admin_digest = (!self.config.ua_admin_token.is_empty())
             .then(|| Sha256::digest(self.config.ua_admin_token.as_bytes()).into());
