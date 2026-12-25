@@ -168,4 +168,9 @@ footer .page-credit{margin-left:auto}
 .client-link:hover .node-arrow{transform:translate(2px,-2px)}
 @media(max-width:760px){.client-link{width:143px;min-height:68px;padding:7px}.node-left.client-link{left:0;top:13%}.node-right.client-link{right:0;bottom:13%}.flow-caption{font-size:5px;letter-spacing:.45px}}
 @media(max-width:760px){footer .page-credit{max-width:none}}
+.credit-name{display:flex;align-items:center;gap:11px}
+.credit-name img{display:block;width:38px;height:38px;flex:0 0 38px;object-fit:cover;border:1px solid #667545;background:#1b1d18}
+.credit-portrait{border-radius:50%}
+.credit-model-logo{border-radius:9px;border-color:#41443b;object-fit:contain}
+@media(max-width:760px){.credit-name{gap:9px}.credit-name img{width:34px;height:34px;flex-basis:34px}}
 @media(prefers-reduced-motion:reduce){.client-link,.node-arrow{transition:none}.signal-dot{filter:none}}

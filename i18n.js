@@ -40,8 +40,8 @@
       'base.label':'BASE / AUTORÍA','base.title':'Dos orígenes.<br><em>Una obra.</em>',
       'base.intro':'Metro-Bitch nació al tomar el servidor de Metrolist como base y fusionarlo con el protocolo de BitChord. Un mismo núcleo ahora habla los dos idiomas.','base.flow.aria':'El servidor de Metrolist y el protocolo BitChord se fusionan en Metro-Bitch',
       'base.credits':'QUIÉNES LO HICIERON','base.credits.meta':'01 PROYECTO / 02 APORTES','base.colophon':'IMAGINADO POR LENOXLKZ · ARQUITECTADO CON GLM 5.3',
-      'credit.lenox.role':'01 / GUIÓN','credit.lenox.meta':'IDEA · DIRECCIÓN','credit.lenox.body':'Guionista del proyecto: define el concepto, el rumbo y la historia que une las dos plataformas.','credit.lenox.sig':'GUION · PLANO',
-      'credit.glm.role':'02 / ARQUITECTURA','credit.glm.meta':'SISTEMA · CONSTRUCCIÓN','credit.glm.body':'Arquitecto del sistema: convierte el guion en estructura, conecta protocolos y levanta el puente.','credit.glm.sig':'ARQUITECTURA · OBRA',
+      'credit.lenox.role':'01 / GUIÓN','credit.lenox.meta':'IDEA · DIRECCIÓN','credit.lenox.body':'Guionista del proyecto: define el concepto, el rumbo y la historia que une las dos plataformas.','credit.lenox.sig':'GUION · PLANO','credit.lenox.photo':'Foto de perfil de Lenoxlkz',
+      'credit.glm.role':'02 / ARQUITECTURA','credit.glm.meta':'SISTEMA · CONSTRUCCIÓN','credit.glm.body':'Arquitecto del sistema: convierte el guion en estructura, conecta protocolos y levanta el puente.','credit.glm.sig':'ARQUITECTURA · OBRA','credit.glm.logo':'Logotipo oficial de Z.ai, plataforma de Zhipu AI',
       'footer.tagline':'Un servidor. Dos protocolos. Una sala.','footer.github':'Código abierto en GitHub ↗','footer.credit':'Página Pages creada con GPT-6 Luna x Lenoxlkz',
       'copy.success':'URL copiada. Pégala en Render.','copy.fail':'No se pudo copiar; mantén pulsada la URL para copiarla.'
     },
@@ -71,8 +71,8 @@
       'clients.label':'CONNECT YOUR APPS','clients.metro':'For a custom server, use its secure WebSocket URL.','clients.bit':'Use the base HTTPS URL; the app adds its own endpoints.','clients.beta':'Beta · tested on real devices · details and limitations in the README',
       'base.label':'FOUNDATIONS / CREDITS','base.title':'Two origins.<br><em>One creation.</em>','base.intro':'Metro-Bitch began with Metrolist’s server as its foundation, then merged in BitChord’s protocol. One core now speaks both languages.','base.flow.aria':'Metrolist server and BitChord protocol merge into Metro-Bitch',
       'base.credits':'THE PEOPLE BEHIND IT','base.credits.meta':'01 PROJECT / 02 CONTRIBUTORS','base.colophon':'CONCEIVED BY LENOXLKZ · ARCHITECTED WITH GLM 5.3',
-      'credit.lenox.role':'01 / STORY','credit.lenox.meta':'IDEA · DIRECTION','credit.lenox.body':'Project writer: shapes the concept, direction, and story that bring the two platforms together.','credit.lenox.sig':'SCRIPT / BLUEPRINT',
-      'credit.glm.role':'02 / ARCHITECTURE','credit.glm.meta':'SYSTEM · BUILD','credit.glm.body':'System architect: turns the story into structure, connects the protocols, and builds the bridge.','credit.glm.sig':'ARCHITECT / BUILDER',
+      'credit.lenox.role':'01 / STORY','credit.lenox.meta':'IDEA · DIRECTION','credit.lenox.body':'Project writer: shapes the concept, direction, and story that bring the two platforms together.','credit.lenox.sig':'SCRIPT / BLUEPRINT','credit.lenox.photo':'Lenoxlkz’s GitHub profile photo',
+      'credit.glm.role':'02 / ARCHITECTURE','credit.glm.meta':'SYSTEM · BUILD','credit.glm.body':'System architect: turns the story into structure, connects the protocols, and builds the bridge.','credit.glm.sig':'ARCHITECT / BUILDER','credit.glm.logo':'Official Z.ai logo, from Zhipu AI',
       'footer.tagline':'One server. Two protocols. One room.','footer.github':'Open source on GitHub ↗','footer.credit':'Pages site created with GPT-6 Luna x Lenoxlkz',
       'copy.success':'URL copied. Paste it into Render.','copy.fail':'Could not copy; press and hold the URL to copy it.'
     },
@@ -102,8 +102,8 @@
       'clients.label':'LIGUE AS SUAS APPS','clients.metro':'Num servidor personalizado, use o URL WebSocket seguro.','clients.bit':'Use o URL base HTTPS; a app acrescenta os seus próprios endpoints.','clients.beta':'Beta · testado em dispositivos reais · detalhes e limitações no README',
       'base.label':'BASE / CRÉDITOS','base.title':'Duas origens.<br><em>Uma criação.</em>','base.intro':'Metro-Bitch partiu do servidor Metrolist e juntou-lhe o protocolo BitChord. Um único núcleo passou a falar as duas linguagens.','base.flow.aria':'O servidor Metrolist e o protocolo BitChord fundem-se no Metro-Bitch',
       'base.credits':'QUEM O CRIOU','base.credits.meta':'01 PROJETO / 02 CONTRIBUTOS','base.colophon':'IDEIA DE LENOXLKZ · ARQUITETURA COM GLM 5.3',
-      'credit.lenox.role':'01 / GUIÃO','credit.lenox.meta':'IDEIA · DIREÇÃO','credit.lenox.body':'Guionista do projeto: define o conceito, o rumo e a história que une as duas plataformas.','credit.lenox.sig':'GUIÃO / PLANO',
-      'credit.glm.role':'02 / ARQUITETURA','credit.glm.meta':'SISTEMA · CONSTRUÇÃO','credit.glm.body':'Arquiteto do sistema: transforma o guião em estrutura, liga os protocolos e constrói a ponte.','credit.glm.sig':'ARQUITETO / CONSTRUTOR',
+      'credit.lenox.role':'01 / GUIÃO','credit.lenox.meta':'IDEIA · DIREÇÃO','credit.lenox.body':'Guionista do projeto: define o conceito, o rumo e a história que une as duas plataformas.','credit.lenox.sig':'GUIÃO / PLANO','credit.lenox.photo':'Foto de perfil GitHub de Lenoxlkz',
+      'credit.glm.role':'02 / ARQUITETURA','credit.glm.meta':'SISTEMA · CONSTRUÇÃO','credit.glm.body':'Arquiteto do sistema: transforma o guião em estrutura, liga os protocolos e constrói a ponte.','credit.glm.sig':'ARQUITETO / CONSTRUTOR','credit.glm.logo':'Logótipo oficial Z.ai, da Zhipu AI',
       'footer.tagline':'Um servidor. Dois protocolos. Uma sala.','footer.github':'Código aberto no GitHub ↗','footer.credit':'Página Pages criada com GPT-6 Luna x Lenoxlkz',
       'copy.success':'URL copiado. Cole-o no Render.','copy.fail':'Não foi possível copiar; mantenha o URL premido para o copiar.'
     },
@@ -133,8 +133,8 @@
       'clients.label':'HUBUNGKAN APLIKASI','clients.metro':'Untuk server khusus, gunakan URL WebSocket aman.','clients.bit':'Gunakan URL dasar HTTPS; aplikasi menambahkan endpoint-nya sendiri.','clients.beta':'Beta · diuji di perangkat nyata · detail dan batasan ada di README',
       'base.label':'FONDASI / KREDIT','base.title':'Dua asal.<br><em>Satu karya.</em>','base.intro':'Metro-Bitch berawal dari server Metrolist sebagai fondasi, lalu digabungkan dengan protokol BitChord. Satu inti kini berbicara dalam dua bahasa.','base.flow.aria':'Server Metrolist dan protokol BitChord bergabung menjadi Metro-Bitch',
       'base.credits':'KREATOR PROYEK','base.credits.meta':'01 PROYEK / 02 KONTRIBUTOR','base.colophon':'DIGAGAS OLEH LENOXLKZ · DIRANCANG BERSAMA GLM 5.3',
-      'credit.lenox.role':'01 / NASKAH','credit.lenox.meta':'IDE · ARAH','credit.lenox.body':'Penulis proyek: merumuskan konsep, arah, dan cerita yang menyatukan kedua platform.','credit.lenox.sig':'NASKAH / CETAK BIRU',
-      'credit.glm.role':'02 / ARSITEKTUR','credit.glm.meta':'SISTEM · PEMBANGUNAN','credit.glm.body':'Arsitek sistem: mengubah naskah menjadi struktur, menghubungkan protokol, dan membangun jembatan.','credit.glm.sig':'ARSITEK / PEMBANGUN',
+      'credit.lenox.role':'01 / NASKAH','credit.lenox.meta':'IDE · ARAH','credit.lenox.body':'Penulis proyek: merumuskan konsep, arah, dan cerita yang menyatukan kedua platform.','credit.lenox.sig':'NASKAH / CETAK BIRU','credit.lenox.photo':'Foto profil GitHub Lenoxlkz',
+      'credit.glm.role':'02 / ARSITEKTUR','credit.glm.meta':'SISTEM · PEMBANGUNAN','credit.glm.body':'Arsitek sistem: mengubah naskah menjadi struktur, menghubungkan protokol, dan membangun jembatan.','credit.glm.sig':'ARSITEK / PEMBANGUN','credit.glm.logo':'Logo resmi Z.ai dari Zhipu AI',
       'footer.tagline':'Satu server. Dua protokol. Satu ruang.','footer.github':'Kode terbuka di GitHub ↗','footer.credit':'Situs Pages dibuat dengan GPT-6 Luna x Lenoxlkz',
       'copy.success':'URL tersalin. Tempelkan di Render.','copy.fail':'Tidak dapat menyalin; tekan lama URL untuk menyalinnya.'
     },
@@ -164,8 +164,8 @@
       'clients.label':'アプリを接続','clients.metro':'独自サーバーでは、安全なWebSocket URLを使います。','clients.bit':'ベースURLにはHTTPSを指定します。エンドポイントはアプリが追加します。','clients.beta':'ベータ版 · 実機でテスト済み · 詳細と制限はREADMEを参照',
       'base.label':'基盤 / クレジット','base.title':'ふたつの起点。<br><em>ひとつの作品。</em>','base.intro':'Metro-BitchはMetrolistのサーバーを基盤に、BitChordのプロトコルを融合して生まれました。ひとつのコアが両方の言語を扱います。','base.flow.aria':'MetrolistのサーバーとBitChordのプロトコルがMetro-Bitchに融合します',
       'base.credits':'制作メンバー','base.credits.meta':'1つのプロジェクト / 2つの貢献','base.colophon':'構想：LENOXLKZ · 設計：GLM 5.3',
-      'credit.lenox.role':'01 / 脚本','credit.lenox.meta':'アイデア · 方向性','credit.lenox.body':'プロジェクトの脚本家。2つのプラットフォームを結ぶコンセプト、方向性、ストーリーを定めます。','credit.lenox.sig':'脚本 / 設計図',
-      'credit.glm.role':'02 / アーキテクチャ','credit.glm.meta':'システム · 構築','credit.glm.body':'システムアーキテクト。脚本を構造にし、プロトコルをつなぎ、ブリッジを築きます。','credit.glm.sig':'設計 / 構築',
+      'credit.lenox.role':'01 / 脚本','credit.lenox.meta':'アイデア · 方向性','credit.lenox.body':'プロジェクトの脚本家。2つのプラットフォームを結ぶコンセプト、方向性、ストーリーを定めます。','credit.lenox.sig':'脚本 / 設計図','credit.lenox.photo':'LenoxlkzのGitHubプロフィール写真',
+      'credit.glm.role':'02 / アーキテクチャ','credit.glm.meta':'システム · 構築','credit.glm.body':'システムアーキテクト。脚本を構造にし、プロトコルをつなぎ、ブリッジを築きます。','credit.glm.sig':'設計 / 構築','credit.glm.logo':'Zhipu AIのZ.ai公式ロゴ',
       'footer.tagline':'ひとつのサーバー。2つのプロトコル。ひとつのルーム。','footer.github':'GitHubで公開中 ↗','footer.credit':'GPT-6 Luna x Lenoxlkzが制作したPagesサイト',
       'copy.success':'URLをコピーしました。Renderに貼り付けてください。','copy.fail':'コピーできません。URLを長押ししてコピーしてください。'
     },
@@ -195,8 +195,8 @@
       'clients.label':'连接应用','clients.metro':'自定义服务器请使用安全的WebSocket地址。','clients.bit':'使用HTTPS基础地址；应用会自动添加自己的端点。','clients.beta':'测试版 · 已在真实设备测试 · 详情与限制请见README',
       'base.label':'基础 / 创作者','base.title':'两个起点。<br><em>一个作品。</em>','base.intro':'Metro-Bitch以Metrolist服务器为基础，并融合BitChord协议。如今，一个核心可以使用两种语言。','base.flow.aria':'Metrolist服务器与BitChord协议融合为Metro-Bitch',
       'base.credits':'创作团队','base.credits.meta':'一个项目 / 两份贡献','base.colophon':'构想：LENOXLKZ · 架构：GLM 5.3',
-      'credit.lenox.role':'01 / 编剧','credit.lenox.meta':'创意 · 方向','credit.lenox.body':'项目编剧：确定概念、方向与故事，将两个平台连接起来。','credit.lenox.sig':'脚本 / 蓝图',
-      'credit.glm.role':'02 / 架构','credit.glm.meta':'系统 · 建造','credit.glm.body':'系统架构师：将脚本转化为结构，连接协议并搭建桥梁。','credit.glm.sig':'架构 / 建造',
+      'credit.lenox.role':'01 / 编剧','credit.lenox.meta':'创意 · 方向','credit.lenox.body':'项目编剧：确定概念、方向与故事，将两个平台连接起来。','credit.lenox.sig':'脚本 / 蓝图','credit.lenox.photo':'Lenoxlkz 的 GitHub 头像',
+      'credit.glm.role':'02 / 架构','credit.glm.meta':'系统 · 建造','credit.glm.body':'系统架构师：将脚本转化为结构，连接协议并搭建桥梁。','credit.glm.sig':'架构 / 建造','credit.glm.logo':'智谱 AI 官方 Z.ai 标志',
       'footer.tagline':'一个服务器。两种协议。一个房间。','footer.github':'GitHub开源项目 ↗','footer.credit':'由GPT-6 Luna x Lenoxlkz制作的Pages页面',
       'copy.success':'地址已复制，请粘贴到Render。','copy.fail':'无法复制，请长按地址进行复制。'
     },
@@ -226,8 +226,8 @@
       'clients.label':'連接應用程式','clients.metro':'自訂伺服器請使用安全的WebSocket網址。','clients.bit':'使用HTTPS基礎網址；應用程式會自動加入自己的端點。','clients.beta':'測試版 · 已在實際裝置測試 · 詳情與限制請見README',
       'base.label':'基礎 / 創作者','base.title':'兩個起點。<br><em>一個作品。</em>','base.intro':'Metro-Bitch以Metrolist伺服器為基礎，並融合BitChord協定。如今，一個核心可以使用兩種語言。','base.flow.aria':'Metrolist伺服器與BitChord協定融合為Metro-Bitch',
       'base.credits':'創作團隊','base.credits.meta':'一個專案 / 兩份貢獻','base.colophon':'構想：LENOXLKZ · 架構：GLM 5.3',
-      'credit.lenox.role':'01 / 編劇','credit.lenox.meta':'創意 · 方向','credit.lenox.body':'專案編劇：確立概念、方向與故事，串連兩個平台。','credit.lenox.sig':'腳本 / 藍圖',
-      'credit.glm.role':'02 / 架構','credit.glm.meta':'系統 · 建造','credit.glm.body':'系統架構師：將腳本轉化為結構，連接協定並搭建橋樑。','credit.glm.sig':'架構 / 建造',
+      'credit.lenox.role':'01 / 編劇','credit.lenox.meta':'創意 · 方向','credit.lenox.body':'專案編劇：確立概念、方向與故事，串連兩個平台。','credit.lenox.sig':'腳本 / 藍圖','credit.lenox.photo':'Lenoxlkz 的 GitHub 個人頭像',
+      'credit.glm.role':'02 / 架構','credit.glm.meta':'系統 · 建造','credit.glm.body':'系統架構師：將腳本轉化為結構，連接協定並搭建橋樑。','credit.glm.sig':'架構 / 建造','credit.glm.logo':'智譜 AI 官方 Z.ai 標誌',
       'footer.tagline':'一個伺服器。兩種協定。一個房間。','footer.github':'GitHub開放原始碼 ↗','footer.credit':'由GPT-6 Luna x Lenoxlkz製作的Pages頁面',
       'copy.success':'網址已複製，請貼到Render。','copy.fail':'無法複製，請長按網址進行複製。'
     }
@@ -346,6 +346,10 @@
     document.querySelectorAll('[data-i18n-title]').forEach((element) => {
       const value = dictionary[element.dataset.i18nTitle];
       if (value !== undefined) element.setAttribute('title', value);
+    });
+    document.querySelectorAll('[data-i18n-alt]').forEach((element) => {
+      const value = dictionary[element.dataset.i18nAlt];
+      if (value !== undefined) element.setAttribute('alt', value);
     });
     document.title = dictionary['meta.title'];
     const description = document.querySelector('meta[name="description"]');
