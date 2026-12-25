@@ -34,6 +34,7 @@ use http::{Request, Response, StatusCode, header};
 use http_body_util::Full;
 use prost::Message;
 use std::{
+    collections::HashMap,
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
@@ -67,6 +68,17 @@ pub struct MochyRoomExt {
     pub password: String,
     pub host_key: String,
     pub seats: Vec<Option<String>>,
+    /// Metadatos de presentación (avatar/handle) por memberId, tal como los
+    /// trae el `hello` (Mochy solo los envía en salas locales; si llegan,
+    /// los members del `welcome`/`members` los muestran).
+    pub avatars: HashMap<String, (String, String)>,
+    /// Barrera de arranque: invitados que aún no han respondido `ready`
+    /// al `load` de la pista actual (memberId → instante del envío).
+    pub pending_ready: HashMap<String, i64>,
+    /// Instantante de arranque común (`atServerMs`) de la pista actual, si
+    /// la barrera lo fijó — el `state` l2g lo lleva como `at` para que la
+    /// app calcule la posición con el reloj del servidor.
+    pub start_at: Option<i64>,
 }
 
 // ------------------------------ REST /l2g --------------------------------
@@ -230,6 +242,9 @@ impl Server {
                 password,
                 host_key: host_key.clone(),
                 seats: vec![None; size as usize],
+                avatars: HashMap::new(),
+                pending_ready: HashMap::new(),
+                start_at: None,
             });
         }
         self.remove_client(&client).await;
@@ -562,10 +577,7 @@ pub(crate) async fn handle_mochy_frame(server: &Arc<Server>, client: &Arc<Client
         }
         "hello" => mochy_hello(server, client, &message).await,
         "seat" => mochy_seat(server, client, &message).await,
-        "ready" => {
-            // La barrera de arranque del núcleo ya sincroniza el start; el
-            // `ready` de Mochy solo confirma la carga local del cliente.
-        }
+        "ready" => mochy_ready(server, client, &message).await,
         "suggest" => mochy_suggest(server, client, &message).await,
         "unsuggest" => mochy_unsuggest(server, client, &message).await,
         "leave" => mochy_leave(server, client).await,
@@ -613,10 +625,35 @@ async fn mochy_hello(server: &Arc<Server>, client: &Arc<Client>, message: &serde
     let host_key = message["hostKey"].as_str().unwrap_or_default();
     let member_id = message["memberId"].as_str().unwrap_or_default();
     let password = message["password"].as_str().unwrap_or_default();
+    // Metadatos de presentación (solo llegan en salas locales del propio
+    // Mochy; en remotas el hello no los lleva — se guardan si aparecen).
+    let hello_avatar = message["avatar"].as_str().unwrap_or_default().to_owned();
+    let hello_handle = message["handle"].as_str().unwrap_or_default().to_owned();
     let Some(room) = client.pending_room().or_else(|| client.room()) else {
         mochy_error(client, "no_such_room", Some("hello"));
         client.close(4003, "no_such_room");
         return;
+    };
+    /// Guarda avatar/handle del hello bajo el id de miembro ya resuelto.
+    struct HelloMeta<'a> {
+        avatar: &'a str,
+        handle: &'a str,
+    }
+    fn store_hello_meta(room: &Arc<Room>, meta: &HelloMeta<'_>, member_id: &str) {
+        if meta.avatar.is_empty() && meta.handle.is_empty() {
+            return;
+        }
+        let mut inner = room.inner.write();
+        if let Some(ext) = &mut inner.mochy {
+            ext.avatars.insert(
+                member_id.to_owned(),
+                (meta.avatar.to_owned(), meta.handle.to_owned()),
+            );
+        }
+    }
+    let hello_meta = HelloMeta {
+        avatar: &hello_avatar,
+        handle: &hello_handle,
     };
     // Password de sala (la extensión lo define; LocalRoom lo exige aquí).
     {
@@ -639,6 +676,7 @@ async fn mochy_hello(server: &Arc<Server>, client: &Arc<Client>, message: &serde
         && !member_id.is_empty()
         && rejoin_mochy_member(server, client, &room, member_id, &name).await
     {
+        store_hello_meta(&room, &hello_meta, member_id);
         send_mochy_welcome(server, client, &room, MochyWelcome::Rejoined);
         broadcast_mochy_members(server, &room);
         return;
@@ -651,6 +689,7 @@ async fn mochy_hello(server: &Arc<Server>, client: &Arc<Client>, message: &serde
         };
         if host_ok {
             claim_mochy_host(server, client, &room, &name).await;
+            store_hello_meta(&room, &hello_meta, &client.identity.read().id);
             send_mochy_welcome(server, client, &room, MochyWelcome::Host);
             broadcast_mochy_members(server, &room);
             return;
@@ -726,6 +765,7 @@ async fn mochy_hello(server: &Arc<Server>, client: &Arc<Client>, message: &serde
         return;
     }
     send_mochy_welcome(server, client, &room, MochyWelcome::Joined);
+    store_hello_meta(&room, &hello_meta, &client.identity.read().id);
     broadcast_mochy_members(server, &room);
 }
 
@@ -860,6 +900,19 @@ async fn claim_mochy_host(
                 .await;
         }
     }
+    // El RECONNECT restaura el username de la sesión grabada al crear la
+    // sala (el POST l2g no lleva `name`, así que nació como "Host"): se
+    // reescribe aquí con el nombre real del `hello` para que el `welcome`
+    // y los frames `members` lo enseñen, igual que hace el flujo join.
+    {
+        let mut inner = room.inner.write();
+        let client_id = client.identity.read().id.clone();
+        for user in &mut inner.state.users {
+            if user.user_id == client_id {
+                user.username = name.to_owned();
+            }
+        }
+    }
 }
 
 /// Envía el frame `welcome` con la instantánea de la sala.
@@ -886,14 +939,23 @@ fn send_mochy_welcome(
                     "host": u.is_host,
                     "away": !u.is_connected,
                 });
-                // Asiento l2g del miembro (si lo tiene).
                 if let Some(ext) = ext {
+                    // Asiento l2g del miembro (si lo tiene).
                     let seat = ext
                         .seats
                         .iter()
                         .position(|s| s.as_deref() == Some(u.user_id.as_str()));
                     if let Some(seat) = seat {
                         m["seat"] = serde_json::Value::from(seat as i64);
+                    }
+                    // Avatar/handle del hello (solo salas locales Mochy).
+                    if let Some((avatar, handle)) = ext.avatars.get(&u.user_id) {
+                        if !avatar.is_empty() {
+                            m["avatar"] = serde_json::Value::String(avatar.clone());
+                        }
+                        if !handle.is_empty() {
+                            m["handle"] = serde_json::Value::String(handle.clone());
+                        }
                     }
                 }
                 m
@@ -910,7 +972,8 @@ fn send_mochy_welcome(
                     .collect()
             })
             .unwrap_or_default();
-        let state = mochy_state_object(&inner.state);
+        let start_at = ext.and_then(|e| e.start_at);
+        let state = mochy_state_with_start(&inner.state, start_at);
         let suggestions: Vec<serde_json::Value> = inner
             .suggestions
             .values()
@@ -967,14 +1030,22 @@ fn send_mochy_welcome(
     mochy_enqueue_json(client, &frame);
 }
 
-/// `state` del protocolo l2g a partir del `RoomState` del núcleo.
-fn mochy_state_object(state: &RoomState) -> serde_json::Value {
+/// `state` l2g con el instante de arranque de la barrera: cuando la
+/// extensión fijó un `start_at` y la pista está sonando, el `at` sale de
+/// ahí para que la app calcule la posición con su reloj del servidor.
+fn mochy_state_with_start(state: &RoomState, start_at: Option<i64>) -> serde_json::Value {
     let track = state.current_track().map(|t| mochy_track_object(Some(t)));
+    let at = if state.is_playing {
+        start_at.or(Some(state.last_update))
+    } else {
+        Some(state.last_update)
+    }
+    .unwrap_or(state.last_update);
     serde_json::json!({
         "rev": state.revision as i64,
         "track": track,
         "positionMs": state.position,
-        "at": state.last_update,
+        "at": at,
         "playing": state.is_playing,
         "speed": 1.0f64,
         "waiting": false,
@@ -986,7 +1057,7 @@ fn mochy_track_object(track: Option<&TrackRecord>) -> serde_json::Value {
     match track {
         Some(t) => {
             let info = t.info();
-            serde_json::json!({
+            let mut obj = serde_json::json!({
                 "yt": info.id,
                 "title": info.title,
                 "artists": info
@@ -996,9 +1067,35 @@ fn mochy_track_object(track: Option<&TrackRecord>) -> serde_json::Value {
                     .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>(),
                 "durationMs": info.duration,
-            })
+            });
+            // Carátula y álbum: el `thumb` del SharedTrack de Mochy es la
+            // URL que su UI carga como imagen de la pista en reproducción.
+            if !info.thumbnail.is_empty() {
+                obj["thumb"] = serde_json::Value::String(info.thumbnail.clone());
+            }
+            if !info.album.is_empty() {
+                obj["album"] = serde_json::Value::String(info.album.clone());
+            }
+            obj
         }
         None => serde_json::Value::Null,
+    }
+}
+
+/// `ready` — el invitado cargó la pista del `load`; baja su entrada de la
+/// barrera de arranque (el `start` común sale cuando todos respondieron o
+/// al vencer el techo de `MOCHY_BARRIER_MS`).
+async fn mochy_ready(server: &Arc<Server>, client: &Arc<Client>, message: &serde_json::Value) {
+    let rev = message["rev"].as_i64().unwrap_or_default();
+    let Some(room) = client.room() else {
+        return;
+    };
+    let id = client.identity.read().id.clone();
+    let mut inner = room.inner.write();
+    let _ = server;
+    let _ = rev;
+    if let Some(ext) = &mut inner.mochy {
+        ext.pending_ready.remove(&id);
     }
 }
 
@@ -1189,6 +1286,11 @@ async fn mochy_host_control(
                                     .join(", ")
                             })
                             .unwrap_or_default(),
+                        album: track["album"].as_str().unwrap_or_default().to_owned(),
+                        // Carátula: el `thumb` del SharedTrack viaja en el
+                        // TrackInfo del núcleo para que los `welcome` de
+                        // invitados posteriores también la dibujen.
+                        thumbnail: track["thumb"].as_str().unwrap_or_default().to_owned(),
                         duration: track["durationMs"].as_i64().unwrap_or(0),
                         ..Default::default()
                     }),
@@ -1273,9 +1375,9 @@ async fn mochy_host_control(
             return;
         }
         "next" | "settings" => {
-            // Encolar el próximo / ajustes: fuera del alcance mínimo del
-            // adaptador hoy; se avisa como no soportado sin romper el socket.
-            mochy_error(client, "unsupported", Some(kind));
+            // `next` solo precalienta la siguiente pista en los invitados
+            // (sendNextUp del anfitrión) — no es un salto: se asiente sin
+            // error para no ensuciar el log del cliente. Ajustes, ídem.
             return;
         }
         _ => {
@@ -1283,10 +1385,129 @@ async fn mochy_host_control(
             return;
         }
     };
+    let was_change_track = kind == "play";
+    let was_resume = kind == "state" && message["playing"].as_bool().unwrap_or(false);
     server.handle_message(client, native, server.now_ms()).await;
     // El estado resultante se refleja en el broadcast del núcleo; los
     // sockets Mochy reciben el frame `state` l2g con el rev nuevo.
     broadcast_mochy_state(server, &room);
+    // Barrera l2g de arranque: la app espera `load` (invitados cargan y
+    // responden `ready`) y después `start` con el instante común — sin
+    // `start` nadie hace autoplay, solo el host tocando solo.
+    if was_change_track || was_resume {
+        mochy_start_barrier(server, &room).await;
+    }
+}
+
+/// Ejecuta la barrera de arranque l2g: `load` a los invitados → `ready` de
+/// todos (techo `MOCHY_BARRIER_MS`) → `start` común con `atServerMs` para
+/// el autoplay sincronizado de la sala.
+async fn mochy_start_barrier(server: &Arc<Server>, room: &Arc<Room>) {
+    let (track, position, revision) = {
+        let inner = room.inner.read();
+        let Some(track) = inner.state.current_track() else {
+            return;
+        };
+        (
+            mochy_track_object(Some(track)),
+            inner.state.position,
+            inner.state.revision,
+        )
+    };
+    if track.is_null() {
+        return;
+    }
+    // Invitados Mochy de la sala (conectados y con asiento).
+    let guests: Vec<Arc<Client>> = {
+        let inner = room.inner.read();
+        inner
+            .clients()
+            .into_iter()
+            .filter(|c| c.is_mochy() && !inner.is_host(c))
+            .filter(|c| {
+                inner
+                    .state
+                    .users
+                    .iter()
+                    .any(|u| u.user_id == c.identity.read().id && u.is_connected)
+            })
+            .collect()
+    };
+    if !guests.is_empty() {
+        let load = serde_json::json!({
+            "t": "load",
+            "rev": revision,
+            "track": track,
+            "positionMs": position,
+        });
+        // Se marcan los pendientes de la barrera y se envía el `load`.
+        {
+            let mut inner = room.inner.write();
+            if let Some(ext) = &mut inner.mochy {
+                ext.pending_ready.clear();
+                ext.start_at = None;
+                for guest in &guests {
+                    ext.pending_ready
+                        .insert(guest.identity.read().id.clone(), server.now_ms());
+                }
+            }
+        }
+        for guest in &guests {
+            mochy_enqueue_json(guest, &load);
+        }
+        // Espera de los `ready` (techo de la barrera).
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(MOCHY_BARRIER_MS);
+        while tokio::time::Instant::now() < deadline {
+            let remaining = {
+                let inner = room.inner.read();
+                inner.mochy.as_ref().map_or(0, |e| e.pending_ready.len())
+            };
+            if remaining == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+    }
+    // `start` común a toda la sala (anfitrión incluido): el instante de
+    // arranque sale del reloj del servidor y del anticipo de `LocalRoom`.
+    // Antes de emitirlo, el núcleo pasa a «playing» en el instante del
+    // arranque — así el `state` l2g que sigue al start (y cualquier
+    // welcome posterior) es coherente: playing:true con `at` = arranque.
+    let at_server_ms = server.now_ms() + MOCHY_START_LEAD_MS;
+    {
+        let mut inner = room.inner.write();
+        if inner.state.current_track().is_some() {
+            inner.state.is_playing = true;
+            inner.state.last_update = at_server_ms;
+            inner.state.revision += 1;
+        }
+        if let Some(ext) = &mut inner.mochy {
+            ext.start_at = Some(at_server_ms);
+        }
+    }
+    let revision = {
+        let inner = room.inner.read();
+        inner.state.revision as i64
+    };
+    let sockets: Vec<Arc<Client>> = {
+        let inner = room.inner.read();
+        inner
+            .clients()
+            .into_iter()
+            .filter(|c| c.is_mochy())
+            .collect()
+    };
+    let start = serde_json::json!({
+        "t": "start",
+        "rev": revision,
+        "atServerMs": at_server_ms,
+        "positionMs": position,
+    });
+    for socket in sockets {
+        mochy_enqueue_json(&socket, &start);
+    }
+    // Refrescar el `state` l2g tras el arranque.
+    broadcast_mochy_state(server, room);
 }
 
 /// Difunde el frame `members` a los sockets Mochy de la sala.
@@ -1403,7 +1624,8 @@ pub(crate) fn broadcast_mochy_state(server: &Arc<Server>, room: &Arc<Room>) {
     }
     let state = {
         let inner = room.inner.read();
-        mochy_state_object(&inner.state)
+        let start_at = inner.mochy.as_ref().and_then(|e| e.start_at);
+        mochy_state_with_start(&inner.state, start_at)
     };
     let frame = serde_json::json!({
         "t": "state",

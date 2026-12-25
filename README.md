@@ -1,7 +1,7 @@
 # Metro-Bitch
 
 [![CI](https://github.com/Lenoxlkz/Metro-Bitch/actions/workflows/ci.yml/badge.svg)](https://github.com/Lenoxlkz/Metro-Bitch/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/tests-196%20passed-brightgreen)](#test-suite)
+[![Tests](https://img.shields.io/badge/tests-197%20passed-brightgreen)](#test-suite)
 [![Rust](https://img.shields.io/badge/rust-1.100-orange)](./rust-toolchain.toml)
 [![Deploy](https://img.shields.io/badge/deploy-Docker%20%7C%20Render%20%7C%20Railway%20%7C%20VPS-informational)](#deployment-render--railway--vps)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](./LICENSE)
@@ -136,7 +136,7 @@ the original WebSocket/Protobuf+gzip protocol.
 
 ## Test suite
 
-`cargo test` — **196 tests, all green** (suite snapshot):
+`cargo test` — **197 tests, all green** (suite snapshot):
 
 | Suite | Tests | Covers |
 | --- | --- | --- |
@@ -146,7 +146,7 @@ the original WebSocket/Protobuf+gzip protocol.
 | `parity_lifecycle_sync` | 29 | reconnects, failover, cleanup, code formats |
 | `server_smoke` | 30 | end-to-end Metrolist WS flows incl. `/`, `/ws/` handshake aliases |
 | `bridge_integration` | 12 | REST lifecycle, auth, shared-room sync both ways, 6↔8 code alias, stale-token WS reconnect, guest BitChord actions → suggestions with a Metrolist host, manual host approval/rejection of pending joins and duplicate-free rejoin with the same userId (round 3) |
-| `mochy_integration` | 4 | Mochy l2g v1: `/l2g/health`, room creation/info (código de dígitos y `socket` como URL absoluta), hello (hostKey/memberId/spectate) → welcome, suggestions, host play → native sync, Metrolist guest sharing the l2g room, and the «00» padded-code trick (rounds 5–6) |
+| `mochy_integration` | 5 | Mochy l2g v1: `/l2g/health`, room creation/info (código de dígitos y `socket` como URL absoluta), hello (hostKey/memberId/spectate) → welcome, suggestions, host play → native sync, Metrolist guest sharing the l2g room, the «00» padded-code trick, and the round-7 fix (nombre real del host, avatar/handle, `thumb`/`album`, barrera load→ready→start) |
 | `bitchord_native_controls` | 7 | welcome, setMaxMembers/roomLimits, kick, autoplay, setHostOnlyControl + lock, setTrack+isPlaying auto-play |
 | in-crate unit tests | 45 | codes, wire, models |
 
@@ -410,7 +410,7 @@ al original WebSocket/Protobuf+gzip.
 
 ## Suite de pruebas
 
-`cargo test` — **196 tests en verde**: 22 de persistencia, 15 de códec,
+`cargo test` — **197 tests en verde**: 22 de persistencia, 15 de códec,
 30+29 de paridad de salas/ciclo de vida, 30 de humo end-to-end Metrolist
 (incluye el handshake por `/`, `/ws/` y `/ws`), 12 de integración híbrida
 (REST+auth+sala compartida, sugerencias cross-protocol y aprobación
@@ -548,6 +548,29 @@ campo del otro servidor comunitario: su `/ws` responde 200 en vez del
 101 de upgrade — por eso Metrolist entra en bucle de «reconectando» con
 él; los códigos numéricos no son la causa, el handshake WS sin
 implementar sí.
+
+**Ronda 7 — presentación y autoplay: nombre, carátula y barrera de
+arranque.** La prueba real en Mochy reveló que la sala funcionaba pero el
+anfitrión salía como «Host»/«Anfitrión», la foto y la carátula no cargaban
+y el autoplay no saltaba. Tres causas, confirmadas en su código: (1) el
+POST `/l2g/rooms` no lleva `name`, así que el usuario nacía «Host» y el
+`RECONNECT` del núcleo restauraba ese nombre de la sesión — ahora el
+`hello` reescribe el username del registro tras reclamar el asiento; (2)
+el `SharedTrack` de Mochy lleva `thumb`/`album` que el adaptador no
+propagaba en ninguna dirección — ahora viajan en el `play` entrante (al
+`TrackInfo` del núcleo, ya sanitizado) y salen en `welcome`/`state`/
+`load`; el `RoomMember` además acepta `avatar`/`handle` del hello (Mochy
+solo los envía en salas locales; se guardan si llegan); (3) el autoplay
+de Mochy es una **barrera de tres frames**: `load` a los invitados →
+cada uno responde `ready` → el servidor emite `start` con `atServerMs` y
+todos arrancan a la vez (`onStart` vale para anfitrión e invitados; sin
+`start` solo suena el anfitrión local). El adaptador implementa la
+barrera completa — `load` al cambiar pista, espera de los `ready`
+(techo `MOCHY_BARRIER_MS` de 6 s), PLAY al núcleo con `at` = instante de
+arranque y `start` común; el `state` l2g toma el `at` de la barrera para
+que el cálculo de posición del cliente sea exacto. Nota: `trackOf` de
+Mochy solo acepta carátulas `https://` — cualquier `thumb` que genere el
+puente debe salir con ese esquema.
 
 (8) `setHostOnlyControl` de un no-anfitrión se rechaza como
 `host_only`/`not_host`, y con el flag activo el núcleo bloquea las

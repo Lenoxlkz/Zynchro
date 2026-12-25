@@ -360,7 +360,21 @@ async fn l2g_health_create_info_and_host_flow() {
         ))
         .await
         .unwrap();
-    // Ambos reciben el estado l2g con la pista cargada.
+    // Barrera l2g: el invitado recibe el `load`, responde `ready` y luego
+    // llega el `start` común a toda la sala.
+    let guest_load = mochy_text_of(&mut guest_socket, "load").await;
+    assert_eq!(guest_load["track"]["title"], "Lit");
+    guest_socket
+        .send(Message::Text(
+            serde_json::json!({ "t": "ready", "rev": guest_load["rev"] })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let start = mochy_text_of(&mut guest_socket, "start").await;
+    assert!(start["atServerMs"].as_i64().unwrap() > 0);
+    // Tras el arranque, ambos ven el estado l2g con la pista en playing.
     let host_state = mochy_text_of(&mut host_socket, "state").await;
     assert_eq!(host_state["t"], "state");
     assert_eq!(host_state["state"]["track"]["title"], "Lit");
@@ -706,5 +720,134 @@ async fn l2g_spectator_welcomes_without_seat() {
     // (fixture 08): se avisa error aunque el espectador no tenga miembro.
     host_socket.close(None).await.unwrap();
     spec_socket.close(None).await.unwrap();
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn l2g_host_name_thumb_and_start_barrier() {
+    let running = Running::start().await;
+
+    // Crear sala l2g: el POST no lleva name (nacía «Host»).
+    let (status, body) = running
+        .request(
+            "POST",
+            "/l2g/rooms",
+            "Content-Type: application/json\r\n",
+            Some(r#"{"size": 4, "roomBased": false}"#),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let alias = created["code"].as_str().unwrap().to_string();
+    let host_key = created["hostKey"].as_str().unwrap().to_string();
+
+    // El anfitrión hace hello con su nombre real: el welcome lo muestra.
+    let mut host_socket = mochy_socket(&running, &alias).await;
+    host_socket
+        .send(Message::Text(
+            serde_json::json!({
+                "t": "hello", "v": 1, "hostKey": host_key, "name": "Roo",
+                "avatar": "https://example.com/a.png", "handle": "roo",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let welcome = mochy_next_text(&mut host_socket).await;
+    assert_eq!(welcome["t"], "welcome");
+    let host_member = welcome["room"]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["host"] == true)
+        .cloned()
+        .unwrap();
+    // El nombre del anfitrión es el del hello, no «Host».
+    assert_eq!(host_member["name"].as_str().unwrap(), "Roo");
+    // Avatar/handle del hello viajan al member (salas locales Mochy).
+    assert_eq!(
+        host_member["avatar"].as_str().unwrap(),
+        "https://example.com/a.png"
+    );
+    assert_eq!(host_member["handle"].as_str().unwrap(), "roo");
+
+    // Invitado Mochy: entra y se sienta.
+    let mut guest_socket = mochy_socket(&running, &alias).await;
+    guest_socket
+        .send(Message::Text(
+            serde_json::json!({ "t": "hello", "v": 1, "name": "Miko" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let guest_welcome = mochy_text_of(&mut guest_socket, "welcome").await;
+    assert_eq!(guest_welcome["you"]["host"], false);
+    // El invitado ve el nombre real del anfitrión en su welcome.
+    let host_in_guest_view = guest_welcome["room"]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["host"] == true)
+        .cloned()
+        .unwrap();
+    assert_eq!(host_in_guest_view["name"].as_str().unwrap(), "Roo");
+
+    // El anfitrión reproduce una pista CON carátula y álbum.
+    host_socket
+        .send(Message::Text(
+            serde_json::json!({
+                "t": "play",
+                "positionMs": 0,
+                "track": {
+                    "yt": "dQw4w9WgXcQ",
+                    "title": "Lit",
+                    "artists": ["Kensuke Ushio"],
+                    "album": "Devilman Crybaby",
+                    "thumb": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hq720.jpg",
+                    "durationMs": 201000,
+                },
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    // El invitado recibe el `load` de la barrera con la carátula.
+    let load = mochy_text_of(&mut guest_socket, "load").await;
+    assert_eq!(
+        load["track"]["thumb"].as_str().unwrap(),
+        "https://i.ytimg.com/vi/dQw4w9WgXcQ/hq720.jpg"
+    );
+    assert_eq!(load["track"]["album"].as_str().unwrap(), "Devilman Crybaby");
+
+    // El invitado responde `ready` → la barrera emite `start` a todos.
+    guest_socket
+        .send(Message::Text(
+            serde_json::json!({ "t": "ready", "rev": load["rev"] })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let start_host = mochy_text_of(&mut host_socket, "start").await;
+    assert!(start_host["atServerMs"].as_i64().unwrap() > 0);
+    let start_guest = mochy_text_of(&mut guest_socket, "start").await;
+    assert!(start_guest["atServerMs"].as_i64().unwrap() > 0);
+    // Ambos arrancan en el mismo instante de servidor.
+    assert_eq!(start_host["atServerMs"], start_guest["atServerMs"]);
+
+    // Tras el arranque, el state l2g está playing con el thumb.
+    let state = mochy_text_of(&mut host_socket, "state").await;
+    assert_eq!(state["state"]["playing"], true);
+    assert_eq!(
+        state["state"]["track"]["thumb"].as_str().unwrap(),
+        "https://i.ytimg.com/vi/dQw4w9WgXcQ/hq720.jpg"
+    );
+
+    host_socket.close(None).await.unwrap();
+    guest_socket.close(None).await.unwrap();
     running.stop().await;
 }
