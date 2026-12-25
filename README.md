@@ -1,9 +1,12 @@
-# metrolist-bridge
+# Metro-Bitch
 
-[![CI](https://github.com/Lenoxlkz/metrolist-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/Lenoxlkz/metrolist-bridge/actions/workflows/ci.yml)
+[![CI](https://github.com/Lenoxlkz/Metro-Bitch/actions/workflows/ci.yml/badge.svg)](https://github.com/Lenoxlkz/Metro-Bitch/actions/workflows/ci.yml)
 [![Tests](https://img.shields.io/badge/tests-191%20passed-brightgreen)](#test-suite)
 [![Rust](https://img.shields.io/badge/rust-1.100-orange)](./rust-toolchain.toml)
 [![Deploy](https://img.shields.io/badge/deploy-Docker%20%7C%20Render%20%7C%20Railway%20%7C%20VPS-informational)](#deployment-render--railway--vps)
+
+**Metro-Bitch** conecta Metrolist y BitChord en salas de música compartidas.
+Consulta la [página del proyecto](https://lenoxlkz.github.io/Metro-Bitch/).
 
 **A unified, protocol-hybrid room-music server in Rust.** Users of the
 **Metrolist** and **BitChord** mobile apps connect to the *same instance on a
@@ -168,9 +171,11 @@ docker build -t metrolist-bridge .
 docker run -p 8080:8080 -v mb-data:/data metrolist-bridge
 ```
 
-- **Render**: New → Web Service → connect repo `Lenoxlkz/metrolist-bridge`
-  → environment Docker → port `8080` (Render sets `PORT`; the health check
-  path is `/healthz`). Add a persistent disk mounted at `/data` and set
+- **Render**: New → Web Service → deploy from a Git repository → paste
+  `https://github.com/Lenoxlkz/Metro-Bitch.git` and connect it. Select the
+  Docker environment so Render builds the repository's `Dockerfile`; use port
+  `8080` (Render sets `PORT`; the health check path is `/healthz`). Add a
+  persistent disk mounted at `/data` and set
   `DATABASE_FILE=/data/metroserver.db`.
 - **Railway**: New Project → Deploy from GitHub repo → the `railway.json`
   runs `cargo build --release` and starts the binary; set

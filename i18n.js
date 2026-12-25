@@ -1,0 +1,371 @@
+(() => {
+  const dictionaries = {
+    es: {
+      'meta.title':'Metro-Bitch — salas compartidas, dos apps',
+      'meta.description':'Metro-Bitch conecta Metrolist y BitChord en salas de música compartidas, desde un solo servidor.',
+      'language.label':'Idioma de la página', 'language.auto':'Auto · región',
+      'nav.deploy':'Despliegue','nav.quick':'Accesos rápidos',
+      'menu.overline':'MAPA DEL SITIO','menu.title':'¿A dónde vamos?','menu.close':'Cerrar accesos rápidos',
+      'menu.how.title':'¿Cómo funciona?','menu.how.body':'Dos protocolos, una sala',
+      'menu.base.title':'La base del proyecto','menu.base.body':'De Metrolist + BitChord a Metro-Bitch',
+      'menu.apps.title':'Conecta tus apps','menu.apps.body':'Configura la URL de tu sala','menu.foot':'El puente está listo para cruzar.',
+      'hero.eyebrow':'SERVIDOR HÍBRIDO · RUST','hero.title':'Dos apps.<br>Una <em>sala.</em>',
+      'hero.intro':'Música sincronizada entre Metrolist y BitChord, compartiendo el mismo servidor y el mismo instante.',
+      'hero.deploy':'Ponerlo en marcha','hero.code':'Ver el código','hero.note':'Sin modificar los clientes','hero.arttop':'01 / UN NÚCLEO','hero.artaria':'Metrolist y BitChord se conectan a una sala compartida',
+      'bridge.label':'EL PUENTE','bridge.title':'Un núcleo.<br><span>Dos lenguajes.</span>',
+      'bridge.body':'Metro-Bitch mantiene una sola sala y traduce sus eventos al protocolo que entiende cada app. Metrolist habla Protobuf; BitChord, JSON. Ambos participan juntos, en el mismo puerto.',
+      'transport.label':'A / TRANSPORTE','transport.title':'Un puerto.<br>La sala compartida.',
+      'transport.body':'Un solo listener sirve las dos APIs. La traducción bidireccional mantiene un estado compartido para miembros, reproducción y cola.',
+      'compat.label':'B / COMPATIBILIDAD','compat.title':'Ocho cifras.<br>Seis también.',
+      'compat.body':'El servidor usa códigos de 8 caracteres para Metrolist y un alias de 6 para BitChord. Así, una misma sala conserva su identidad en ambos lados.',
+      'compat.note':'Metrolist exige códigos de 8 caracteres; por eso el ingreso desde BitChord hacia Metrolist tiene una limitación documentada.',
+      'deploy.label':'DESPLIEGUE','deploy.title':'Tu servidor,<br><em>tu sala.</em>',
+      'deploy.intro':'No hace falta saber Rust ni preparar un servidor desde cero. Elige el camino que te acomode: Render para empezar fácil, o Railway y VPS si ya tienes más experiencia.',
+      'render.mode':'MODO FÁCIL · RENDER','render.step0.title':'Primero: ten una cuenta de Render','render.step0.body':'Si aún no tienes, créala y conecta tu cuenta de GitHub. Es el único requisito antes de empezar.',
+      'render.step1.title':'Crea un Web Service','render.step1.body':'En Render, pulsa <b>New + → Web Service</b>. Elige la opción para desplegar desde un repositorio Git.',
+      'render.step2.title':'Pega la dirección del repo','render.step2.body':'Copia esta URL y pégala en Render para encontrar el proyecto:','render.copy':'Copiar','render.copied':'Copiada',
+      'render.step3.title':'Selecciona Docker','render.step3.body':'Cuando pregunte cómo construirlo, usa Docker. Deja que Render detecte el Dockerfile del proyecto.',
+      'render.step4.title':'Revisa y crea el servicio','render.step4.body':'Confirma la configuración y pulsa para desplegar. El disco de datos y la comprobación de salud ya están descritos en el repo.',
+      'render.step5.title':'Espera el “Live” y copia tu URL','render.step5.body':'Render mostrará el progreso. Cuando termine, abre la dirección del servicio y úsala en las apps.',
+      'render.console.aria':'Ejemplo del orden de despliegue de un Web Service Docker','render.console.live':'EN LÍNEA',
+      'render.console.1':'Revisando el último commit de main','render.console.2':'Detectando Dockerfile',
+      'render.console.3':'Construyendo imagen del servidor…','render.console.4':'Build completado',
+      'render.console.5':'Iniciando Web Service…','render.console.6':'Comprobando /healthz',
+      'render.console.7':'Tu servidor está en línea ✨','render.console.caption':'VISTA ILUSTRATIVA · Render puede mostrar otros mensajes',
+      'render.open':'Abrir Render y desplegar','render.final':'Al final, copia la URL pública: Metrolist usa <code>wss://</code> y BitChord usa <code>https://</code>, con el mismo host.',
+      'deploy.railway.level':'MODO INTERMEDIO','deploy.railway.body':'Conecta el repo y deja que Railway construya el servidor. Revisa el volumen persistente y las variables de entorno.','deploy.railway.link':'Ver pasos para Railway ↗',
+      'deploy.vps.level':'MODO AVANZADO','deploy.vps.body':'Para administrar tu propio servidor: configurar Docker o el binario, almacenamiento, proxy y servicio del sistema.','deploy.vps.link':'Ver guía técnica ↗',
+      'deploy.manual':'¿Ya usas Docker? Ver comandos manuales','deploy.readme':'Detalles y otras opciones en README',
+      'clients.label':'CONECTA TU APP','clients.metro':'En servidor personalizado, usa la URL segura WebSocket.','clients.bit':'Usa la URL base HTTPS; la app añade sus propios endpoints.','clients.beta':'En beta · probado en dispositivos reales · detalles y limitaciones en el README',
+      'base.label':'BASE / AUTORÍA','base.title':'Dos orígenes.<br><em>Una obra.</em>',
+      'base.intro':'Metro-Bitch nació al tomar el servidor de Metrolist como base y fusionarlo con el protocolo de BitChord. Un mismo núcleo ahora habla los dos idiomas.','base.flow.aria':'El servidor de Metrolist y el protocolo BitChord se fusionan en Metro-Bitch',
+      'base.credits':'QUIÉNES LO HICIERON','base.credits.meta':'01 PROYECTO / 02 APORTES','base.colophon':'IMAGINADO POR LENOXLKZ · ARQUITECTADO CON GLM 5.3',
+      'credit.lenox.role':'01 / GUIÓN','credit.lenox.meta':'IDEA · DIRECCIÓN','credit.lenox.body':'Guionista del proyecto: define el concepto, el rumbo y la historia que une las dos plataformas.','credit.lenox.sig':'GUION · PLANO',
+      'credit.glm.role':'02 / ARQUITECTURA','credit.glm.meta':'SISTEMA · CONSTRUCCIÓN','credit.glm.body':'Arquitecto del sistema: convierte el guion en estructura, conecta protocolos y levanta el puente.','credit.glm.sig':'ARQUITECTURA · OBRA',
+      'footer.tagline':'Un servidor. Dos protocolos. Una sala.','footer.github':'Código abierto en GitHub ↗','footer.credit':'Página de GitHub Pages creada con GPT-6 Luna',
+      'copy.success':'URL copiada. Pégala en Render.','copy.fail':'No se pudo copiar; mantén pulsada la URL para copiarla.'
+    },
+    en: {
+      'meta.title':'Metro-Bitch — shared rooms, two apps','meta.description':'Metro-Bitch connects Metrolist and BitChord in shared music rooms through one server.',
+      'language.label':'Page language','language.auto':'Auto · region','nav.deploy':'Deploy','nav.quick':'Quick access',
+      'menu.overline':'SITE MAP','menu.title':'Where to next?','menu.close':'Close quick access',
+      'menu.how.title':'How does it work?','menu.how.body':'Two protocols, one room','menu.base.title':'Project foundations','menu.base.body':'From Metrolist + BitChord to Metro-Bitch',
+      'menu.apps.title':'Connect your apps','menu.apps.body':'Set your room server URL','menu.foot':'The bridge is ready to cross.',
+      'hero.eyebrow':'HYBRID SERVER · RUST','hero.title':'Two apps.<br>One <em>room.</em>','hero.intro':'Synchronized music across Metrolist and BitChord, sharing the same server and the same moment.',
+      'hero.deploy':'Get it running','hero.code':'View source','hero.note':'No client changes required','hero.arttop':'01 / ONE CORE','hero.artaria':'Metrolist and BitChord connect to one shared room',
+      'bridge.label':'THE BRIDGE','bridge.title':'One core.<br><span>Two languages.</span>','bridge.body':'Metro-Bitch keeps one shared room and translates its events into the protocol each app understands. Metrolist speaks Protobuf; BitChord speaks JSON. Both meet on the same port.',
+      'transport.label':'A / TRANSPORT','transport.title':'One port.<br>One shared room.','transport.body':'A single listener serves both APIs. Two-way translation keeps members, playback, and the queue in one shared state.',
+      'compat.label':'B / COMPATIBILITY','compat.title':'Eight characters.<br>Six, too.','compat.body':'The server uses 8-character codes for Metrolist and a 6-character alias for BitChord, so the same room keeps its identity on both sides.','compat.note':'Metrolist requires 8-character codes, so joining from BitChord into Metrolist has a documented limitation.',
+      'deploy.label':'DEPLOY','deploy.title':'Your server,<br><em>your room.</em>','deploy.intro':'You don’t need to know Rust or set up a server from scratch. Choose what suits you: Render for an easy start, or Railway and a VPS if you have more experience.',
+      'render.mode':'EASY MODE · RENDER','render.step0.title':'First: get a Render account','render.step0.body':'If you don’t have one yet, create it and connect your GitHub account. That’s the only prerequisite.',
+      'render.step1.title':'Create a Web Service','render.step1.body':'In Render, choose <b>New + → Web Service</b>. Select the option to deploy from a Git repository.',
+      'render.step2.title':'Paste the repository URL','render.step2.body':'Copy this URL and paste it into Render to find the project:','render.copy':'Copy','render.copied':'Copied',
+      'render.step3.title':'Choose Docker','render.step3.body':'When asked how to build, choose Docker. Let Render detect the project’s Dockerfile.',
+      'render.step4.title':'Review and create the service','render.step4.body':'Confirm the settings and start the deploy. The persistent disk and health check are already described in the repo.',
+      'render.step5.title':'Wait for “Live” and copy your URL','render.step5.body':'Render will show the progress. When it’s done, open your service URL and use it in the apps.',
+      'render.console.aria':'Illustrative Docker Web Service deployment sequence','render.console.live':'LIVE','render.console.1':'Checking out the latest commit on main','render.console.2':'Detecting Dockerfile','render.console.3':'Building the server image…','render.console.4':'Build complete','render.console.5':'Starting Web Service…','render.console.6':'Checking /healthz','render.console.7':'Your server is live ✨','render.console.caption':'ILLUSTRATIVE VIEW · Render may show different messages',
+      'render.open':'Open Render and deploy','render.final':'When it’s ready, copy the public URL: Metrolist uses <code>wss://</code> and BitChord uses <code>https://</code>, with the same host.',
+      'deploy.railway.level':'INTERMEDIATE','deploy.railway.body':'Connect the repo and let Railway build the server. Check the persistent volume and environment variables.','deploy.railway.link':'Railway setup steps ↗',
+      'deploy.vps.level':'ADVANCED','deploy.vps.body':'For managing your own server: configure Docker or the binary, storage, proxy, and system service.','deploy.vps.link':'Technical deployment guide ↗',
+      'deploy.manual':'Already use Docker? Show commands','deploy.readme':'More details and options in README',
+      'clients.label':'CONNECT YOUR APPS','clients.metro':'For a custom server, use its secure WebSocket URL.','clients.bit':'Use the base HTTPS URL; the app adds its own endpoints.','clients.beta':'Beta · tested on real devices · details and limitations in the README',
+      'base.label':'FOUNDATIONS / CREDITS','base.title':'Two origins.<br><em>One creation.</em>','base.intro':'Metro-Bitch began with Metrolist’s server as its foundation, then merged in BitChord’s protocol. One core now speaks both languages.','base.flow.aria':'Metrolist server and BitChord protocol merge into Metro-Bitch',
+      'base.credits':'THE PEOPLE BEHIND IT','base.credits.meta':'01 PROJECT / 02 CONTRIBUTORS','base.colophon':'CONCEIVED BY LENOXLKZ · ARCHITECTED WITH GLM 5.3',
+      'credit.lenox.role':'01 / STORY','credit.lenox.meta':'IDEA · DIRECTION','credit.lenox.body':'Project writer: shapes the concept, direction, and story that bring the two platforms together.','credit.lenox.sig':'SCRIPT / BLUEPRINT',
+      'credit.glm.role':'02 / ARCHITECTURE','credit.glm.meta':'SYSTEM · BUILD','credit.glm.body':'System architect: turns the story into structure, connects the protocols, and builds the bridge.','credit.glm.sig':'ARCHITECT / BUILDER',
+      'footer.tagline':'One server. Two protocols. One room.','footer.github':'Open source on GitHub ↗','footer.credit':'GitHub Pages site created with GPT-6 Luna',
+      'copy.success':'URL copied. Paste it into Render.','copy.fail':'Could not copy; press and hold the URL to copy it.'
+    },
+    pt: {
+      'meta.title':'Metro-Bitch — salas partilhadas, duas apps','meta.description':'Metro-Bitch liga Metrolist e BitChord em salas de música partilhadas através de um único servidor.',
+      'language.label':'Idioma da página','language.auto':'Auto · região','nav.deploy':'Implementação','nav.quick':'Acessos rápidos',
+      'menu.overline':'MAPA DO SITE','menu.title':'Para onde vamos?','menu.close':'Fechar acessos rápidos',
+      'menu.how.title':'Como funciona?','menu.how.body':'Dois protocolos, uma sala','menu.base.title':'Base do projeto','menu.base.body':'De Metrolist + BitChord a Metro-Bitch',
+      'menu.apps.title':'Ligue as suas apps','menu.apps.body':'Configure o URL do servidor','menu.foot':'A ponte está pronta para atravessar.',
+      'hero.eyebrow':'SERVIDOR HÍBRIDO · RUST','hero.title':'Duas apps.<br>Uma <em>sala.</em>','hero.intro':'Música sincronizada entre Metrolist e BitChord, partilhando o mesmo servidor e o mesmo instante.',
+      'hero.deploy':'Pôr a funcionar','hero.code':'Ver o código','hero.note':'Sem alterar as apps','hero.arttop':'01 / UM NÚCLEO','hero.artaria':'Metrolist e BitChord ligam-se à mesma sala partilhada',
+      'bridge.label':'A PONTE','bridge.title':'Um núcleo.<br><span>Duas linguagens.</span>','bridge.body':'Metro-Bitch mantém uma sala partilhada e traduz os eventos para o protocolo que cada app entende. Metrolist usa Protobuf; BitChord, JSON. Ambas comunicam pela mesma porta.',
+      'transport.label':'A / TRANSPORTE','transport.title':'Uma porta.<br>Uma sala partilhada.','transport.body':'Um único listener serve as duas APIs. A tradução nos dois sentidos mantém membros, reprodução e fila num estado partilhado.',
+      'compat.label':'B / COMPATIBILIDADE','compat.title':'Oito caracteres.<br>Seis também.','compat.body':'O servidor usa códigos de 8 caracteres para Metrolist e um alias de 6 para BitChord. A mesma sala mantém a identidade nos dois lados.','compat.note':'Metrolist exige códigos de 8 caracteres; por isso, entrar de BitChord para Metrolist tem uma limitação documentada.',
+      'deploy.label':'IMPLEMENTAÇÃO','deploy.title':'O seu servidor,<br><em>a sua sala.</em>','deploy.intro':'Não precisa de conhecer Rust nem preparar um servidor do zero. Escolha o caminho ideal: Render para começar facilmente, Railway ou VPS para quem já tem experiência.',
+      'render.mode':'MODO FÁCIL · RENDER','render.step0.title':'Primeiro: tenha uma conta Render','render.step0.body':'Se ainda não tem, crie uma e ligue a sua conta GitHub. É o único requisito para começar.',
+      'render.step1.title':'Crie um Web Service','render.step1.body':'No Render, escolha <b>New + → Web Service</b>. Selecione a opção para implementar a partir de um repositório Git.',
+      'render.step2.title':'Cole o URL do repositório','render.step2.body':'Copie este URL e cole-o no Render para encontrar o projeto:','render.copy':'Copiar','render.copied':'Copiado',
+      'render.step3.title':'Selecione Docker','render.step3.body':'Quando lhe perguntarem como compilar, escolha Docker. Deixe o Render detetar o Dockerfile do projeto.',
+      'render.step4.title':'Reveja e crie o serviço','render.step4.body':'Confirme as definições e inicie a implementação. O disco persistente e a verificação de saúde já estão descritos no repositório.',
+      'render.step5.title':'Espere por “Live” e copie o URL','render.step5.body':'O Render mostra o progresso. No fim, abra o URL do serviço e use-o nas apps.',
+      'render.console.aria':'Exemplo da sequência de implementação de um Web Service Docker','render.console.live':'ATIVO','render.console.1':'A verificar o último commit de main','render.console.2':'A detetar Dockerfile','render.console.3':'A construir a imagem do servidor…','render.console.4':'Compilação concluída','render.console.5':'A iniciar o Web Service…','render.console.6':'A verificar /healthz','render.console.7':'O seu servidor está online ✨','render.console.caption':'VISTA ILUSTRATIVA · O Render pode apresentar mensagens diferentes',
+      'render.open':'Abrir Render e implementar','render.final':'No fim, copie o URL público: Metrolist usa <code>wss://</code> e BitChord usa <code>https://</code>, com o mesmo host.',
+      'deploy.railway.level':'MODO INTERMÉDIO','deploy.railway.body':'Ligue o repositório e deixe o Railway construir o servidor. Confirme o volume persistente e as variáveis de ambiente.','deploy.railway.link':'Ver passos para Railway ↗',
+      'deploy.vps.level':'MODO AVANÇADO','deploy.vps.body':'Para gerir o seu próprio servidor: configurar Docker ou o binário, armazenamento, proxy e serviço do sistema.','deploy.vps.link':'Ver guia técnico ↗',
+      'deploy.manual':'Já usa Docker? Ver comandos','deploy.readme':'Mais detalhes e opções no README',
+      'clients.label':'LIGUE AS SUAS APPS','clients.metro':'Num servidor personalizado, use o URL WebSocket seguro.','clients.bit':'Use o URL base HTTPS; a app acrescenta os seus próprios endpoints.','clients.beta':'Beta · testado em dispositivos reais · detalhes e limitações no README',
+      'base.label':'BASE / CRÉDITOS','base.title':'Duas origens.<br><em>Uma criação.</em>','base.intro':'Metro-Bitch partiu do servidor Metrolist e juntou-lhe o protocolo BitChord. Um único núcleo passou a falar as duas linguagens.','base.flow.aria':'O servidor Metrolist e o protocolo BitChord fundem-se no Metro-Bitch',
+      'base.credits':'QUEM O CRIOU','base.credits.meta':'01 PROJETO / 02 CONTRIBUTOS','base.colophon':'IDEIA DE LENOXLKZ · ARQUITETURA COM GLM 5.3',
+      'credit.lenox.role':'01 / GUIÃO','credit.lenox.meta':'IDEIA · DIREÇÃO','credit.lenox.body':'Guionista do projeto: define o conceito, o rumo e a história que une as duas plataformas.','credit.lenox.sig':'GUIÃO / PLANO',
+      'credit.glm.role':'02 / ARQUITETURA','credit.glm.meta':'SISTEMA · CONSTRUÇÃO','credit.glm.body':'Arquiteto do sistema: transforma o guião em estrutura, liga os protocolos e constrói a ponte.','credit.glm.sig':'ARQUITETO / CONSTRUTOR',
+      'footer.tagline':'Um servidor. Dois protocolos. Uma sala.','footer.github':'Código aberto no GitHub ↗','footer.credit':'Página do GitHub Pages criada com GPT-6 Luna',
+      'copy.success':'URL copiado. Cole-o no Render.','copy.fail':'Não foi possível copiar; mantenha o URL premido para o copiar.'
+    },
+    id: {
+      'meta.title':'Metro-Bitch — ruang bersama, dua aplikasi','meta.description':'Metro-Bitch menghubungkan Metrolist dan BitChord dalam ruang musik bersama melalui satu server.',
+      'language.label':'Bahasa halaman','language.auto':'Otomatis · wilayah','nav.deploy':'Penerapan','nav.quick':'Akses cepat',
+      'menu.overline':'PETA SITUS','menu.title':'Mau ke mana?','menu.close':'Tutup akses cepat',
+      'menu.how.title':'Bagaimana cara kerjanya?','menu.how.body':'Dua protokol, satu ruang','menu.base.title':'Fondasi proyek','menu.base.body':'Dari Metrolist + BitChord menjadi Metro-Bitch',
+      'menu.apps.title':'Hubungkan aplikasi','menu.apps.body':'Atur URL server ruang Anda','menu.foot':'Jembatan siap diseberangi.',
+      'hero.eyebrow':'SERVER HIBRIDA · RUST','hero.title':'Dua aplikasi.<br>Satu <em>ruang.</em>','hero.intro':'Musik tersinkron antara Metrolist dan BitChord, berbagi server dan momen yang sama.',
+      'hero.deploy':'Mulai sekarang','hero.code':'Lihat kode','hero.note':'Tanpa mengubah aplikasi klien','hero.arttop':'01 / SATU INTI','hero.artaria':'Metrolist dan BitChord terhubung ke satu ruang bersama',
+      'bridge.label':'JEMBATAN','bridge.title':'Satu inti.<br><span>Dua bahasa.</span>','bridge.body':'Metro-Bitch menjaga satu ruang bersama dan menerjemahkan peristiwa ke protokol yang dipahami tiap aplikasi. Metrolist memakai Protobuf; BitChord memakai JSON. Keduanya terhubung lewat port yang sama.',
+      'transport.label':'A / TRANSPORT','transport.title':'Satu port.<br>Satu ruang bersama.','transport.body':'Satu listener melayani kedua API. Penerjemahan dua arah menjaga anggota, pemutaran, dan antrean dalam satu status bersama.',
+      'compat.label':'B / KOMPATIBILITAS','compat.title':'Delapan karakter.<br>Enam juga.','compat.body':'Server memakai kode 8 karakter untuk Metrolist dan alias 6 karakter untuk BitChord. Ruang yang sama tetap memiliki identitas yang sama di kedua sisi.','compat.note':'Metrolist mewajibkan kode 8 karakter; karena itu, bergabung dari BitChord ke Metrolist memiliki batasan yang terdokumentasi.',
+      'deploy.label':'PENERAPAN','deploy.title':'Server Anda,<br><em>ruang Anda.</em>','deploy.intro':'Anda tidak perlu menguasai Rust atau menyiapkan server dari awal. Pilih cara yang cocok: Render untuk mulai dengan mudah, atau Railway dan VPS jika sudah berpengalaman.',
+      'render.mode':'MODE MUDAH · RENDER','render.step0.title':'Pertama: siapkan akun Render','render.step0.body':'Jika belum punya, buat akun dan hubungkan akun GitHub. Itu satu-satunya prasyarat untuk memulai.',
+      'render.step1.title':'Buat Web Service','render.step1.body':'Di Render, pilih <b>New + → Web Service</b>. Pilih opsi penerapan dari repositori Git.',
+      'render.step2.title':'Tempel URL repositori','render.step2.body':'Salin URL ini lalu tempel di Render untuk menemukan proyek:','render.copy':'Salin','render.copied':'Tersalin',
+      'render.step3.title':'Pilih Docker','render.step3.body':'Saat ditanya cara membangun, pilih Docker. Biarkan Render mendeteksi Dockerfile proyek.',
+      'render.step4.title':'Periksa lalu buat layanan','render.step4.body':'Konfirmasi pengaturan dan mulai penerapan. Disk persisten dan pemeriksaan kesehatan sudah dijelaskan di repo.',
+      'render.step5.title':'Tunggu status “Live”, lalu salin URL','render.step5.body':'Render akan menampilkan progres. Setelah selesai, buka URL layanan dan gunakan di aplikasi.',
+      'render.console.aria':'Contoh urutan penerapan Docker Web Service','render.console.live':'AKTIF','render.console.1':'Memeriksa commit terbaru di main','render.console.2':'Mendeteksi Dockerfile','render.console.3':'Membangun image server…','render.console.4':'Build selesai','render.console.5':'Menjalankan Web Service…','render.console.6':'Memeriksa /healthz','render.console.7':'Server Anda sudah aktif ✨','render.console.caption':'ILUSTRASI PROSES · Render mungkin menampilkan pesan berbeda',
+      'render.open':'Buka Render dan terapkan','render.final':'Setelah siap, salin URL publik: Metrolist memakai <code>wss://</code> dan BitChord memakai <code>https://</code>, dengan host yang sama.',
+      'deploy.railway.level':'TINGKAT MENENGAH','deploy.railway.body':'Hubungkan repo dan biarkan Railway membangun server. Periksa volume persisten dan variabel lingkungan.','deploy.railway.link':'Langkah Railway ↗',
+      'deploy.vps.level':'TINGKAT LANJUT','deploy.vps.body':'Untuk mengelola server sendiri: siapkan Docker atau biner, penyimpanan, proxy, dan layanan sistem.','deploy.vps.link':'Panduan teknis ↗',
+      'deploy.manual':'Sudah memakai Docker? Lihat perintah','deploy.readme':'Detail dan opsi lain di README',
+      'clients.label':'HUBUNGKAN APLIKASI','clients.metro':'Untuk server khusus, gunakan URL WebSocket aman.','clients.bit':'Gunakan URL dasar HTTPS; aplikasi menambahkan endpoint-nya sendiri.','clients.beta':'Beta · diuji di perangkat nyata · detail dan batasan ada di README',
+      'base.label':'FONDASI / KREDIT','base.title':'Dua asal.<br><em>Satu karya.</em>','base.intro':'Metro-Bitch berawal dari server Metrolist sebagai fondasi, lalu digabungkan dengan protokol BitChord. Satu inti kini berbicara dalam dua bahasa.','base.flow.aria':'Server Metrolist dan protokol BitChord bergabung menjadi Metro-Bitch',
+      'base.credits':'KREATOR PROYEK','base.credits.meta':'01 PROYEK / 02 KONTRIBUTOR','base.colophon':'DIGAGAS OLEH LENOXLKZ · DIRANCANG BERSAMA GLM 5.3',
+      'credit.lenox.role':'01 / NASKAH','credit.lenox.meta':'IDE · ARAH','credit.lenox.body':'Penulis proyek: merumuskan konsep, arah, dan cerita yang menyatukan kedua platform.','credit.lenox.sig':'NASKAH / CETAK BIRU',
+      'credit.glm.role':'02 / ARSITEKTUR','credit.glm.meta':'SISTEM · PEMBANGUNAN','credit.glm.body':'Arsitek sistem: mengubah naskah menjadi struktur, menghubungkan protokol, dan membangun jembatan.','credit.glm.sig':'ARSITEK / PEMBANGUN',
+      'footer.tagline':'Satu server. Dua protokol. Satu ruang.','footer.github':'Kode terbuka di GitHub ↗','footer.credit':'Situs GitHub Pages dibuat dengan GPT-6 Luna',
+      'copy.success':'URL tersalin. Tempelkan di Render.','copy.fail':'Tidak dapat menyalin; tekan lama URL untuk menyalinnya.'
+    },
+    ja: {
+      'meta.title':'Metro-Bitch — 2つのアプリ、共有ルーム','meta.description':'Metro-BitchはMetrolistとBitChordを1つのサーバーでつなぎ、音楽ルームを共有します。',
+      'language.label':'ページの言語','language.auto':'自動 · 地域','nav.deploy':'デプロイ','nav.quick':'クイックアクセス',
+      'menu.overline':'サイトマップ','menu.title':'どこへ進みますか？','menu.close':'クイックアクセスを閉じる',
+      'menu.how.title':'仕組みを見る','menu.how.body':'2つのプロトコル、1つのルーム','menu.base.title':'プロジェクトの基盤','menu.base.body':'Metrolist + BitChordからMetro-Bitchへ',
+      'menu.apps.title':'アプリを接続','menu.apps.body':'ルームサーバーのURLを設定','menu.foot':'ブリッジを渡る準備ができました。',
+      'hero.eyebrow':'ハイブリッドサーバー · RUST','hero.title':'2つのアプリ。<br>1つの<em>ルーム。</em>','hero.intro':'MetrolistとBitChordで音楽を同期。同じサーバー、同じ瞬間を共有します。',
+      'hero.deploy':'デプロイを始める','hero.code':'コードを見る','hero.note':'クライアントの変更は不要','hero.arttop':'01 / ひとつのコア','hero.artaria':'MetrolistとBitChordが共有ルームに接続します',
+      'bridge.label':'ブリッジ','bridge.title':'ひとつのコア。<br><span>ふたつの言語。</span>','bridge.body':'Metro-Bitchは共有ルームをひとつ保ち、各アプリのプロトコルに合わせてイベントを変換します。MetrolistはProtobuf、BitChordはJSONを使用し、同じポートで通信します。',
+      'transport.label':'A / 通信','transport.title':'ひとつのポート。<br>共有ルーム。','transport.body':'ひとつのリスナーで両方のAPIを提供します。双方向変換により、メンバー、再生、キューを同じ状態に保ちます。',
+      'compat.label':'B / 互換性','compat.title':'8文字。<br>6文字も。','compat.body':'Metrolistには8文字のコード、BitChordには6文字の別名を使用します。両方で同じルームを識別できます。','compat.note':'Metrolistは8文字のコードが必須です。そのため、BitChordからMetrolistへの参加には既知の制限があります。',
+      'deploy.label':'デプロイ','deploy.title':'あなたのサーバー、<br><em>あなたのルーム。</em>','deploy.intro':'Rustの知識やサーバーの一からの構築は不要です。手軽なRender、または慣れている方向けのRailwayやVPSから選べます。',
+      'render.mode':'かんたん · RENDER','render.step0.title':'まずRenderアカウントを用意','render.step0.body':'まだない場合は作成し、GitHubアカウントを接続します。始める前に必要なのはこれだけです。',
+      'render.step1.title':'Web Serviceを作成','render.step1.body':'Renderで<b>New + → Web Service</b>を選び、Gitリポジトリからデプロイする項目を選択します。',
+      'render.step2.title':'リポジトリURLを貼り付け','render.step2.body':'このURLをコピーしてRenderに貼り付け、プロジェクトを指定します：','render.copy':'コピー','render.copied':'コピー済み',
+      'render.step3.title':'Dockerを選択','render.step3.body':'ビルド方法を聞かれたらDockerを選びます。RenderにプロジェクトのDockerfileを検出させます。',
+      'render.step4.title':'確認してサービスを作成','render.step4.body':'設定を確認してデプロイを開始します。永続ディスクとヘルスチェックはリポジトリに設定済みです。',
+      'render.step5.title':'“Live”を待ってURLをコピー','render.step5.body':'Renderに進行状況が表示されます。完了したらサービスURLを開き、アプリで使います。',
+      'render.console.aria':'Docker Web Serviceのデプロイ順序の例','render.console.live':'稼働中','render.console.1':'mainの最新コミットを確認中','render.console.2':'Dockerfileを検出中','render.console.3':'サーバーイメージをビルド中…','render.console.4':'ビルド完了','render.console.5':'Web Serviceを起動中…','render.console.6':'/healthzを確認中','render.console.7':'サーバーが稼働しました ✨','render.console.caption':'イメージ例 · Renderの表示内容は異なる場合があります',
+      'render.open':'Renderを開いてデプロイ','render.final':'準備ができたら公開URLをコピーします。Metrolistは<code>wss://</code>、BitChordは<code>https://</code>を使い、ホストは同じです。',
+      'deploy.railway.level':'中級','deploy.railway.body':'リポジトリを接続してRailwayにビルドさせます。永続ボリュームと環境変数を確認してください。','deploy.railway.link':'Railwayの手順 ↗',
+      'deploy.vps.level':'上級','deploy.vps.body':'自分のサーバーを管理する方向け。Dockerまたはバイナリ、ストレージ、プロキシ、システムサービスを設定します。','deploy.vps.link':'技術ガイド ↗',
+      'deploy.manual':'Dockerを使っていますか？コマンドを見る','deploy.readme':'READMEで詳細と他の方法を見る',
+      'clients.label':'アプリを接続','clients.metro':'独自サーバーでは、安全なWebSocket URLを使います。','clients.bit':'ベースURLにはHTTPSを指定します。エンドポイントはアプリが追加します。','clients.beta':'ベータ版 · 実機でテスト済み · 詳細と制限はREADMEを参照',
+      'base.label':'基盤 / クレジット','base.title':'ふたつの起点。<br><em>ひとつの作品。</em>','base.intro':'Metro-BitchはMetrolistのサーバーを基盤に、BitChordのプロトコルを融合して生まれました。ひとつのコアが両方の言語を扱います。','base.flow.aria':'MetrolistのサーバーとBitChordのプロトコルがMetro-Bitchに融合します',
+      'base.credits':'制作メンバー','base.credits.meta':'1つのプロジェクト / 2つの貢献','base.colophon':'構想：LENOXLKZ · 設計：GLM 5.3',
+      'credit.lenox.role':'01 / 脚本','credit.lenox.meta':'アイデア · 方向性','credit.lenox.body':'プロジェクトの脚本家。2つのプラットフォームを結ぶコンセプト、方向性、ストーリーを定めます。','credit.lenox.sig':'脚本 / 設計図',
+      'credit.glm.role':'02 / アーキテクチャ','credit.glm.meta':'システム · 構築','credit.glm.body':'システムアーキテクト。脚本を構造にし、プロトコルをつなぎ、ブリッジを築きます。','credit.glm.sig':'設計 / 構築',
+      'footer.tagline':'ひとつのサーバー。2つのプロトコル。ひとつのルーム。','footer.github':'GitHubで公開中 ↗','footer.credit':'GPT-6 Lunaで制作したGitHub Pagesサイト',
+      'copy.success':'URLをコピーしました。Renderに貼り付けてください。','copy.fail':'コピーできません。URLを長押ししてコピーしてください。'
+    },
+    'zh-Hans': {
+      'meta.title':'Metro-Bitch — 两个应用，一个共享房间','meta.description':'Metro-Bitch通过一个服务器连接Metrolist与BitChord，共享音乐房间。',
+      'language.label':'页面语言','language.auto':'自动 · 地区','nav.deploy':'部署','nav.quick':'快速导航',
+      'menu.overline':'网站导航','menu.title':'接下来去哪？','menu.close':'关闭快速导航',
+      'menu.how.title':'它如何运作？','menu.how.body':'两种协议，一个房间','menu.base.title':'项目基础','menu.base.body':'从Metrolist + BitChord到Metro-Bitch',
+      'menu.apps.title':'连接你的应用','menu.apps.body':'设置房间服务器地址','menu.foot':'桥梁已准备好，可以出发。',
+      'hero.eyebrow':'混合协议服务器 · RUST','hero.title':'两个应用。<br>一个<em>房间。</em>','hero.intro':'Metrolist与BitChord同步播放，共享同一台服务器与同一时刻。',
+      'hero.deploy':'开始部署','hero.code':'查看代码','hero.note':'无需修改客户端','hero.arttop':'01 / 一个核心','hero.artaria':'Metrolist与BitChord连接到同一个共享房间',
+      'bridge.label':'连接桥','bridge.title':'一个核心。<br><span>两种语言。</span>','bridge.body':'Metro-Bitch维护一个共享房间，并将事件转换为各应用理解的协议。Metrolist使用Protobuf，BitChord使用JSON；双方通过同一端口连接。',
+      'transport.label':'A / 传输','transport.title':'一个端口。<br>一个共享房间。','transport.body':'一个监听器同时提供两套API。双向转换让成员、播放状态和队列保持一致。',
+      'compat.label':'B / 兼容性','compat.title':'八位字符。<br>六位也可以。','compat.body':'服务器为Metrolist使用8位代码，为BitChord提供6位别名。同一个房间在两侧保持相同身份。','compat.note':'Metrolist要求8位代码，因此从BitChord加入Metrolist存在已记录的限制。',
+      'deploy.label':'部署','deploy.title':'你的服务器，<br><em>你的房间。</em>','deploy.intro':'无需掌握Rust，也不用从零搭建服务器。可以选简单的Render，或选择适合有经验用户的Railway与VPS。',
+      'render.mode':'简单模式 · RENDER','render.step0.title':'第一步：准备Render账号','render.step0.body':'如果还没有账号，请先注册并连接GitHub。这是开始前唯一的准备事项。',
+      'render.step1.title':'创建Web Service','render.step1.body':'在Render中选择<b>New + → Web Service</b>，然后选择从Git仓库部署。',
+      'render.step2.title':'粘贴仓库地址','render.step2.body':'复制下面的地址并粘贴到Render，以找到项目：','render.copy':'复制','render.copied':'已复制',
+      'render.step3.title':'选择Docker','render.step3.body':'询问构建方式时选择Docker，让Render自动检测项目中的Dockerfile。',
+      'render.step4.title':'检查并创建服务','render.step4.body':'确认设置后开始部署。持久化磁盘和健康检查已在仓库中说明。',
+      'render.step5.title':'等待“Live”并复制地址','render.step5.body':'Render会显示部署进度。完成后打开服务地址，并在应用中使用。',
+      'render.console.aria':'Docker Web Service部署步骤示意','render.console.live':'运行中','render.console.1':'正在检查main分支的最新提交','render.console.2':'正在检测Dockerfile','render.console.3':'正在构建服务器镜像…','render.console.4':'构建完成','render.console.5':'正在启动Web Service…','render.console.6':'正在检查/healthz','render.console.7':'服务器已上线 ✨','render.console.caption':'流程示意 · Render显示的消息可能不同',
+      'render.open':'打开Render并部署','render.final':'完成后复制公开地址：Metrolist使用<code>wss://</code>，BitChord使用<code>https://</code>，主机名相同。',
+      'deploy.railway.level':'中级模式','deploy.railway.body':'连接仓库并让Railway构建服务器。请检查持久化卷和环境变量。','deploy.railway.link':'查看Railway步骤 ↗',
+      'deploy.vps.level':'高级模式','deploy.vps.body':'适合自行管理服务器：配置Docker或二进制文件、存储、代理和系统服务。','deploy.vps.link':'查看技术指南 ↗',
+      'deploy.manual':'已经在用Docker？查看命令','deploy.readme':'README中的详情与其他选项',
+      'clients.label':'连接应用','clients.metro':'自定义服务器请使用安全的WebSocket地址。','clients.bit':'使用HTTPS基础地址；应用会自动添加自己的端点。','clients.beta':'测试版 · 已在真实设备测试 · 详情与限制请见README',
+      'base.label':'基础 / 创作者','base.title':'两个起点。<br><em>一个作品。</em>','base.intro':'Metro-Bitch以Metrolist服务器为基础，并融合BitChord协议。如今，一个核心可以使用两种语言。','base.flow.aria':'Metrolist服务器与BitChord协议融合为Metro-Bitch',
+      'base.credits':'创作团队','base.credits.meta':'一个项目 / 两份贡献','base.colophon':'构想：LENOXLKZ · 架构：GLM 5.3',
+      'credit.lenox.role':'01 / 编剧','credit.lenox.meta':'创意 · 方向','credit.lenox.body':'项目编剧：确定概念、方向与故事，将两个平台连接起来。','credit.lenox.sig':'脚本 / 蓝图',
+      'credit.glm.role':'02 / 架构','credit.glm.meta':'系统 · 建造','credit.glm.body':'系统架构师：将脚本转化为结构，连接协议并搭建桥梁。','credit.glm.sig':'架构 / 建造',
+      'footer.tagline':'一个服务器。两种协议。一个房间。','footer.github':'GitHub开源项目 ↗','footer.credit':'由GPT-6 Luna协助制作的GitHub Pages页面',
+      'copy.success':'地址已复制，请粘贴到Render。','copy.fail':'无法复制，请长按地址进行复制。'
+    },
+    'zh-Hant': {
+      'meta.title':'Metro-Bitch — 兩個應用程式，一個共享房間','meta.description':'Metro-Bitch透過一個伺服器連接Metrolist與BitChord，共享音樂房間。',
+      'language.label':'頁面語言','language.auto':'自動 · 地區','nav.deploy':'部署','nav.quick':'快速導覽',
+      'menu.overline':'網站導覽','menu.title':'接下來去哪裡？','menu.close':'關閉快速導覽',
+      'menu.how.title':'如何運作？','menu.how.body':'兩種協定，一個房間','menu.base.title':'專案基礎','menu.base.body':'從Metrolist + BitChord到Metro-Bitch',
+      'menu.apps.title':'連接你的應用程式','menu.apps.body':'設定房間伺服器網址','menu.foot':'橋樑已準備好，可以出發。',
+      'hero.eyebrow':'混合協定伺服器 · RUST','hero.title':'兩個應用程式。<br>一個<em>房間。</em>','hero.intro':'Metrolist與BitChord同步播放，共享同一台伺服器與同一時刻。',
+      'hero.deploy':'開始部署','hero.code':'查看程式碼','hero.note':'無需修改用戶端','hero.arttop':'01 / 一個核心','hero.artaria':'Metrolist與BitChord連接到同一個共享房間',
+      'bridge.label':'連接橋','bridge.title':'一個核心。<br><span>兩種語言。</span>','bridge.body':'Metro-Bitch維持一個共享房間，並將事件轉換為各應用程式理解的協定。Metrolist使用Protobuf，BitChord使用JSON；雙方透過同一連接埠連線。',
+      'transport.label':'A / 傳輸','transport.title':'一個連接埠。<br>一個共享房間。','transport.body':'一個監聽器同時提供兩套API。雙向轉換讓成員、播放狀態與佇列保持一致。',
+      'compat.label':'B / 相容性','compat.title':'八位字元。<br>六位也可以。','compat.body':'伺服器為Metrolist使用8位代碼，並為BitChord提供6位別名。同一個房間在兩側保持相同身分。','compat.note':'Metrolist要求8位代碼，因此從BitChord加入Metrolist有已記錄的限制。',
+      'deploy.label':'部署','deploy.title':'你的伺服器，<br><em>你的房間。</em>','deploy.intro':'不需要熟悉Rust，也不用從頭架設伺服器。可以選簡單的Render，或選擇適合有經驗使用者的Railway與VPS。',
+      'render.mode':'簡單模式 · RENDER','render.step0.title':'第一步：準備Render帳號','render.step0.body':'如果還沒有帳號，請先註冊並連結GitHub。這是開始前唯一的準備事項。',
+      'render.step1.title':'建立Web Service','render.step1.body':'在Render中選擇<b>New + → Web Service</b>，再選擇從Git儲存庫部署。',
+      'render.step2.title':'貼上儲存庫網址','render.step2.body':'複製以下網址並貼到Render，以找到專案：','render.copy':'複製','render.copied':'已複製',
+      'render.step3.title':'選擇Docker','render.step3.body':'詢問建置方式時選擇Docker，讓Render自動偵測專案中的Dockerfile。',
+      'render.step4.title':'檢查並建立服務','render.step4.body':'確認設定後開始部署。持續性磁碟與健康檢查已在儲存庫中說明。',
+      'render.step5.title':'等待「Live」並複製網址','render.step5.body':'Render會顯示部署進度。完成後開啟服務網址，並在應用程式中使用。',
+      'render.console.aria':'Docker Web Service部署步驟示意','render.console.live':'執行中','render.console.1':'正在檢查main分支的最新提交','render.console.2':'正在偵測Dockerfile','render.console.3':'正在建置伺服器映像…','render.console.4':'建置完成','render.console.5':'正在啟動Web Service…','render.console.6':'正在檢查/healthz','render.console.7':'伺服器已上線 ✨','render.console.caption':'流程示意 · Render顯示的訊息可能不同',
+      'render.open':'開啟Render並部署','render.final':'完成後複製公開網址：Metrolist使用<code>wss://</code>，BitChord使用<code>https://</code>，主機名稱相同。',
+      'deploy.railway.level':'中階模式','deploy.railway.body':'連結儲存庫並讓Railway建置伺服器。請檢查持續性磁碟區與環境變數。','deploy.railway.link':'查看Railway步驟 ↗',
+      'deploy.vps.level':'進階模式','deploy.vps.body':'適合自行管理伺服器：設定Docker或執行檔、儲存空間、Proxy與系統服務。','deploy.vps.link':'查看技術指南 ↗',
+      'deploy.manual':'已在使用Docker？查看指令','deploy.readme':'README中的詳細資訊與其他選項',
+      'clients.label':'連接應用程式','clients.metro':'自訂伺服器請使用安全的WebSocket網址。','clients.bit':'使用HTTPS基礎網址；應用程式會自動加入自己的端點。','clients.beta':'測試版 · 已在實際裝置測試 · 詳情與限制請見README',
+      'base.label':'基礎 / 創作者','base.title':'兩個起點。<br><em>一個作品。</em>','base.intro':'Metro-Bitch以Metrolist伺服器為基礎，並融合BitChord協定。如今，一個核心可以使用兩種語言。','base.flow.aria':'Metrolist伺服器與BitChord協定融合為Metro-Bitch',
+      'base.credits':'創作團隊','base.credits.meta':'一個專案 / 兩份貢獻','base.colophon':'構想：LENOXLKZ · 架構：GLM 5.3',
+      'credit.lenox.role':'01 / 編劇','credit.lenox.meta':'創意 · 方向','credit.lenox.body':'專案編劇：確立概念、方向與故事，串連兩個平台。','credit.lenox.sig':'腳本 / 藍圖',
+      'credit.glm.role':'02 / 架構','credit.glm.meta':'系統 · 建造','credit.glm.body':'系統架構師：將腳本轉化為結構，連接協定並搭建橋樑。','credit.glm.sig':'架構 / 建造',
+      'footer.tagline':'一個伺服器。兩種協定。一個房間。','footer.github':'GitHub開放原始碼 ↗','footer.credit':'由GPT-6 Luna協助製作的GitHub Pages頁面',
+      'copy.success':'網址已複製，請貼到Render。','copy.fail':'無法複製，請長按網址進行複製。'
+    }
+  };
+
+  const latinAmerica = new Set(['AR','BO','BR','CL','CO','CR','CU','DO','EC','SV','GT','HN','MX','NI','PA','PY','PE','PR','UY','VE','BZ']);
+  const europe = new Set(['AL','AD','AT','BY','BE','BA','BG','HR','CY','CZ','DK','EE','FI','FR','DE','GR','HU','IS','IE','IT','XK','LV','LI','LT','LU','MT','MD','MC','ME','NL','MK','NO','PL','PT','RO','RU','SM','RS','SK','SI','ES','SE','CH','TR','UA','GB','VA','FO','GI','IM','JE','GG','AX']);
+  const asia = new Set(['AF','AM','AZ','BH','BD','BT','BN','KH','CN','GE','HK','IN','ID','IR','IQ','IL','JP','JO','KZ','KP','KR','KW','KG','LA','LB','MO','MY','MV','MN','MM','NP','OM','PK','PS','PH','QA','SA','SG','LK','SY','TW','TJ','TH','TL','TM','AE','UZ','VN','YE']);
+  const languageNames = { es:'ES', en:'EN', pt:'PT', id:'ID', ja:'JA', 'zh-Hans':'简', 'zh-Hant':'繁' };
+
+  function readLocales() {
+    const raw = [...(navigator.languages || []), navigator.language || 'en-US'];
+    return raw.map((tag) => {
+      try {
+        const locale = new Intl.Locale(tag);
+        return { tag, base: locale.language.toLowerCase(), region: locale.region || '', inferred: locale.maximize().region || '' };
+      } catch { return { tag, base: 'en', region: '' }; }
+    });
+  }
+
+  const locales = readLocales();
+  let primaryRegion = locales[0]?.region || locales[0]?.inferred || '';
+  const preferred = locales.map((locale) => locale.base);
+  const languagesInOrder = (choices) => choices.find((language) => preferred.includes(language));
+  let timeZone = '';
+  try { timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch { /* Browser locale remains the fallback. */ }
+  const zone = timeZone.split('/').slice(1).join('/');
+  let timeZoneRegion = '';
+  if (timeZone.startsWith('Europe/')) timeZoneRegion = 'GB';
+  else if (timeZone.startsWith('Asia/')) {
+    if (/Tokyo/.test(zone)) timeZoneRegion = 'JP';
+    else if (/Taipei/.test(zone)) timeZoneRegion = 'TW';
+    else if (/Hong_Kong/.test(zone)) timeZoneRegion = 'HK';
+    else if (/Macau/.test(zone)) timeZoneRegion = 'MO';
+    else if (/Jakarta|Pontianak|Makassar|Jayapura/.test(zone)) timeZoneRegion = 'ID';
+    else timeZoneRegion = 'SG';
+  } else if (timeZone.startsWith('America/')) {
+    if (/^(Los_Angeles|Denver|Chicago|New_York|Phoenix|Anchorage|Adak|Detroit|Boise|Indiana|Kentucky|North_Dakota|Sitka|Juneau|Nome|Honolulu|Menominee|Navajo|Yakutat|Metlakatla)/.test(zone)) timeZoneRegion = 'US';
+    else if (/^(Toronto|Vancouver|Winnipeg|Edmonton|Halifax|Montreal|St_Johns|Regina|Whitehorse|Yellowknife|Iqaluit|Resolute|Swift_Current|Dawson|Fort_Nelson)/.test(zone)) timeZoneRegion = 'CA';
+    else if (/^(Mexico|Cancun|Merida|Monterrey|Matamoros|Mazatlan|Chihuahua|Hermosillo|Tijuana|Bahia_Banderas)/.test(zone)) timeZoneRegion = 'MX';
+    else if (/Argentina|Buenos_Aires/.test(zone)) timeZoneRegion = 'AR';
+    else if (/La_Paz/.test(zone)) timeZoneRegion = 'BO';
+    else if (/Sao_Paulo|Rio_Branco|Belem|Fortaleza|Maceio|Recife|Bahia|Campo_Grande|Cuiaba|Porto_Velho|Boa_Vista|Manaus|Araguaina|Noronha/.test(zone)) timeZoneRegion = 'BR';
+    else if (/Santiago/.test(zone)) timeZoneRegion = 'CL';
+    else if (/Bogota/.test(zone)) timeZoneRegion = 'CO';
+    else if (/Costa_Rica/.test(zone)) timeZoneRegion = 'CR';
+    else if (/Havana/.test(zone)) timeZoneRegion = 'CU';
+    else if (/Santo_Domingo/.test(zone)) timeZoneRegion = 'DO';
+    else if (/Guayaquil/.test(zone)) timeZoneRegion = 'EC';
+    else if (/El_Salvador/.test(zone)) timeZoneRegion = 'SV';
+    else if (/Guatemala/.test(zone)) timeZoneRegion = 'GT';
+    else if (/Tegucigalpa/.test(zone)) timeZoneRegion = 'HN';
+    else if (/Managua/.test(zone)) timeZoneRegion = 'NI';
+    else if (/Panama/.test(zone)) timeZoneRegion = 'PA';
+    else if (/Asuncion/.test(zone)) timeZoneRegion = 'PY';
+    else if (/Lima/.test(zone)) timeZoneRegion = 'PE';
+    else if (/Montevideo/.test(zone)) timeZoneRegion = 'UY';
+    else if (/Caracas/.test(zone)) timeZoneRegion = 'VE';
+    else if (/Belize/.test(zone)) timeZoneRegion = 'BZ';
+    else if (/Port-au-Prince/.test(zone)) timeZoneRegion = 'HT';
+    else if (/Puerto_Rico/.test(zone)) timeZoneRegion = 'PR';
+    else if (/Jamaica/.test(zone)) timeZoneRegion = 'JM';
+    else timeZoneRegion = languagesInOrder(['es','pt']) ? '419' : 'US';
+  }
+  if (timeZoneRegion) primaryRegion = timeZoneRegion;
+  let region = 'GLOBAL';
+  let detectedLanguage = 'en';
+
+  if (primaryRegion === '419' || latinAmerica.has(primaryRegion)) {
+    region = 'LATAM';
+    detectedLanguage = 'es';
+  } else if (europe.has(primaryRegion)) {
+    region = 'EUROPA';
+    const selected = languagesInOrder(['es','en','pt']);
+    detectedLanguage = selected || 'en';
+  } else if (asia.has(primaryRegion)) {
+    region = 'ASIA';
+    const selected = languagesInOrder(['id','ja','zh']);
+    if (selected === 'zh') {
+      const preferredChinese = locales.find((locale) => locale.base === 'zh');
+      detectedLanguage = preferredChinese?.tag.match(/Hant|TW|HK|MO/i) ? 'zh-Hant' : 'zh-Hans';
+    } else detectedLanguage = selected || 'en';
+  } else if (primaryRegion && ['US','CA','AG','AI','AW','BB','BM','BS','BZ','DM','GD','GY','JM','KN','KY','LC','MS','PR','SR','TT','VC','VG','VI'].includes(primaryRegion)) {
+    region = 'AMÉRICA';
+    detectedLanguage = 'en';
+  } else {
+    const firstSupported = locales.map((locale) => locale.base).find((base) => ['es','en','pt','id','ja','zh'].includes(base));
+    if (firstSupported === 'zh') {
+      const preferredChinese = locales.find((locale) => locale.base === 'zh');
+      detectedLanguage = preferredChinese?.tag.match(/Hant|TW|HK|MO/i) ? 'zh-Hant' : 'zh-Hans';
+    } else detectedLanguage = firstSupported || 'en';
+  }
+
+  const storageKey = 'metro-bitch-language';
+  let savedLanguage = '';
+  try { savedLanguage = localStorage.getItem(storageKey) || ''; } catch { /* Storage may be disabled. */ }
+  const select = document.querySelector('#language-select');
+  const indicator = document.querySelector('#region-indicator');
+  const languageTag = { es:'es', en:'en', pt:'pt-PT', id:'id-ID', ja:'ja-JP', 'zh-Hans':'zh-Hans', 'zh-Hant':'zh-Hant' };
+
+  function translate(language) {
+    const dictionary = dictionaries[language] || dictionaries.en;
+    document.documentElement.lang = languageTag[language] || language;
+    document.querySelectorAll('[data-i18n]').forEach((element) => {
+      const value = dictionary[element.dataset.i18n];
+      if (value !== undefined) element.textContent = value;
+    });
+    document.querySelectorAll('[data-i18n-html]').forEach((element) => {
+      const value = dictionary[element.dataset.i18nHtml];
+      if (value !== undefined) element.innerHTML = value;
+    });
+    document.querySelectorAll('[data-i18n-aria]').forEach((element) => {
+      const value = dictionary[element.dataset.i18nAria];
+      if (value !== undefined) element.setAttribute('aria-label', value);
+    });
+    document.querySelectorAll('[data-i18n-title]').forEach((element) => {
+      const value = dictionary[element.dataset.i18nTitle];
+      if (value !== undefined) element.setAttribute('title', value);
+    });
+    document.title = dictionary['meta.title'];
+    const description = document.querySelector('meta[name="description"]');
+    if (description) description.setAttribute('content', dictionary['meta.description']);
+    if (indicator) indicator.textContent = `${languageNames[language] || language.toUpperCase()} · ${region}`;
+    window.MetroBitchI18n = { t: (key) => dictionary[key] || dictionaries.en[key] || key };
+    window.dispatchEvent(new CustomEvent('metro-bitch:languagechange', { detail: { language, region } }));
+  }
+
+  const initialLanguage = savedLanguage && dictionaries[savedLanguage] ? savedLanguage : detectedLanguage;
+  translate(initialLanguage);
+  if (select) {
+    select.value = savedLanguage && dictionaries[savedLanguage] ? savedLanguage : 'auto';
+    select.addEventListener('change', () => {
+      const choice = select.value;
+      try {
+        if (choice === 'auto') localStorage.removeItem(storageKey);
+        else localStorage.setItem(storageKey, choice);
+      } catch { /* The selection still applies for this page view. */ }
+      translate(choice === 'auto' ? detectedLanguage : choice);
+    });
+  }
+})();
