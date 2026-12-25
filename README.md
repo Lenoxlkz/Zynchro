@@ -1,7 +1,7 @@
 # Metro-Bitch
 
 [![CI](https://github.com/Lenoxlkz/Metro-Bitch/actions/workflows/ci.yml/badge.svg)](https://github.com/Lenoxlkz/Metro-Bitch/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/tests-197%20passed-brightgreen)](#test-suite)
+[![Tests](https://img.shields.io/badge/tests-199%20passed-brightgreen)](#test-suite)
 [![Rust](https://img.shields.io/badge/rust-1.100-orange)](./rust-toolchain.toml)
 [![Deploy](https://img.shields.io/badge/deploy-Docker%20%7C%20Render%20%7C%20Railway%20%7C%20VPS-informational)](#deployment-render--railway--vps)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](./LICENSE)
@@ -136,7 +136,7 @@ the original WebSocket/Protobuf+gzip protocol.
 
 ## Test suite
 
-`cargo test` — **197 tests, all green** (suite snapshot):
+`cargo test` — **199 tests, all green** (suite snapshot):
 
 | Suite | Tests | Covers |
 | --- | --- | --- |
@@ -146,7 +146,7 @@ the original WebSocket/Protobuf+gzip protocol.
 | `parity_lifecycle_sync` | 29 | reconnects, failover, cleanup, code formats |
 | `server_smoke` | 30 | end-to-end Metrolist WS flows incl. `/`, `/ws/` handshake aliases |
 | `bridge_integration` | 12 | REST lifecycle, auth, shared-room sync both ways, 6↔8 code alias, stale-token WS reconnect, guest BitChord actions → suggestions with a Metrolist host, manual host approval/rejection of pending joins and duplicate-free rejoin with the same userId (round 3) |
-| `mochy_integration` | 5 | Mochy l2g v1: `/l2g/health`, room creation/info (código de dígitos y `socket` como URL absoluta), hello (hostKey/memberId/spectate) → welcome, suggestions, host play → native sync, Metrolist guest sharing the l2g room, the «00» padded-code trick, and the round-7 fix (nombre real del host, avatar/handle, `thumb`/`album`, barrera load→ready→start) |
+| `mochy_integration` | 7 | Mochy l2g v1: `/l2g/health`, room creation/info (código de dígitos y `socket` como URL absoluta), hello (hostKey/memberId/spectate) → welcome, suggestions, host play → native sync, Metrolist guest sharing the l2g room, the «00» padded-code trick, and the round-7 fix (nombre real del host, avatar/handle, `thumb`/`album`, barrera load→ready→start). Round 8: reanudación sin `load`, `start` sin anticipo en sala de solo anfitrión, relay de `next` (precacheo de la siguiente pista) y pausa que cancela la barrera |
 | `bitchord_native_controls` | 7 | welcome, setMaxMembers/roomLimits, kick, autoplay, setHostOnlyControl + lock, setTrack+isPlaying auto-play |
 | in-crate unit tests | 45 | codes, wire, models |
 
@@ -410,7 +410,7 @@ al original WebSocket/Protobuf+gzip.
 
 ## Suite de pruebas
 
-`cargo test` — **197 tests en verde**: 22 de persistencia, 15 de códec,
+`cargo test` — **199 tests en verde**: 22 de persistencia, 15 de códec,
 30+29 de paridad de salas/ciclo de vida, 30 de humo end-to-end Metrolist
 (incluye el handshake por `/`, `/ws/` y `/ws`), 12 de integración híbrida
 (REST+auth+sala compartida, sugerencias cross-protocol y aprobación
@@ -571,6 +571,22 @@ arranque y `start` común; el `state` l2g toma el `at` de la barrera para
 que el cálculo de posición del cliente sea exacto. Nota: `trackOf` de
 Mochy solo acepta carátulas `https://` — cualquier `thumb` que genere el
 puente debe salir con ese esquema.
+
+**Ronda 8 — la barrera, afinada.** El retraso uniforme de ~2 s visto en
+pruebas reales tenía tres capas: el anticipo de arranque (700 ms, que
+solo sirve cuando hay invitados a quienes avisar), el sondeo de la
+espera de `ready` (120 ms) y — la mayor — la reanudación tras pausa
+disparaba un `load` completo aunque la pista ya estuviera cargada en
+todos. Ahora: la reanudación (`state playing:true` sin cambio de pista)
+emite el `start` directamente sin `load` — es el `resume` de
+`LocalRoom`; una sala de solo anfitrión arranca con anticipo 0 (no hay a
+quién esperar); el sondeo baja a 50 ms para que el arranque salga en
+cuanto responde el último invitado; una pausa del anfitrión cancela la
+barrera en curso (un `start` tardío dejaría sonando a quien ya cargó); y
+el `next` del anfitrión se retransmite a los invitados para que su
+preloader caliente la siguiente pista y el salto no espere a la red (en
+Mochy `onNext` es exactamente eso: precarga, no salto). Higiene: quien
+deja la sala limpia su pendiente de la barrera y su avatar.
 
 (8) `setHostOnlyControl` de un no-anfitrión se rechaza como
 `host_only`/`not_host`, y con el flag activo el núcleo bloquea las

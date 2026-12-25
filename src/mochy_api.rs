@@ -1230,7 +1230,17 @@ async fn mochy_unsuggest(server: &Arc<Server>, client: &Arc<Client>, message: &s
 
 /// `leave` — salida limpia del miembro.
 async fn mochy_leave(server: &Arc<Server>, client: &Arc<Client>) {
-    let Some(_room) = client.room() else { return };
+    let Some(room) = client.room() else { return };
+    // Higiene de la barrera: un invitado pendiente de `ready` que se va
+    // no debe bloquear el arranque del resto hasta agotar el techo.
+    let id = client.identity.read().id.clone();
+    {
+        let mut inner = room.inner.write();
+        if let Some(ext) = &mut inner.mochy {
+            ext.pending_ready.remove(&id);
+            ext.avatars.remove(&id);
+        }
+    }
     let request = wire::encode_envelope(
         MSG_TYPE_LEAVE_ROOM,
         pb::LeaveRoomPayload {}.encode_to_vec(),
@@ -1374,10 +1384,30 @@ async fn mochy_host_control(
             }
             return;
         }
-        "next" | "settings" => {
-            // `next` solo precalienta la siguiente pista en los invitados
-            // (sendNextUp del anfitrión) — no es un salto: se asiente sin
-            // error para no ensuciar el log del cliente. Ajustes, ídem.
+        "next" => {
+            // `next` solo precalienta la siguiente pista (sendNextUp del
+            // anfitrión): se retransmite a los invitados para que su
+            // preloader la cargue y el salto no espere a la red.
+            let next_frame = serde_json::json!({
+                "t": "next",
+                "track": message["track"],
+            });
+            let sockets: Vec<Arc<Client>> = {
+                let inner = room.inner.read();
+                inner
+                    .clients()
+                    .into_iter()
+                    .filter(|c| c.is_mochy() && !Arc::ptr_eq(c, client))
+                    .collect()
+            };
+            for socket in sockets {
+                mochy_enqueue_json(&socket, &next_frame);
+            }
+            return;
+        }
+        "settings" => {
+            // Ajustes de sala: fuera del alcance mínimo del adaptador; se
+            // asiente sin error para no ensuciar el log del cliente.
             return;
         }
         _ => {
@@ -1387,6 +1417,7 @@ async fn mochy_host_control(
     };
     let was_change_track = kind == "play";
     let was_resume = kind == "state" && message["playing"].as_bool().unwrap_or(false);
+    let was_pause = kind == "state" && !message["playing"].as_bool().unwrap_or(false);
     server.handle_message(client, native, server.now_ms()).await;
     // El estado resultante se refleja en el broadcast del núcleo; los
     // sockets Mochy reciben el frame `state` l2g con el rev nuevo.
@@ -1394,15 +1425,31 @@ async fn mochy_host_control(
     // Barrera l2g de arranque: la app espera `load` (invitados cargan y
     // responden `ready`) y después `start` con el instante común — sin
     // `start` nadie hace autoplay, solo el host tocando solo.
+    if was_pause {
+        // El anfitrión pausó: la barrera en curso (si la había) muere —
+        // un `start` posterior dejaría sonando a quien ya había cargado.
+        mochy_cancel_barrier(&room);
+    }
     if was_change_track || was_resume {
-        mochy_start_barrier(server, &room).await;
+        mochy_start_barrier(server, &room, was_change_track).await;
+    }
+}
+
+/// Anula una barrera en curso (pausa del anfitrión, pista nueva).
+fn mochy_cancel_barrier(room: &Arc<Room>) {
+    let mut inner = room.inner.write();
+    if let Some(ext) = &mut inner.mochy {
+        ext.pending_ready.clear();
+        ext.start_at = None;
     }
 }
 
 /// Ejecuta la barrera de arranque l2g: `load` a los invitados → `ready` de
 /// todos (techo `MOCHY_BARRIER_MS`) → `start` común con `atServerMs` para
-/// el autoplay sincronizado de la sala.
-async fn mochy_start_barrier(server: &Arc<Server>, room: &Arc<Room>) {
+/// el autoplay sincronizado de la sala. Con `fresh_load = false` (reanudar
+/// tras pausa, pista ya cargada en todos) el `load` se omite y el `start`
+/// sale enseguida: es el `resume` de LocalRoom.
+async fn mochy_start_barrier(server: &Arc<Server>, room: &Arc<Room>, fresh_load: bool) {
     let (track, position, revision) = {
         let inner = room.inner.read();
         let Some(track) = inner.state.current_track() else {
@@ -1433,7 +1480,7 @@ async fn mochy_start_barrier(server: &Arc<Server>, room: &Arc<Room>) {
             })
             .collect()
     };
-    if !guests.is_empty() {
+    if !guests.is_empty() && fresh_load {
         let load = serde_json::json!({
             "t": "load",
             "rev": revision,
@@ -1455,7 +1502,8 @@ async fn mochy_start_barrier(server: &Arc<Server>, room: &Arc<Room>) {
         for guest in &guests {
             mochy_enqueue_json(guest, &load);
         }
-        // Espera de los `ready` (techo de la barrera).
+        // Espera de los `ready` (techo de la barrera; sondeo fino para que
+        // el arranque salga en cuanto responde el último, no al tick).
         let deadline = tokio::time::Instant::now() + Duration::from_millis(MOCHY_BARRIER_MS);
         while tokio::time::Instant::now() < deadline {
             let remaining = {
@@ -1465,15 +1513,22 @@ async fn mochy_start_barrier(server: &Arc<Server>, room: &Arc<Room>) {
             if remaining == 0 {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
     // `start` común a toda la sala (anfitrión incluido): el instante de
     // arranque sale del reloj del servidor y del anticipo de `LocalRoom`.
+    // Sin invitados (o reanudando sin `load`) no hay a quién esperar: el
+    // anticipo es 0 para que el anfitrión solo no note retraso alguno.
     // Antes de emitirlo, el núcleo pasa a «playing» en el instante del
     // arranque — así el `state` l2g que sigue al start (y cualquier
     // welcome posterior) es coherente: playing:true con `at` = arranque.
-    let at_server_ms = server.now_ms() + MOCHY_START_LEAD_MS;
+    let solo = guests.is_empty() || !fresh_load;
+    let at_server_ms = server.now_ms() + if solo { 0 } else { MOCHY_START_LEAD_MS };
+    let position = {
+        let inner = room.inner.read();
+        inner.state.position
+    };
     {
         let mut inner = room.inner.write();
         if inner.state.current_track().is_some() {

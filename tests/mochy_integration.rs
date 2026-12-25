@@ -851,3 +851,176 @@ async fn l2g_host_name_thumb_and_start_barrier() {
     guest_socket.close(None).await.unwrap();
     running.stop().await;
 }
+
+#[tokio::test]
+async fn l2g_resume_next_relay_and_solo_host_start() {
+    let running = Running::start().await;
+
+    // Crear sala l2g con anfitrión e invitado.
+    let (status, body) = running
+        .request(
+            "POST",
+            "/l2g/rooms",
+            "Content-Type: application/json\r\n",
+            Some(r#"{"size": 4, "roomBased": false}"#),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let alias = created["code"].as_str().unwrap().to_string();
+    let host_key = created["hostKey"].as_str().unwrap().to_string();
+
+    let mut host_socket = mochy_socket(&running, &alias).await;
+    host_socket
+        .send(Message::Text(
+            serde_json::json!({ "t": "hello", "v": 1, "hostKey": host_key, "name": "Roo" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = mochy_text_of(&mut host_socket, "welcome").await;
+
+    let mut guest_socket = mochy_socket(&running, &alias).await;
+    guest_socket
+        .send(Message::Text(
+            serde_json::json!({ "t": "hello", "v": 1, "name": "Miko" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = mochy_text_of(&mut guest_socket, "welcome").await;
+
+    // El anfitrión reproduce una pista; el invitado responde su `ready`
+    // y ambos reciben el `start` (barrera completa de la ronda 7).
+    host_socket
+        .send(Message::Text(
+            serde_json::json!({
+                "t": "play", "positionMs": 0,
+                "track": { "yt": "dQw4w9WgXcQ", "title": "Lit", "artists": ["Kensuke Ushio"], "durationMs": 201000 },
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let guest_load = mochy_text_of(&mut guest_socket, "load").await;
+    guest_socket
+        .send(Message::Text(
+            serde_json::json!({ "t": "ready", "rev": guest_load["rev"] })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = mochy_text_of(&mut guest_socket, "start").await;
+    let _ = mochy_text_of(&mut host_socket, "state").await;
+
+    // El anfitrión precalienta la siguiente (sendNextUp): el relay la
+    // lleva al invitado para que su preloader la cargue.
+    host_socket
+        .send(Message::Text(
+            serde_json::json!({
+                "t": "next",
+                "track": { "yt": "abcdef12345", "title": "Next Up", "artists": ["Ann"] },
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let guest_next = mochy_text_of(&mut guest_socket, "next").await;
+    assert_eq!(guest_next["track"]["yt"].as_str().unwrap(), "abcdef12345");
+
+    // Reanudación tras pausa: el anfitrión manda state playing:true →
+    // `start` inmediato sin `load` (la pista ya está cargada en todos).
+    host_socket
+        .send(Message::Text(
+            serde_json::json!({ "t": "state", "playing": false, "positionMs": 5000 })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = mochy_text_of(&mut guest_socket, "state").await;
+    // (pausa: la barrera en curso, si la había, muere aquí)
+    host_socket
+        .send(Message::Text(
+            serde_json::json!({ "t": "state", "playing": true, "positionMs": 5000 })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    // El invitado ve `start` SIN un `load` previo nuevo: el resume no
+    // recarga la pista.
+    let guest_start = mochy_text_of(&mut guest_socket, "start").await;
+    assert!(guest_start["atServerMs"].as_i64().unwrap() > 0);
+    // Sin un `load` entre medias: el siguiente frame tras el start es el
+    // refresco de `state`, nunca otro `load`.
+    let after = mochy_next_text(&mut guest_socket).await;
+    assert_ne!(after["t"], "load", "el resume no debe re-cargar la pista");
+
+    host_socket.close(None).await.unwrap();
+    guest_socket.close(None).await.unwrap();
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn l2g_solo_host_starts_without_barrier_wait() {
+    let running = Running::start().await;
+
+    let (status, body) = running
+        .request(
+            "POST",
+            "/l2g/rooms",
+            "Content-Type: application/json\r\n",
+            Some(r#"{"size": 2, "roomBased": false}"#),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let alias = created["code"].as_str().unwrap().to_string();
+    let host_key = created["hostKey"].as_str().unwrap().to_string();
+
+    // Anfitrión solo en la sala (sin invitados).
+    let mut host_socket = mochy_socket(&running, &alias).await;
+    host_socket
+        .send(Message::Text(
+            serde_json::json!({ "t": "hello", "v": 1, "hostKey": host_key, "name": "Roo" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = mochy_text_of(&mut host_socket, "welcome").await;
+
+    let t0 = std::time::Instant::now();
+    host_socket
+        .send(Message::Text(
+            serde_json::json!({
+                "t": "play", "positionMs": 0,
+                "track": { "yt": "dQw4w9WgXcQ", "title": "Lit", "artists": ["Kensuke Ushio"], "durationMs": 201000 },
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    // Sin invitados no hay barrera: el `start` llega al momento (lead 0)
+    // y el anfitrión no espera ni el anticipo de 700 ms.
+    let start = mochy_text_of(&mut host_socket, "start").await;
+    assert!(start["atServerMs"].as_i64().unwrap() > 0);
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(700),
+        "el start en sala de solo anfitrión tardó {elapsed:?}"
+    );
+    // El estado queda en playing.
+    let state = mochy_text_of(&mut host_socket, "state").await;
+    assert_eq!(state["state"]["playing"], true);
+
+    host_socket.close(None).await.unwrap();
+    running.stop().await;
+}
