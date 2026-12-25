@@ -208,8 +208,18 @@ async fn l2g_health_create_info_and_host_flow() {
     let code = created["code"].as_str().unwrap().to_string();
     let socket_path = created["socket"].as_str().unwrap().to_string();
     let host_key = created["hostKey"].as_str().unwrap().to_string();
+    // Mochy teclea solo dígitos: el código público es 6 dígitos puros.
     assert_eq!(code.len(), 6, "la cara pública Mochy es el prefijo de 6");
-    assert_eq!(socket_path, format!("/l2g/rooms/{code}/ws"));
+    assert!(
+        code.chars().all(|c| c.is_ascii_digit()),
+        "{code} debe ser solo dígitos para el input de Mochy"
+    );
+    // El socket es URL absoluta: la app Mochy la pasa tal cual a OkHttp y
+    // una relativa la crashea.
+    assert_eq!(
+        socket_path,
+        format!("http://{}/l2g/rooms/{code}/ws", running.address)
+    );
     assert!(!host_key.is_empty());
 
     // Info de la sala para la app antes del WS.
@@ -220,7 +230,10 @@ async fn l2g_health_create_info_and_host_flow() {
     let info: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(info["size"], 4);
     assert_eq!(info["roomBased"], false);
-    assert_eq!(info["socket"], format!("/l2g/rooms/{code}/ws"));
+    assert_eq!(
+        info["socket"].as_str().unwrap(),
+        format!("http://{}/l2g/rooms/{code}/ws", running.address)
+    );
 
     // Sala inexistente → 404 no_such_room.
     let (status, body) = running.request("GET", "/l2g/rooms/ZZZZ99", "", None).await;

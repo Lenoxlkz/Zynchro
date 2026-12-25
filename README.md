@@ -1,7 +1,7 @@
 # Metro-Bitch
 
 [![CI](https://github.com/Lenoxlkz/Metro-Bitch/actions/workflows/ci.yml/badge.svg)](https://github.com/Lenoxlkz/Metro-Bitch/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/tests-195%20passed-brightgreen)](#test-suite)
+[![Tests](https://img.shields.io/badge/tests-196%20passed-brightgreen)](#test-suite)
 [![Rust](https://img.shields.io/badge/rust-1.100-orange)](./rust-toolchain.toml)
 [![Deploy](https://img.shields.io/badge/deploy-Docker%20%7C%20Render%20%7C%20Railway%20%7C%20VPS-informational)](#deployment-render--railway--vps)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](./LICENSE)
@@ -136,7 +136,7 @@ the original WebSocket/Protobuf+gzip protocol.
 
 ## Test suite
 
-`cargo test` — **195 tests, all green** (suite snapshot):
+`cargo test` — **196 tests, all green** (suite snapshot):
 
 | Suite | Tests | Covers |
 | --- | --- | --- |
@@ -146,7 +146,7 @@ the original WebSocket/Protobuf+gzip protocol.
 | `parity_lifecycle_sync` | 29 | reconnects, failover, cleanup, code formats |
 | `server_smoke` | 30 | end-to-end Metrolist WS flows incl. `/`, `/ws/` handshake aliases |
 | `bridge_integration` | 12 | REST lifecycle, auth, shared-room sync both ways, 6↔8 code alias, stale-token WS reconnect, guest BitChord actions → suggestions with a Metrolist host, manual host approval/rejection of pending joins and duplicate-free rejoin with the same userId (round 3) |
-| `mochy_integration` | 4 | Mochy l2g v1: `/l2g/health`, room creation/info, hello (hostKey/memberId/spectate) → welcome, suggestions, host play → native sync, Metrolist guest sharing the l2g room, and the «00» padded-code trick (round 5) |
+| `mochy_integration` | 4 | Mochy l2g v1: `/l2g/health`, room creation/info (código de dígitos y `socket` como URL absoluta), hello (hostKey/memberId/spectate) → welcome, suggestions, host play → native sync, Metrolist guest sharing the l2g room, and the «00» padded-code trick (rounds 5–6) |
 | `bitchord_native_controls` | 7 | welcome, setMaxMembers/roomLimits, kick, autoplay, setHostOnlyControl + lock, setTrack+isPlaying auto-play |
 | in-crate unit tests | 45 | codes, wire, models |
 
@@ -410,7 +410,7 @@ al original WebSocket/Protobuf+gzip.
 
 ## Suite de pruebas
 
-`cargo test` — **195 tests en verde**: 22 de persistencia, 15 de códec,
+`cargo test` — **196 tests en verde**: 22 de persistencia, 15 de códec,
 30+29 de paridad de salas/ciclo de vida, 30 de humo end-to-end Metrolist
 (incluye el handshake por `/`, `/ws/` y `/ws`), 12 de integración híbrida
 (REST+auth+sala compartida, sugerencias cross-protocol y aprobación
@@ -529,6 +529,25 @@ Metrolist, el código de 6 se comparte con «00» añadidos («Seis dígitos
 funcionan en todas partes; Metrolist usa el mismo código con 00») — el
 resolvedor de códigos revierte ese relleno cuando no existe sala exacta,
 así que el usuario Metrolist entra tecleando esos 8 celdas.
+
+**Ronda 6 — diagnóstico de campo: dígitos puros y URL absoluta.** La
+prueba real en las tres apps reveló dos detalles que el código fuente de
+Mochy confirma: (1) su input de códigos **filtra todo lo que no sea
+dígito** (`CodeBoxes.kt`: `filter(Char::isDigit)`, teclado numérico) y su
+servidor local genera 6 dígitos puros — así que un código con letras no se
+puede ni teclear en Mochy; (2) el campo `socket` de la respuesta de
+creación se pasa tal cual a `Request.Builder().url(...)` de OkHttp, y una
+**ruta relativa** (`/l2g/rooms/…/ws`) revienta ahí con excepción y cierre
+abrupto de la app al crear la sala. Ahora `generate_code()` emite **8
+dígitos puros** (el subconjunto universal: válido en Metrolist de 8
+alfanuméricos, en BitChord de 6 y en Mochy de 6 numérico — la misma sala
+comparte el mismo código tal cual en las tres), el alias de 6 hereda
+dígitos, y `socket` sale como **URL absoluta** derivada del `Host` de la
+petición (con `x-forwarded-proto` tras un proxy de confianza). Nota de
+campo del otro servidor comunitario: su `/ws` responde 200 en vez del
+101 de upgrade — por eso Metrolist entra en bucle de «reconectando» con
+él; los códigos numéricos no son la causa, el handshake WS sin
+implementar sí.
 
 (8) `setHostOnlyControl` de un no-anfitrión se rechaza como
 `host_only`/`not_host`, y con el flag activo el núcleo bloquea las

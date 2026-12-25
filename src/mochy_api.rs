@@ -234,9 +234,13 @@ impl Server {
         }
         self.remove_client(&client).await;
         let alias = crate::codes::alias_of(&created.room_code).to_owned();
+        // `socket` debe ser una URL ABSOLUTA: la app Mochy se la pasa tal
+        // cual a `Request.Builder().url(...)` (OkHttp), y una ruta relativa
+        // revienta ahí con excepción y cierre abrupto de la app.
+        let socket = format!("{}/l2g/rooms/{alias}/ws", self.mochy_base_url(request));
         let body = serde_json::json!({
             "code": alias,
-            "socket": format!("/l2g/rooms/{alias}/ws"),
+            "socket": socket,
             "hostKey": host_key,
         });
         json_response(StatusCode::CREATED, serde_json::to_vec(&body).unwrap())
@@ -244,7 +248,11 @@ impl Server {
 
     /// `GET /l2g/rooms/{code}` — la info que la app lee antes de abrir el
     /// WS: `{size, roomBased, socket}` (y needsPassword, que el hello usa).
-    pub fn mochy_room_info(&self, raw_code: &str) -> Response<Body> {
+    pub fn mochy_room_info(
+        &self,
+        raw_code: &str,
+        request: &Request<hyper::body::Incoming>,
+    ) -> Response<Body> {
         let Some((code, room)) = self.resolve_mochy_room(raw_code) else {
             return json_error(
                 StatusCode::NOT_FOUND,
@@ -259,11 +267,13 @@ impl Server {
         let needs_password = ext.is_some_and(|e| !e.password.is_empty());
         let alias = crate::codes::alias_of(&code).to_owned();
         drop(inner);
+        // URL absoluta (ver mochy_create_room): la app la abre tal cual.
+        let socket = format!("{}/l2g/rooms/{alias}/ws", self.mochy_base_url(request));
         let body = serde_json::json!({
             "size": size,
             "roomBased": room_based,
             "needsPassword": needs_password,
-            "socket": format!("/l2g/rooms/{alias}/ws"),
+            "socket": socket,
         });
         json_response(StatusCode::OK, serde_json::to_vec(&body).unwrap())
     }
@@ -292,6 +302,30 @@ impl Server {
             .clients
             .insert(client.connection_id, client.clone());
         Some(client)
+    }
+
+    /// Base pública del servidor tal como la ve el cliente Mochy: el
+    /// `Host` de la petición (con `x-forwarded-proto` detrás de un proxy
+    /// de confianza) para construir URLs absolutas — la app Mochy pasa el
+    /// campo `socket` tal cual a OkHttp y una ruta relativa la revienta.
+    fn mochy_base_url(&self, request: &Request<hyper::body::Incoming>) -> String {
+        let host = request
+            .headers()
+            .get(http::header::HOST)
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or_default();
+        if host.is_empty() {
+            return "http://localhost".to_owned();
+        }
+        let scheme = request
+            .headers()
+            .get("x-forwarded-proto")
+            .and_then(|h| h.to_str().ok())
+            .map(str::trim)
+            .filter(|p| *p == "https" || *p == "http")
+            .unwrap_or("http")
+            .to_owned();
+        format!("{scheme}://{host}")
     }
 
     /// Cliente puente para el WS l2g: nace con `pending` apuntando a la sala

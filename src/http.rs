@@ -394,7 +394,7 @@ impl Server {
                         Err(response) => return Ok(response),
                     }
                 } else {
-                    self.mochy_room_info(&rest)
+                    self.mochy_room_info(&rest, &request)
                 }
             }
             "/api/parties" => {

@@ -1,23 +1,28 @@
-//! Códigos de sala compartida Metrolist ↔ BitChord: un código canónico por
-//! sala, dos caras públicas según el protocolo de entrada.
+//! Códigos de sala compartida Metrolist ↔ BitChord ↔ Mochy: un código
+//! canónico por sala, dos caras públicas según el protocolo de entrada.
 //!
-//! Metrolist valida `^[A-Za-z0-9]{8}$` en el cliente (8 celdas al unirse) y
-//! BitChord `CODE_LENGTH = 6` (el input trunca a 6 y `doJoinOnServer` rechaza
-//! cualquier otra longitud). El código lo genera el servidor en ambos, así
-//! que el puente genera **8 caracteres canónicos** y publica a BitChord el
-//! **alias de 6 = primeros 6 caracteres**. El propio input de BitChord ya
-//! trunca a 6 un código de 8 mecanografiado, de modo que el prefijo es
-//! exactamente lo que le llega al servidor cuando alguien comparte el código
-//! Metrolist a mano.
+//! Metrolist valida `^[A-Za-z0-9]{8}$` en el cliente (8 celdas al unirse),
+//! BitChord `CODE_LENGTH = 6` (el input trunca a 6 y `doJoinOnServer`
+//! rechaza cualquier otra longitud) y Mochy **filtra su input a dígitos**
+//! (`CodeBoxes.kt`: `filter(Char::isDigit)`, 6 celdas). El código lo genera
+//! el servidor en los tres, así que el puente genera **8 dígitos puros
+//! canónicos** y publica a BitChord/Mochy el **alias de 6 = primeros 6
+//! dígitos**: al ser numérico, el mismo código teclea igual en las tres
+//! apps. El propio input de BitChord ya trunca a 6 un código de 8
+//! mecanografiado, de modo que el prefijo es exactamente lo que le llega al
+//! servidor cuando alguien comparte el código Metrolist a mano.
 //!
 //! BitChord normaliza (`O→0`, `I/L→1`, mayúsculas); Metrolist solo fuerza
-//! mayúsculas. Ambos alfabetos excluyen las letras ambiguas. La resolución de
-//! un alias de 6 exige prefijo único entre las salas vivas; la creación de
-//! salas rechaza candidatos cuyo alias de 6 choque con una sala viva.
+//! mayúsculas; Mochy no admite letras. La resolución de un alias de 6
+//! exige prefijo único entre las salas vivas; la creación de salas rechaza
+//! candidatos cuyo alias de 6 choque con una sala viva.
 
-/// Alfabeto de generación común: 31 caracteres, sin `O`, `I`, `L` y sin
-/// caracteres ambiguos al margen de mayúsculas/dígitos.
-pub const CODE_ALPHABET: &str = "1234567890QWERTYUPASDFGHJKZXCVBNM";
+/// Alfabeto de generación: **solo dígitos**. Mochy filtra su input con
+/// `isDigit` (CodeBoxes.kt) y su servidor local genera 6 dígitos puros; un
+/// código numérico también es válido en Metrolist (8 alfanuméricos) y en
+/// BitChord (6 alfanuméricos), así que los dígitos son el subconjunto
+/// universal de las tres apps: una misma sala comparte código tal cual.
+pub const CODE_ALPHABET: &str = "1234567890";
 /// Longitud canónica (la que exige el cliente Metrolist al unirse).
 pub const CODE_LENGTH: usize = 8;
 /// Longitud del alias BitChord (la que exige su input y `doJoinOnServer`).
@@ -161,56 +166,80 @@ mod tests {
     }
 
     #[test]
-    fn codigo_generado_es_valido_y_sin_ambiguos() {
+    fn codigo_generado_es_solo_digitos() {
         for _ in 0..100 {
             let code = generate_code();
             assert!(is_valid_code(&code), "{code}");
-            assert!(!code.contains(['O', 'I', 'L']));
+            // Subconjunto universal: Mochy filtra su input a dígitos, así
+            // que el código comparte tal cual entre las tres apps.
+            assert!(
+                code.chars().all(|c| c.is_ascii_digit()),
+                "{code} debe ser solo dígitos"
+            );
             assert_eq!(code.len(), CODE_LENGTH);
         }
     }
 
     #[test]
     fn alias_de_canonico_es_prefijo_de_seis() {
-        let code = "QW7GHK42";
-        assert_eq!(alias_of(code), "QW7GHK");
+        let code = "12345678";
+        assert_eq!(alias_of(code), "123456");
         // Un código más corto (no debería existir) no se corta en exceso.
-        assert_eq!(alias_of("QW7G"), "QW7G");
+        assert_eq!(alias_of("1234"), "1234");
     }
 
     #[test]
     fn valida_canonico_de_ocho_y_alias_de_seis() {
-        assert!(is_valid_code("QW7GHK42"));
-        assert!(is_valid_code("QW7GHK"));
-        assert!(!is_valid_code("QW7GH"));
-        assert!(!is_valid_code("QW7GHK421"));
-        // Letras ambiguas fuera del alfabeto común.
-        assert!(!is_valid_code("O12345"));
+        assert!(is_valid_code("12345678"));
+        assert!(is_valid_code("123456"));
+        assert!(!is_valid_code("12345"));
+        assert!(!is_valid_code("123456789"));
+        // Letras: válidas en el alfabeto laxo de entrada normalizada pero
+        // no en el de generación (solo dígitos).
+        assert!(!is_valid_code("Q12345"));
     }
 
     #[test]
     fn resuelve_alias_de_seis_por_prefijo_unico() {
         // Alias de 6 → prefijo único.
         assert_eq!(
-            resolve_alias("QW7GHK", ["QW7GHK42", "ZXCVBN90"].into_iter()).as_deref(),
-            Some("QW7GHK42")
+            resolve_alias("123456", ["12345678", "23456780"].into_iter()).as_deref(),
+            Some("12345678")
         );
         // Canónico de 8 directo.
         assert_eq!(
-            resolve_alias("ZXCVBN90", ["QW7GHK42", "ZXCVBN90"].into_iter()).as_deref(),
-            Some("ZXCVBN90")
+            resolve_alias("23456780", ["12345678", "23456780"].into_iter()).as_deref(),
+            Some("23456780")
         );
         // Sin sala viva con ese prefijo: no resuelve.
-        assert_eq!(resolve_alias("QW7GHK", std::iter::empty()), None);
+        assert_eq!(resolve_alias("123456", std::iter::empty()), None);
         // Dos salas con el mismo prefijo de 6: ambiguo.
         assert_eq!(
-            resolve_alias("QW7GHK", ["QW7GHK42", "QW7GHK99"].into_iter()),
+            resolve_alias("123456", ["12345678", "12345699"].into_iter()),
             None
         );
         // Sala persistida con código de 6 (versión anterior): exacta.
         assert_eq!(
-            resolve_alias("QW7GHK", ["QW7GHK"].into_iter()).as_deref(),
-            Some("QW7GHK")
+            resolve_alias("123456", ["123456"].into_iter()).as_deref(),
+            Some("123456")
         );
+    }
+
+    #[test]
+    fn resuelve_codigo_con_relleno_de_ceros() {
+        // Truco «00» de BitChord→Metrolist: el 8 con relleno cae en la sala
+        // cuyo alias de 6 es su prefijo.
+        assert_eq!(
+            resolve_alias("12345600", ["12345678"].into_iter()).as_deref(),
+            Some("12345678")
+        );
+        // Un 8 con «00» que sí es una sala exacta gana sobre el strip.
+        assert_eq!(
+            resolve_alias("12345600", ["12345600", "12345678"].into_iter()).as_deref(),
+            Some("12345600")
+        );
+        // Con dígitos puros el relleno final es literal: un 8 real puede
+        // terminar en 00 y ser la sala exacta.
+        assert_eq!(resolve_alias("8765400", std::iter::empty()), None);
     }
 }
