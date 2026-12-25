@@ -4,6 +4,7 @@
 [![Tests](https://img.shields.io/badge/tests-191%20passed-brightgreen)](#test-suite)
 [![Rust](https://img.shields.io/badge/rust-1.100-orange)](./rust-toolchain.toml)
 [![Deploy](https://img.shields.io/badge/deploy-Docker%20%7C%20Render%20%7C%20Railway%20%7C%20VPS-informational)](#deployment-render--railway--vps)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](./LICENSE)
 
 **Metro-Bitch** conecta Metrolist y BitChord en salas de música compartidas.
 Consulta la [página del proyecto](https://lenoxlkz.github.io/Metro-Bitch/).
@@ -29,6 +30,7 @@ the original WebSocket/Protobuf+gzip protocol.
 - [Endpoints](#endpoints)
 - [Test suite](#test-suite)
 - [Run](#run)
+- [License / Licencia](#license--licencia)
 - [Deployment (Render / Railway / VPS)](#deployment-render--railway--vps)
 - [Client setup](#client-setup)
 - [Beta-status notes](#beta-status-notes)
@@ -548,5 +550,13 @@ ajuste "servidor personalizado" de cada app exactamente así:
 
 Verificación rápida en el navegador: `https://<tu-servidor>/` devuelve un
 JSON de info del servicio con los endpoints de ambos protocolos.
+
+## License / Licencia
+
+Metro-Bitch is licensed under the GNU General Public License v3.0 only
+(GPL-3.0-only). See [LICENSE](./LICENSE) for the complete terms.
+
+Metro-Bitch está publicado bajo la Licencia Pública General GNU v3.0
+(GPL-3.0-only). Consulta [LICENSE](./LICENSE) para ver los términos completos.
 
 [metroserver]: https://github.com/MetrolistGroup/metroserver
