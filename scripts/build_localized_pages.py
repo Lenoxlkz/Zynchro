@@ -38,20 +38,20 @@ LOCALES = {
     "ja": {
         "lang": "ja-JP",
         "og_locale": "ja_JP",
-        "title": "Zynchro — 2つのアプリ、共有ルーム",
+        "title": "Zynchro — 3つのアプリ、共有ルーム",
         "description": "ZynchroはRust製のハイブリッドサーバーでMetrolist、BitChordとMochyをつなぎ、音楽ルームを共有します。ひとつのコア、3つのプロトコル。",
     },
     "zh-Hans": {
         "lang": "zh-Hans",
         "og_locale": "zh_CN",
-        "title": "Zynchro — 两个应用，一个共享房间",
-        "description": "Zynchro通过一个Rust混合协议服务器连接Metrolist与BitChord，共享音乐房间。一个核心，两种协议。",
+        "title": "Zynchro — 三个应用，一个共享房间",
+        "description": "Zynchro通过一个Rust混合协议服务器连接Metrolist、BitChord与Mochy，共享音乐房间。一个核心，三种协议。",
     },
     "zh-Hant": {
         "lang": "zh-Hant",
         "og_locale": "zh_TW",
-        "title": "Zynchro — 兩個應用程式，一個共享房間",
-        "description": "Zynchro透過一個Rust混合協定伺服器連接Metrolist與BitChord，共享音樂房間。一個核心，兩種協定。",
+        "title": "Zynchro — 三個應用程式，一個共享房間",
+        "description": "Zynchro透過一個Rust混合協定伺服器連接Metrolist、BitChord與Mochy，共享音樂房間。一個核心，三種協定。",
     },
 }
 

@@ -44,7 +44,7 @@
         <a class="quick-menu-item" href="#base"><span class="quick-menu-icon" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M4 5h15v18H4zM8 9h7m-7 4h7m-7 4h4M22 3l7 7-11 11-7 2 2-7zM20 5l7 7"/><path d="M7 27h20"/></svg></span><span><strong data-i18n="menu.base.title">La base del proyecto</strong><small data-i18n="menu.base.body">De Metrolist + BitChord + Mochy a Zynchro</small></span><b aria-hidden="true">↘</b></a>
         <a class="quick-menu-item" href="#clientes"><span class="quick-menu-icon" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M6 6v6a5 5 0 0 0 5 5h10a5 5 0 0 1 5 5v4M6 6l-3 3m3-3 3 3m17 20-3-3m3 3 3-3M6 6v18a5 5 0 0 0 5 5h3"/><circle cx="6" cy="5" r="2"/><circle cx="26" cy="26" r="2"/></svg></span><span><strong data-i18n="menu.apps.title">Conecta tus apps</strong><small data-i18n="menu.apps.body">Configura la URL de tu sala</small></span><b aria-hidden="true">↘</b></a>
       </div>
-      <div class="quick-menu-foot"><span class="menu-orbit" aria-hidden="true">M</span><span data-i18n="menu.foot">El puente está listo para cruzar.</span></div>
+      <div class="quick-menu-foot"><span class="menu-orbit" aria-hidden="true">Z</span><span data-i18n="menu.foot">El puente está listo para cruzar.</span></div>
     </dialog>
 
     <dialog class="release-guide" id="release-guide" aria-labelledby="release-guide-title">
@@ -73,41 +73,53 @@
           <div class="hero-note"><span class="note-rule"></span><span data-i18n="hero.note">Sin modificar los clientes</span></div>
         </div>
 
-        <div class="protocol-art" aria-label="Metrolist y BitChord se conectan a una sala compartida" data-i18n-aria="hero.artaria">
+        <div class="protocol-art" aria-label="Metrolist, BitChord y Mochy se conectan a una sala compartida" data-i18n-aria="hero.artaria">
           <svg class="signal-circuits" viewBox="0 0 400 300" aria-hidden="true">
-            <path class="circuit-wire wire-out" d="M60 100H110Q126 100 126 84V58H274V84Q274 100 290 100H340"/>
-            <path class="circuit-wire wire-back" d="M340 200H290Q274 200 274 216V242H126V216Q126 200 110 200H60"/>
-            <circle class="circuit-port" cx="60" cy="100" r="3"/><circle class="circuit-port" cx="340" cy="200" r="3"/>
-            <circle class="signal-dot signal-dot-out" r="4"><animateMotion dur="3.6s" repeatCount="indefinite" path="M60 100H110Q126 100 126 84V58H274V84Q274 100 290 100H340"/></circle>
-            <circle class="signal-dot signal-dot-back" r="4"><animateMotion dur="3.9s" begin="-1.8s" repeatCount="indefinite" path="M340 200H290Q274 200 274 216V242H126V216Q126 200 110 200H60"/></circle>
-            <text class="flow-caption caption-out" x="200" y="43" text-anchor="middle">PROTOBUF → JSON</text>
-            <text class="flow-caption caption-back" x="200" y="264" text-anchor="middle">JSON → PROTOBUF</text>
+            <path class="circuit-wire wire-metro" d="M145 82H158Q170 82 176 94L188 128"/>
+            <path class="circuit-wire wire-metro-return" d="M181 133L166 103Q161 93 150 93H145"/>
+            <path class="circuit-wire wire-bitchord" d="M255 82H242Q230 82 224 94L212 128"/>
+            <path class="circuit-wire wire-bitchord-return" d="M219 133L234 103Q239 93 250 93H255"/>
+            <path class="circuit-wire wire-mochy" d="M178 228V218Q178 209 188 204"/>
+            <path class="circuit-wire wire-mochy-return" d="M212 204Q222 209 222 218V228"/>
+            <circle class="circuit-port port-metro" cx="145" cy="82" r="3"/><circle class="circuit-port port-bit" cx="255" cy="82" r="3"/><circle class="circuit-port port-mochy" cx="178" cy="228" r="3"/>
+            <circle class="signal-dot signal-metro" r="4"><animateMotion dur="2.9s" repeatCount="indefinite" path="M145 82H158Q170 82 176 94L188 128"/></circle>
+            <circle class="signal-dot signal-metro" r="4"><animateMotion dur="3.1s" begin="-1.4s" repeatCount="indefinite" path="M181 133L166 103Q161 93 150 93H145"/></circle>
+            <circle class="signal-dot signal-bitchord" r="4"><animateMotion dur="3.2s" begin="-.5s" repeatCount="indefinite" path="M255 82H242Q230 82 224 94L212 128"/></circle>
+            <circle class="signal-dot signal-bitchord" r="4"><animateMotion dur="3.4s" begin="-2s" repeatCount="indefinite" path="M219 133L234 103Q239 93 250 93H255"/></circle>
+            <circle class="signal-dot signal-mochy" r="4"><animateMotion dur="2.7s" begin="-.8s" repeatCount="indefinite" path="M178 228V218Q178 209 188 204"/></circle>
+            <circle class="signal-dot signal-mochy" r="4"><animateMotion dur="3s" begin="-1.9s" repeatCount="indefinite" path="M212 204Q222 209 222 218V228"/></circle>
           </svg>
           <div class="orbit orbit-one"></div><div class="orbit orbit-two"></div>
           <div class="node node-left client-link">
             <span class="node-kicker" data-i18n="hero.meet">CONOCE A</span>
             <span class="node-controls"><a class="node-identity" href="https://github.com/MetrolistGroup/Metrolist" target="_blank" rel="noopener noreferrer" aria-label="Conoce Metrolist en su repositorio oficial" data-i18n-aria="hero.metrolist.aria"><span class="node-symbol">M</span><span class="node-name">METROLIST</span><span class="node-arrow" aria-hidden="true">↗</span></a><button class="release-trigger" type="button" data-release-app="Metrolist" data-release-url="https://github.com/MetrolistGroup/Metrolist/releases/" aria-haspopup="dialog" aria-controls="release-guide" aria-expanded="false" aria-label="Guía para descargar Metrolist" title="Guía de descarga" data-i18n-aria="release.metrolist.aria" data-i18n-title="release.trigger.title"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 3v17m0 0 7-7m-7 7-7-7M5 21v7h22v-7"/></svg></button></span>
+            <small class="node-protocol">PROTOBUF · GZIP</small>
           </div>
           <div class="node node-right client-link">
             <span class="node-kicker" data-i18n="hero.meet">CONOCE A</span>
             <span class="node-controls"><a class="node-identity" href="https://github.com/TeamBitChord/BitChord" target="_blank" rel="noopener noreferrer" aria-label="Conoce BitChord en su repositorio oficial" data-i18n-aria="hero.bitchord.aria"><span class="node-symbol node-b">B</span><span class="node-name">BITCHORD</span><span class="node-arrow" aria-hidden="true">↗</span></a><button class="release-trigger" type="button" data-release-app="BitChord" data-release-url="https://github.com/TeamBitChord/BitChord/releases/" aria-haspopup="dialog" aria-controls="release-guide" aria-expanded="false" aria-label="Guía para descargar BitChord" title="Guía de descarga" data-i18n-aria="release.bitchord.aria" data-i18n-title="release.trigger.title"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 3v17m0 0 7-7m-7 7-7-7M5 21v7h22v-7"/></svg></button></span>
+            <small class="node-protocol">REST · WS · JSON</small>
+          </div>
+          <div class="node node-mochy client-link">
+            <span class="node-kicker" data-i18n="hero.meet">CONOCE A</span>
+            <span class="node-controls"><a class="node-identity" href="https://github.com/realidkroo/Mochy-Music" target="_blank" rel="noopener noreferrer" aria-label="Conoce Mochy en su repositorio oficial" data-i18n-aria="hero.mochy.aria"><span class="node-symbol node-m">Mo</span><span class="node-name">MOCHY</span><span class="node-arrow" aria-hidden="true">↗</span></a><button class="release-trigger" type="button" data-release-app="Mochy" data-release-url="https://github.com/realidkroo/Mochy-Music/releases/" aria-haspopup="dialog" aria-controls="release-guide" aria-expanded="false" aria-label="Guía para descargar Mochy" title="Guía de descarga" data-i18n-aria="release.mochy.aria" data-i18n-title="release.trigger.title"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 3v17m0 0 7-7m-7 7-7-7M5 21v7h22v-7"/></svg></button></span>
+            <small class="node-protocol">LISTEN 2GATHER · JSON</small>
           </div>
           <div class="room"><span class="room-dot"></span><strong>ROOM</strong><small>SYNC / LIVE</small></div>
-          <div class="connection connection-left"></div><div class="connection connection-right"></div>
-          <span class="art-coordinate coord-top" data-i18n="hero.arttop">01 / ONE CORE</span><span class="art-coordinate coord-bottom">TCP · HTTP · WS</span>
+          <span class="art-coordinate coord-top" data-i18n="hero.arttop">01 / ONE CORE</span><span class="art-coordinate coord-bottom">PROTOBUF · JSON · L2G</span>
         </div>
-        <div class="hero-index"><span>01</span><span>PUENTE DE PROTOCOLOS</span></div>
+        <div class="hero-index"><span>01</span><span data-i18n="hero.index">TRES PROTOCOLOS · FLUJO BIDIRECCIONAL</span></div>
       </section>
 
       <section class="manifesto" id="como-funciona">
         <div class="section-label"><span>01</span> <span data-i18n="bridge.label">EL PUENTE</span></div>
         <div class="manifesto-main">
-          <h2 data-i18n-html="bridge.title">Un núcleo.<br><span>Tres lenguajes.</span></h2>
-          <p data-i18n="bridge.body">Zynchro mantiene una sola sala y traduce sus eventos al protocolo que entiende cada app. Metrolist habla Protobuf; BitChord y Mochy, JSON. Todos participan juntos, en el mismo puerto.</p>
+          <h2 data-i18n-html="bridge.title">Un núcleo.<br><span>Tres protocolos.</span></h2>
+          <p data-i18n="bridge.body">Zynchro mantiene una sola sala y traduce eventos entre los protocolos de las apps. Metrolist usa Protobuf+gzip; BitChord, REST y WebSocket/JSON; Mochy, listen 2gather (l2g) sobre JSON. Los tres comparten el mismo puerto y estado.</p>
           <div class="protocol-list">
             <div><span class="protocol-tag">01</span><strong>Metrolist</strong><code>WebSocket / Protobuf + gzip</code></div>
             <div><span class="protocol-tag">02</span><strong>BitChord</strong><code>REST + WebSocket / JSON</code></div>
-            <div><span class="protocol-tag">03</span><strong>Mochy</strong><code>REST + WebSocket / JSON (l2g)</code></div>
+            <div><span class="protocol-tag">03</span><strong>Mochy</strong><code>listen 2gather / JSON</code></div>
           </div>
         </div>
       </section>
@@ -120,13 +132,14 @@
           <div class="endpoint"><span>HEALTH</span><code>GET /healthz</code></div>
           <div class="endpoint"><span>METROLIST</span><code>GET /ws</code></div>
           <div class="endpoint"><span>BITCHORD</span><code>/api/parties · /ws/parties</code></div>
+          <div class="endpoint"><span>MOCHY</span><code>/l2g/rooms · /l2g/rooms/{code}/ws</code></div>
         </article>
         <article class="detail-block detail-light">
-          <span class="detail-number" data-i18n="compat.label">B / COMPATIBILIDAD</span>
-          <h3 data-i18n-html="compat.title">Ocho cifras.<br>Seis también.</h3>
-          <p data-i18n="compat.body">El servidor usa códigos canónicos de 8 caracteres para Metrolist y un alias de 6 para BitChord. Así, una misma sala conserva su identidad en ambos lados.</p>
-          <div class="code-demo"><span>METROLIST</span><strong>AB12CD34</strong><i aria-hidden="true">↔</i><span>BITCHORD</span><strong>AB12CD</strong></div>
-          <p class="fineprint" data-i18n="compat.note">Un mismo código de 8 dígitos para las tres apps; para entrar desde BitChord en Metrolist, añade 00 a los 6 dígitos.</p>
+          <span class="detail-number" data-i18n="compat.label">B / CÓDIGOS COMPARTIDOS</span>
+          <h3 data-i18n-html="compat.title">Ocho dígitos.<br>Seis también.</h3>
+          <p data-i18n="compat.body">Zynchro genera códigos canónicos de 8 dígitos: Metrolist y Mochy usan los 8; BitChord usa un alias de los primeros 6. El mismo código representa la misma sala en las tres apps.</p>
+          <div class="code-demo"><span>METROLIST · MOCHY</span><strong>12345678</strong><i aria-hidden="true">↔</i><span>BITCHORD</span><strong>123456</strong></div>
+          <p class="fineprint" data-i18n="compat.note">En sentido inverso, un código BitChord de 6 dígitos entra en Metrolist añadiendo 00 al final; Zynchro lo resuelve hacia la misma sala.</p>
         </article>
       </section>
 
@@ -158,11 +171,11 @@
               <small class="console-caption" data-i18n="render.console.caption">VISTA ILUSTRATIVA DEL PROCESO · Render puede mostrar otros mensajes</small>
             </div>
             <a class="button button-primary quickstart-cta" href="https://dashboard.render.com/" target="_blank" rel="noreferrer"><span data-i18n="render.open">Abrir Render y desplegar</span> <span aria-hidden="true">↗</span></a>
-            <p class="quickstart-footnote" data-i18n-html="render.final">Al final, copia la URL pública: Metrolist usa <code>wss://</code> y BitChord usa <code>https://</code>, con el mismo host.</p>
+          <p class="quickstart-footnote" data-i18n-html="render.final">Copia la URL pública. Metrolist usa <code>wss://</code>; BitChord usa <code>https://</code>; Mochy acepta la URL con o sin <code>https://</code> y <code>/l2g</code>.</p>
           </div>
           <div class="deploy-levels">
-            <article class="deploy-level"><span class="level-tag" data-i18n="deploy.railway.level">MODO INTERMEDIO</span><h3>Railway</h3><p data-i18n="deploy.railway.body">Conecta el repo y deja que Railway construya el servidor. Revisa el volumen persistente y las variables de entorno.</p><a href="https://github.com/Lenoxlkz/Zynchro#deployment-render--railway--vps" target="_blank" rel="noreferrer" data-i18n="deploy.railway.link">Ver pasos para Railway ↗</a></article>
-            <article class="deploy-level"><span class="level-tag" data-i18n="deploy.vps.level">MODO AVANZADO</span><h3>VPS / Docker</h3><p data-i18n="deploy.vps.body">Para administrar tu propio servidor: configurar Docker o el binario, almacenamiento, proxy y servicio del sistema.</p><a href="https://github.com/Lenoxlkz/Zynchro#deployment-render--railway--vps" target="_blank" rel="noreferrer" data-i18n="deploy.vps.link">Ver guía técnica ↗</a></article>
+            <article class="deploy-level"><span class="level-tag" data-i18n="deploy.railway.level">MODO INTERMEDIO</span><h3>Railway</h3><p data-i18n="deploy.railway.body">Conecta el repo y deja que Railway construya el servidor. Revisa el volumen persistente y las variables de entorno.</p><a href="https://github.com/Lenoxlkz/Zynchro#deployment" target="_blank" rel="noreferrer" data-i18n="deploy.railway.link">Ver pasos para Railway ↗</a></article>
+            <article class="deploy-level"><span class="level-tag" data-i18n="deploy.vps.level">MODO AVANZADO</span><h3>VPS / Docker</h3><p data-i18n="deploy.vps.body">Para administrar tu propio servidor: configurar Docker o el binario, almacenamiento, proxy y servicio del sistema.</p><a href="https://github.com/Lenoxlkz/Zynchro#deployment" target="_blank" rel="noreferrer" data-i18n="deploy.vps.link">Ver guía técnica ↗</a></article>
           </div>
           <details class="advanced-deploy">
             <summary data-i18n="deploy.manual">¿Ya usas Docker? Ver comandos manuales</summary>
@@ -174,18 +187,18 @@
           </div>
           </details>
           <div class="deploy-targets"><span>RENDER</span><span>RAILWAY</span><span>VPS / SYSTEMD</span><span>GITHUB ACTIONS CI</span></div>
-          <a class="button button-quiet" href="https://github.com/Lenoxlkz/Zynchro#deployment-render--railway--vps" target="_blank" rel="noreferrer"><span data-i18n="deploy.readme">Detalles y otras opciones en README</span> <span aria-hidden="true">↗</span></a>
+          <a class="button button-quiet" href="https://github.com/Lenoxlkz/Zynchro#deployment" target="_blank" rel="noreferrer"><span data-i18n="deploy.readme">Detalles y otras opciones en README</span> <span aria-hidden="true">↗</span></a>
         </div>
       </section>
 
       <section class="client-setup" id="clientes">
-        <div class="section-label"><span>03</span> <span data-i18n="clients.label">CONECTA TU APP</span></div>
+        <div class="section-label"><span>03</span> <span data-i18n="clients.label">CONECTA TUS APPS</span></div>
         <div class="client-grid">
           <div><span class="client-name">METROLIST</span><p data-i18n="clients.metro">En servidor personalizado, usa la URL segura WebSocket.</p><code>wss://tu-servidor.example</code></div>
           <div><span class="client-name">BITCHORD</span><p data-i18n="clients.bit">Usa la URL base HTTPS; la app añade sus propios endpoints.</p><code>https://tu-servidor.example</code></div>
-          <div><span class="client-name">MOCHY</span><p data-i18n="clients.mochy">Añade el servidor en Ajustes; acepta la URL con o sin https:// y /l2g.</p><code>https://tu-servidor.example</code></div>
+          <div><span class="client-name">MOCHY</span><p data-i18n="clients.mochy">Añade Zynchro en Ajustes; Mochy acepta la URL con o sin https:// y /l2g.</p><code>https://tu-servidor.example</code></div>
         </div>
-        <p class="beta"><span></span><span data-i18n="clients.beta">En beta · probado en dispositivos reales · detalles y limitaciones en el README</span></p>
+        <p class="beta"><span></span><span data-i18n="clients.beta">En beta · probado con Metrolist, BitChord y Mochy en dispositivos reales · detalles en el README</span></p>
       </section>
 
       <section class="base-section" id="base">
@@ -195,6 +208,8 @@
           <div class="base-source source-metro"><span class="source-mark">M/</span><strong>METROLIST</strong><small>metroserver · núcleo</small></div>
           <div class="flow-join" aria-hidden="true"><span></span><b>+</b><span></span><i>↘</i></div>
           <div class="base-source source-bit"><span class="source-mark">B{ }</span><strong>BITCHORD</strong><small>REST · WS · JSON</small></div>
+          <div class="flow-join" aria-hidden="true"><span></span><b>+</b><span></span><i>↘</i></div>
+          <div class="base-source source-mochy"><span class="source-mark">Mo</span><strong>MOCHY</strong><small>LISTEN 2GATHER · JSON</small></div>
           <div class="merge-arrow" aria-hidden="true">↓</div>
           <div class="base-result"><span class="result-mark">Z<span>×</span>³</span><div><strong>ZYNCHRO</strong><small>UN SERVIDOR · TRES PROTOCOLOS</small></div><span class="result-live"><i></i> FUSIONADO</span></div>
         </div>
