@@ -84,3 +84,37 @@ quickMenu?.addEventListener('click', (event) => {
   }
 });
 quickMenu?.addEventListener('close', () => quickMenuTrigger?.setAttribute('aria-expanded', 'false'));
+
+const releaseGuide = document.querySelector('#release-guide');
+const releaseClose = document.querySelector('#release-close');
+const releaseCancel = document.querySelector('#release-cancel');
+const releaseDestination = document.querySelector('#release-destination');
+const releaseAppName = document.querySelector('#release-app-name');
+let activeReleaseTrigger = null;
+
+document.querySelectorAll('.release-trigger').forEach((trigger) => {
+  trigger.addEventListener('click', () => {
+    if (!releaseGuide || !releaseDestination || !releaseAppName) return;
+    activeReleaseTrigger = trigger;
+    releaseDestination.href = trigger.dataset.releaseUrl;
+    releaseAppName.textContent = trigger.dataset.releaseApp;
+    trigger.setAttribute('aria-expanded', 'true');
+    releaseGuide.showModal();
+    releaseCancel?.focus();
+  });
+});
+
+const closeReleaseGuide = () => {
+  if (releaseGuide?.open) releaseGuide.close();
+};
+releaseClose?.addEventListener('click', closeReleaseGuide);
+releaseCancel?.addEventListener('click', closeReleaseGuide);
+releaseDestination?.addEventListener('click', closeReleaseGuide);
+releaseGuide?.addEventListener('click', (event) => {
+  if (event.target === releaseGuide) closeReleaseGuide();
+});
+releaseGuide?.addEventListener('close', () => {
+  activeReleaseTrigger?.setAttribute('aria-expanded', 'false');
+  activeReleaseTrigger?.focus();
+  activeReleaseTrigger = null;
+});

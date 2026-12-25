@@ -36,6 +36,19 @@
       <div class="quick-menu-foot"><span class="menu-orbit" aria-hidden="true">M</span><span data-i18n="menu.foot">El puente está listo para cruzar.</span></div>
     </dialog>
 
+    <dialog class="release-guide" id="release-guide" aria-labelledby="release-guide-title">
+      <div class="release-guide-head"><div><span class="release-overline" data-i18n="release.kicker">GUÍA DE DESCARGA</span><h2 id="release-guide-title" data-i18n="release.title">Elige el archivo adecuado</h2></div><button class="quick-menu-close release-close" id="release-close" type="button" aria-label="Cerrar guía" data-i18n-aria="release.close">×</button></div>
+      <p class="release-intro" data-i18n="release.intro">El nombre del archivo suele indicar la plataforma y la arquitectura. Comprueba qué admite tu dispositivo antes de instalar.</p>
+      <div class="abi-grid">
+        <article class="abi-card abi-arm64"><code>arm64-v8a</code><strong data-i18n="release.arm64.title">Android · ARM de 64 bits</strong><p data-i18n="release.arm64.body">Para la mayoría de teléfonos y tabletas Android recientes.</p></article>
+        <article class="abi-card abi-armv7"><code>armeabi-v7a</code><strong data-i18n="release.armv7.title">Android · ARM de 32 bits</strong><p data-i18n="release.armv7.body">Para dispositivos Android antiguos o que solo admiten aplicaciones de 32 bits.</p></article>
+        <article class="abi-card abi-x64"><code>x86_64</code><strong data-i18n="release.x64.title">Android · Intel/AMD de 64 bits</strong><p data-i18n="release.x64.body">Para dispositivos Android x86_64 y emuladores; algunos TV box lo usan, pero la arquitectura de cada televisor varía.</p></article>
+        <article class="abi-card abi-universal"><code>APK · sin ABI</code><strong data-i18n="release.universal.title">Posible APK universal</strong><p data-i18n="release.universal.body">Si el APK no lleva sufijo de arquitectura y la publicación ofrece una sola variante, normalmente sirve para varias arquitecturas. Confirma las notas de esa versión.</p></article>
+      </div>
+      <div class="filename-note"><span class="filename-mark" aria-hidden="true">⌕</span><div><strong data-i18n="release.filename.title">Lee el nombre completo</strong><p data-i18n-html="release.filename.body">Por ejemplo, <code>desktop-linux-arm64…AppImage</code> es para Linux de escritorio, no un APK. <code>.dmg</code> suele ser macOS; <code>.exe</code>, Windows.</p></div></div>
+      <div class="release-confirm"><p><span data-i18n="release.question">¿Quieres abrir las descargas oficiales de</span> <strong id="release-app-name">Metrolist</strong><span data-i18n="release.question.end">?</span></p><div class="release-actions"><button class="button button-quiet" id="release-cancel" type="button" data-i18n="release.cancel">No, regresar</button><a class="button button-primary" id="release-destination" href="https://github.com/MetrolistGroup/Metrolist/releases/" target="_blank" rel="noopener noreferrer"><span data-i18n="release.confirm">Sí, llévame allí</span> <span aria-hidden="true">↗</span></a></div></div>
+    </dialog>
+
     <main id="inicio">
       <section class="hero">
         <div class="hero-copy">
@@ -60,14 +73,14 @@
             <text class="flow-caption caption-back" x="200" y="264" text-anchor="middle">JSON → PROTOBUF</text>
           </svg>
           <div class="orbit orbit-one"></div><div class="orbit orbit-two"></div>
-          <a class="node node-left client-link" href="https://github.com/MetrolistGroup/Metrolist" target="_blank" rel="noopener noreferrer" aria-label="Conoce Metrolist en su repositorio oficial" data-i18n-aria="hero.metrolist.aria">
+          <div class="node node-left client-link">
             <span class="node-kicker" data-i18n="hero.meet">CONOCE A</span>
-            <span class="node-identity"><span class="node-symbol">M</span><span class="node-name">METROLIST</span><span class="node-arrow" aria-hidden="true">↗</span></span>
-          </a>
-          <a class="node node-right client-link" href="https://github.com/TeamBitChord/BitChord" target="_blank" rel="noopener noreferrer" aria-label="Conoce BitChord en su repositorio oficial" data-i18n-aria="hero.bitchord.aria">
+            <span class="node-controls"><a class="node-identity" href="https://github.com/MetrolistGroup/Metrolist" target="_blank" rel="noopener noreferrer" aria-label="Conoce Metrolist en su repositorio oficial" data-i18n-aria="hero.metrolist.aria"><span class="node-symbol">M</span><span class="node-name">METROLIST</span><span class="node-arrow" aria-hidden="true">↗</span></a><button class="release-trigger" type="button" data-release-app="Metrolist" data-release-url="https://github.com/MetrolistGroup/Metrolist/releases/" aria-haspopup="dialog" aria-controls="release-guide" aria-expanded="false" aria-label="Guía para descargar Metrolist" title="Guía de descarga" data-i18n-aria="release.metrolist.aria" data-i18n-title="release.trigger.title"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 3v17m0 0 7-7m-7 7-7-7M5 21v7h22v-7"/></svg></button></span>
+          </div>
+          <div class="node node-right client-link">
             <span class="node-kicker" data-i18n="hero.meet">CONOCE A</span>
-            <span class="node-identity"><span class="node-symbol node-b">B</span><span class="node-name">BITCHORD</span><span class="node-arrow" aria-hidden="true">↗</span></span>
-          </a>
+            <span class="node-controls"><a class="node-identity" href="https://github.com/TeamBitChord/BitChord" target="_blank" rel="noopener noreferrer" aria-label="Conoce BitChord en su repositorio oficial" data-i18n-aria="hero.bitchord.aria"><span class="node-symbol node-b">B</span><span class="node-name">BITCHORD</span><span class="node-arrow" aria-hidden="true">↗</span></a><button class="release-trigger" type="button" data-release-app="BitChord" data-release-url="https://github.com/TeamBitChord/BitChord/releases/" aria-haspopup="dialog" aria-controls="release-guide" aria-expanded="false" aria-label="Guía para descargar BitChord" title="Guía de descarga" data-i18n-aria="release.bitchord.aria" data-i18n-title="release.trigger.title"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 3v17m0 0 7-7m-7 7-7-7M5 21v7h22v-7"/></svg></button></span>
+          </div>
           <div class="room"><span class="room-dot"></span><strong>ROOM</strong><small>SYNC / LIVE</small></div>
           <div class="connection connection-left"></div><div class="connection connection-right"></div>
           <span class="art-coordinate coord-top" data-i18n="hero.arttop">01 / ONE CORE</span><span class="art-coordinate coord-bottom">TCP · HTTP · WS</span>

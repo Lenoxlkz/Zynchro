@@ -173,4 +173,41 @@ footer .page-credit{margin-left:auto}
 .credit-portrait{border-radius:50%}
 .credit-model-logo{border-radius:9px;border-color:#41443b;object-fit:contain}
 @media(max-width:760px){.credit-name{gap:9px}.credit-name img{width:34px;height:34px;flex-basis:34px}}
+.release-guide{position:fixed;inset:50% auto auto 50%;transform:translate(-50%,-50%);transform-origin:center;width:min(560px,calc(100vw - 28px));max-width:none;max-height:calc(100dvh - 26px);margin:0;padding:0;overflow:auto;border:1px solid #494c41;border-radius:14px;background:#171914;color:var(--paper);box-shadow:0 24px 80px #000a}
+.release-guide[open]{animation:release-enter .23s cubic-bezier(.2,.8,.2,1) both}
+.release-guide::backdrop{background:#050604b8;backdrop-filter:blur(4px)}
+@keyframes release-enter{from{opacity:0;transform:translate(-50%,-48%) scale(.97)}to{opacity:1;transform:translate(-50%,-50%) scale(1)}}
+.release-guide-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;padding:20px 22px 14px;border-bottom:1px solid #33362e}
+.release-overline{font:9px var(--mono);letter-spacing:.12em;color:var(--acid)}
+.release-guide-head h2{margin:6px 0 0;color:#f0f1e8;font-size:clamp(21px,4vw,27px);line-height:1.15;letter-spacing:-.04em}
+.release-close{flex:0 0 36px}
+.release-intro{margin:0;padding:14px 22px 15px;color:#bdc0b4;font-size:12px;line-height:1.6}
+.abi-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:0 22px}
+.abi-card{min-width:0;padding:12px 13px;border:1px solid #373a31;background:#1c1f19}
+.abi-card code{display:inline-block;margin-bottom:7px;padding:3px 6px;border:1px solid #4d5c31;background:#242a1b;color:#d5f37a;font:9px var(--mono);overflow-wrap:anywhere}
+.abi-armv7 code{border-color:#4e5840;color:#c3d987}
+.abi-x64 code{border-color:#554b72;background:#211f2b;color:#c8b7ff}
+.abi-universal code{border-color:#4d5355;background:#202322;color:#d1d5d1}
+.abi-card strong{display:block;color:#e3e4da;font-size:11px;line-height:1.35}
+.abi-card p{margin:5px 0 0;color:#a6a89d;font-size:10px;line-height:1.5}
+.filename-note{display:grid;grid-template-columns:30px 1fr;gap:9px;margin:12px 22px 0;padding:11px 12px;border:1px solid #41433a;background:#141611}
+.filename-mark{display:grid;place-items:center;width:27px;height:27px;border:1px solid #59613e;color:var(--acid);font:18px var(--mono)}
+.filename-note strong{color:#e1e2d8;font-size:11px}
+.filename-note p{margin:4px 0 0;color:#aeb0a5;font-size:10px;line-height:1.55}
+.filename-note code{color:#d9f18e;font:9px var(--mono);overflow-wrap:anywhere}
+.release-confirm{margin-top:14px;padding:13px 22px 18px;border-top:1px solid #33362e}
+.release-confirm>p{margin:0 0 11px;color:#d6d7ce;font-size:12px}
+.release-confirm>p strong{color:var(--acid)}
+.release-actions{display:flex;justify-content:flex-end;gap:9px;flex-wrap:wrap}
+.release-actions .button{min-height:42px;gap:9px;padding:0 13px;font-size:10px}
+.release-trigger{display:grid;place-items:center;width:31px;height:31px;flex:0 0 31px;padding:0;border:1px solid #4b4e43;background:#20231b;color:var(--acid);cursor:pointer;transition:background .15s,border-color .15s,transform .15s}
+.release-trigger:hover,.release-trigger[aria-expanded="true"]{transform:translateY(-1px);border-color:var(--acid);background:#29301d}
+.release-trigger:focus-visible{outline:2px solid var(--acid);outline-offset:3px}
+.release-trigger svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.node-controls{display:flex;align-items:center;gap:5px;min-width:0}
+.node-identity{flex:1;min-width:0;text-decoration:none}
+.node-identity:focus-visible{outline:2px solid var(--acid);outline-offset:3px}
+.client-link:focus-visible{outline:none}
+@media(max-width:760px){.release-guide{max-height:calc(100dvh - 18px);border-radius:12px}.release-guide-head{padding:16px 16px 12px}.release-intro{padding:11px 16px 12px;font-size:11px}.abi-grid{gap:6px;padding:0 16px}.abi-card{padding:10px}.abi-card strong{font-size:10px}.abi-card p{font-size:9px}.abi-card code{font-size:8px}.filename-note{margin:10px 16px 0;padding:10px}.filename-note p{font-size:9px}.release-confirm{padding:12px 16px 15px}.release-actions{justify-content:stretch}.release-actions .button{flex:1;justify-content:center}.release-trigger{width:29px;height:29px;flex-basis:29px}.node-controls{gap:3px}}
+@media(prefers-reduced-motion:reduce){.release-guide[open]{animation:none}.release-guide::backdrop{backdrop-filter:none}.release-trigger{transition:none}}
 @media(prefers-reduced-motion:reduce){.client-link,.node-arrow{transition:none}.signal-dot{filter:none}}
