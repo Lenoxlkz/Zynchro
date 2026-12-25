@@ -2,10 +2,25 @@
 
 Guía técnica interna para agentes (humanos o IA) que trabajen en este
 repositorio. Léela completa antes de tocar código. El README es el
-documento público (inglés primero, español después); este archivo guarda
-la memoria de *por qué* el código es como es: el mapa del proyecto, la
-fusión de los tres protocolos, el inventario de pruebas y el registro de
-correcciones con causa raíz. Si corriges algo nuevo, añádelo al registro.
+documento público (inglés primero, español después) y quedó liviano:
+qué es Zynchro, qué viene del proyecto original y qué se construyó
+aquí, cómo conectar las apps, despliegue, ejecución y estado beta.
+Este archivo guarda la memoria de *por qué* el código es como es: el
+mapa del proyecto, la fusión de los tres protocolos, el detalle
+técnico de cómo funciona, el inventario de pruebas y el registro de
+correcciones con causa raíz. Si corriges algo nuevo, añádelo al
+registro.
+
+## Tabla de contenidos
+
+1. [Qué es Zynchro](#qué-es-zynchro)
+2. [Mapa del código](#mapa-del-código)
+3. [Cómo se fusionaron los tres protocolos](#cómo-se-fusionaron-los-tres-protocolos)
+4. [Cómo funciona (detalle)](#cómo-funciona-detalle)
+5. [Inventario de pruebas (199 en verde)](#inventario-de-pruebas-199-en-verde)
+6. [Registro de correcciones](#registro-de-correcciones-causa-raíz--arreglo--test)
+7. [Despliegue (resumen operativo)](#despliegue-resumen-operativo)
+8. [Convenciones](#convenciones)
 
 ## Qué es Zynchro
 
@@ -93,9 +108,60 @@ scripts/build_localized_pages.py   páginas /es /en /pt /id /ja /zh-Hans /zh-Han
   y BitChord a la vez (y viceversa). El banner de aprobación de joins del
   anfitrión Metrolist funciona igual para invitados de cualquier app.
 
+## Cómo funciona (detalle)
+
+(Movida del README en la ronda 11 para mantenerlo liviano. El README público
+explica qué viene del proyecto original y qué se construyó aquí; este es el
+detalle técnico de cómo funciona el servidor.)
+
+- **Un solo oído TCP** — un único punto de escucha (hyper 1.x con el
+  despachador manual heredado de metroserver) sirve los tres adaptadores;
+  el núcleo agnóstico de protocolo (`Server`/`Room`/`RoomState`) sigue
+  siendo la única fuente de verdad por sala.
+- **Metrolist** — `/ws` (con alias `/ws/` y `/` para URLs sin camino),
+  Protobuf binario (`metroproto/`) con envelopes gzip.
+- **BitChord** — REST (`/healthz`, `/api/time`, `POST /api/parties`,
+  `/join`, `/leave`, `GET /api/parties/{code}` con Bearer, `/preview`) y
+  `GET /ws/parties/{code}` autenticado con `Authorization: Bearer <token>`
+  (o el subprotocolo `bitchord.token.<hex>` para navegadores). Frames JSON:
+  `welcome`, `state` (también heartbeat de 5 s), `queue`, `members`,
+  `activity`, `pong`, `error`, `bye`.
+- **Mochy** — «listen 2gather» v1: `GET /l2g/health`, `POST /l2g/rooms`
+  (crea → `{code, socket, hostKey}`), `GET /l2g/rooms/{code}` y
+  `/l2g/rooms/{code}/ws` con frames
+  `hello`/`welcome`/`members`/`state`/`suggest`/`play`/`ready`/`start`.
+  El autoplay usa la **barrera de arranque** de Mochy: `load` a los
+  invitados → cada uno responde `ready` → el servidor emite `start` con
+  `atServerMs` y toda la sala arranca a la vez.
+- **Traducción bidireccional** — cada mutación del núcleo se difunde en el
+  formato nativo de cada socket — Protobuf+gzip a Metrolist, JSON camelCase
+  a BitChord, JSON l2g a Mochy — y los controles de cualquier app mutan el
+  núcleo compartido. Una sala puede mezclar anfitrión Mochy con invitados
+  Metrolist y BitChord (y cualquier otra combinación).
+- **Una sala, un código, tres caras** — Metrolist exige 8 caracteres
+  alfanuméricos para entrar. BitChord y Mochy usan un alias de 6 dígitos
+  —los primeros 6— que resuelve por prefijo único hacia la misma sala.
+  Zynchro genera **códigos canónicos de 8 dígitos** y expone el valor
+  completo en `fullCode`. El cross-join funciona **en ambos sentidos**: un
+  código de 6 de BitChord o Mochy entra en Metrolist añadiendo `00` —el
+  resolvedor trata el relleno como alias de la misma sala— y los primeros
+  6 dígitos del código canónico sirven en BitChord y Mochy.
+- **Invariantes del anfitrión entre protocolos** — con anfitrión Metrolist,
+  el cambio de pista de un invitado BitChord o Mochy se entrega al
+  anfitrión como **sugerencia** (invariante upstream de Metrolist, igual
+  que el backend Go de BitChord); con anfitrión BitChord/Mochy, los joins
+  se auto-aprueban; el flag `hostOnlyControl` del anfitrión bloquea las
+  acciones de reproducción de invitados de **todos** los protocolos
+  (`MayControl`).
+- **Sesiones/tokens unificados** — los Bearer de BitChord son los tokens
+  de sesión del núcleo; persisten en `redb` y valen para reconnect y
+  rejoin (BitChord/Mochy vía `memberId`).
+
 ## Inventario de pruebas (199 en verde)
 
-`cargo test --all` — CI ejecuta además `fmt --check` y `clippy -D warnings`.
+`cargo test --all` — CI ejecuta además `fmt --check`, `clippy -D warnings`,
+la suite completa y un smoke de Docker (`/healthz` con `PORT` inyectado)
+en cada push.
 
 | Suite | Tests | Cubre |
 | --- | --- | --- |
@@ -112,9 +178,10 @@ scripts/build_localized_pages.py   páginas /es /en /pt /id /ja /zh-Hans /zh-Han
 
 ## Registro de correcciones (causa raíz → arreglo → test)
 
-Orden cronológico de las 8 rondas de trabajo. Cada fix de campo se
-verificó contra el código fuente de la app cliente correspondiente antes
-de implementarse.
+Orden cronológico de las rondas de trabajo. Las 8 primeras fueron fixes
+de campo, cada uno verificado contra el código fuente de la app cliente
+correspondiente antes de implementarse; desde la novena, renovación y
+limpieza de documentación.
 
 1. **Códigos compartidos 8↔6** — Metrolist exige 8 caracteres; BitChord y
    Mochy aceptan el alias de 6 dígitos: canónico de 8 + alias de 6 por
@@ -170,6 +237,17 @@ de implementarse.
     sonando a quien ya cargó), el `next` del anfitrión se retransmite a
     los invitados para que su preloader caliente la siguiente pista, y el
     `leave` limpia el pendiente de la barrera y el avatar.
+11. **README liviano (ronda 11)** — el README público pasó a explicar
+    qué viene del proyecto original (la arquitectura del backend de
+    metroserver, como ejemplo de comprensión) y qué se construyó aquí
+    (motor propio con modelo normalizado, los lados BitChord y Mochy, la
+    traducción bidireccional, la familia de códigos); Table of contents,
+    How it works y Test suite se mudaron a este archivo («Cómo funciona
+    (detalle)» arriba, inventario de pruebas más abajo). El badge
+    «199 passed» del README ahora enlaza aquí. Frases como «Based on the
+    source of metroserver (fork)…» desaparecieron: el origen quedó
+    descrito como ejemplo de arquitectura, no como base de
+    funcionamiento.
 
 ### Notas de campo que conviene recordar
 
