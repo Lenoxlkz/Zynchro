@@ -42,7 +42,7 @@
       'base.credits':'QUIÉNES LO HICIERON','base.credits.meta':'01 PROYECTO / 02 APORTES','base.colophon':'IMAGINADO POR LENOXLKZ · ARQUITECTADO CON GLM 5.3',
       'credit.lenox.role':'01 / GUIÓN','credit.lenox.meta':'IDEA · DIRECCIÓN','credit.lenox.body':'Guionista del proyecto: define el concepto, el rumbo y la historia que une las dos plataformas.','credit.lenox.sig':'GUION · PLANO',
       'credit.glm.role':'02 / ARQUITECTURA','credit.glm.meta':'SISTEMA · CONSTRUCCIÓN','credit.glm.body':'Arquitecto del sistema: convierte el guion en estructura, conecta protocolos y levanta el puente.','credit.glm.sig':'ARQUITECTURA · OBRA',
-      'footer.tagline':'Un servidor. Dos protocolos. Una sala.','footer.github':'Código abierto en GitHub ↗','footer.credit':'Página de GitHub Pages creada con GPT-6 Luna',
+      'footer.tagline':'Un servidor. Dos protocolos. Una sala.','footer.github':'Código abierto en GitHub ↗','footer.credit':'Página Pages creada con GPT-6 Luna x Lenoxlkz',
       'copy.success':'URL copiada. Pégala en Render.','copy.fail':'No se pudo copiar; mantén pulsada la URL para copiarla.'
     },
     en: {
@@ -73,7 +73,7 @@
       'base.credits':'THE PEOPLE BEHIND IT','base.credits.meta':'01 PROJECT / 02 CONTRIBUTORS','base.colophon':'CONCEIVED BY LENOXLKZ · ARCHITECTED WITH GLM 5.3',
       'credit.lenox.role':'01 / STORY','credit.lenox.meta':'IDEA · DIRECTION','credit.lenox.body':'Project writer: shapes the concept, direction, and story that bring the two platforms together.','credit.lenox.sig':'SCRIPT / BLUEPRINT',
       'credit.glm.role':'02 / ARCHITECTURE','credit.glm.meta':'SYSTEM · BUILD','credit.glm.body':'System architect: turns the story into structure, connects the protocols, and builds the bridge.','credit.glm.sig':'ARCHITECT / BUILDER',
-      'footer.tagline':'One server. Two protocols. One room.','footer.github':'Open source on GitHub ↗','footer.credit':'GitHub Pages site created with GPT-6 Luna',
+      'footer.tagline':'One server. Two protocols. One room.','footer.github':'Open source on GitHub ↗','footer.credit':'Pages site created with GPT-6 Luna x Lenoxlkz',
       'copy.success':'URL copied. Paste it into Render.','copy.fail':'Could not copy; press and hold the URL to copy it.'
     },
     pt: {
@@ -104,7 +104,7 @@
       'base.credits':'QUEM O CRIOU','base.credits.meta':'01 PROJETO / 02 CONTRIBUTOS','base.colophon':'IDEIA DE LENOXLKZ · ARQUITETURA COM GLM 5.3',
       'credit.lenox.role':'01 / GUIÃO','credit.lenox.meta':'IDEIA · DIREÇÃO','credit.lenox.body':'Guionista do projeto: define o conceito, o rumo e a história que une as duas plataformas.','credit.lenox.sig':'GUIÃO / PLANO',
       'credit.glm.role':'02 / ARQUITETURA','credit.glm.meta':'SISTEMA · CONSTRUÇÃO','credit.glm.body':'Arquiteto do sistema: transforma o guião em estrutura, liga os protocolos e constrói a ponte.','credit.glm.sig':'ARQUITETO / CONSTRUTOR',
-      'footer.tagline':'Um servidor. Dois protocolos. Uma sala.','footer.github':'Código aberto no GitHub ↗','footer.credit':'Página do GitHub Pages criada com GPT-6 Luna',
+      'footer.tagline':'Um servidor. Dois protocolos. Uma sala.','footer.github':'Código aberto no GitHub ↗','footer.credit':'Página Pages criada com GPT-6 Luna x Lenoxlkz',
       'copy.success':'URL copiado. Cole-o no Render.','copy.fail':'Não foi possível copiar; mantenha o URL premido para o copiar.'
     },
     id: {
@@ -135,7 +135,7 @@
       'base.credits':'KREATOR PROYEK','base.credits.meta':'01 PROYEK / 02 KONTRIBUTOR','base.colophon':'DIGAGAS OLEH LENOXLKZ · DIRANCANG BERSAMA GLM 5.3',
       'credit.lenox.role':'01 / NASKAH','credit.lenox.meta':'IDE · ARAH','credit.lenox.body':'Penulis proyek: merumuskan konsep, arah, dan cerita yang menyatukan kedua platform.','credit.lenox.sig':'NASKAH / CETAK BIRU',
       'credit.glm.role':'02 / ARSITEKTUR','credit.glm.meta':'SISTEM · PEMBANGUNAN','credit.glm.body':'Arsitek sistem: mengubah naskah menjadi struktur, menghubungkan protokol, dan membangun jembatan.','credit.glm.sig':'ARSITEK / PEMBANGUN',
-      'footer.tagline':'Satu server. Dua protokol. Satu ruang.','footer.github':'Kode terbuka di GitHub ↗','footer.credit':'Situs GitHub Pages dibuat dengan GPT-6 Luna',
+      'footer.tagline':'Satu server. Dua protokol. Satu ruang.','footer.github':'Kode terbuka di GitHub ↗','footer.credit':'Situs Pages dibuat dengan GPT-6 Luna x Lenoxlkz',
       'copy.success':'URL tersalin. Tempelkan di Render.','copy.fail':'Tidak dapat menyalin; tekan lama URL untuk menyalinnya.'
     },
     ja: {
@@ -166,7 +166,7 @@
       'base.credits':'制作メンバー','base.credits.meta':'1つのプロジェクト / 2つの貢献','base.colophon':'構想：LENOXLKZ · 設計：GLM 5.3',
       'credit.lenox.role':'01 / 脚本','credit.lenox.meta':'アイデア · 方向性','credit.lenox.body':'プロジェクトの脚本家。2つのプラットフォームを結ぶコンセプト、方向性、ストーリーを定めます。','credit.lenox.sig':'脚本 / 設計図',
       'credit.glm.role':'02 / アーキテクチャ','credit.glm.meta':'システム · 構築','credit.glm.body':'システムアーキテクト。脚本を構造にし、プロトコルをつなぎ、ブリッジを築きます。','credit.glm.sig':'設計 / 構築',
-      'footer.tagline':'ひとつのサーバー。2つのプロトコル。ひとつのルーム。','footer.github':'GitHubで公開中 ↗','footer.credit':'GPT-6 Lunaで制作したGitHub Pagesサイト',
+      'footer.tagline':'ひとつのサーバー。2つのプロトコル。ひとつのルーム。','footer.github':'GitHubで公開中 ↗','footer.credit':'GPT-6 Luna x Lenoxlkzが制作したPagesサイト',
       'copy.success':'URLをコピーしました。Renderに貼り付けてください。','copy.fail':'コピーできません。URLを長押ししてコピーしてください。'
     },
     'zh-Hans': {
@@ -197,7 +197,7 @@
       'base.credits':'创作团队','base.credits.meta':'一个项目 / 两份贡献','base.colophon':'构想：LENOXLKZ · 架构：GLM 5.3',
       'credit.lenox.role':'01 / 编剧','credit.lenox.meta':'创意 · 方向','credit.lenox.body':'项目编剧：确定概念、方向与故事，将两个平台连接起来。','credit.lenox.sig':'脚本 / 蓝图',
       'credit.glm.role':'02 / 架构','credit.glm.meta':'系统 · 建造','credit.glm.body':'系统架构师：将脚本转化为结构，连接协议并搭建桥梁。','credit.glm.sig':'架构 / 建造',
-      'footer.tagline':'一个服务器。两种协议。一个房间。','footer.github':'GitHub开源项目 ↗','footer.credit':'由GPT-6 Luna协助制作的GitHub Pages页面',
+      'footer.tagline':'一个服务器。两种协议。一个房间。','footer.github':'GitHub开源项目 ↗','footer.credit':'由GPT-6 Luna x Lenoxlkz制作的Pages页面',
       'copy.success':'地址已复制，请粘贴到Render。','copy.fail':'无法复制，请长按地址进行复制。'
     },
     'zh-Hant': {
@@ -228,7 +228,7 @@
       'base.credits':'創作團隊','base.credits.meta':'一個專案 / 兩份貢獻','base.colophon':'構想：LENOXLKZ · 架構：GLM 5.3',
       'credit.lenox.role':'01 / 編劇','credit.lenox.meta':'創意 · 方向','credit.lenox.body':'專案編劇：確立概念、方向與故事，串連兩個平台。','credit.lenox.sig':'腳本 / 藍圖',
       'credit.glm.role':'02 / 架構','credit.glm.meta':'系統 · 建造','credit.glm.body':'系統架構師：將腳本轉化為結構，連接協定並搭建橋樑。','credit.glm.sig':'架構 / 建造',
-      'footer.tagline':'一個伺服器。兩種協定。一個房間。','footer.github':'GitHub開放原始碼 ↗','footer.credit':'由GPT-6 Luna協助製作的GitHub Pages頁面',
+      'footer.tagline':'一個伺服器。兩種協定。一個房間。','footer.github':'GitHub開放原始碼 ↗','footer.credit':'由GPT-6 Luna x Lenoxlkz製作的Pages頁面',
       'copy.success':'網址已複製，請貼到Render。','copy.fail':'無法複製，請長按網址進行複製。'
     }
   };
