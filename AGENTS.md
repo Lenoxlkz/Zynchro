@@ -42,7 +42,7 @@ src/
   websocket.rs   handshake/frames WS a mano (parse_header/unmask pub(crate))
 metroproto/     listentogether.proto (esquema Protobuf de Metrolist)
 tests/          9 suites de integración/paridad (ver inventario abajo)
-docs/           technical-proposal.md (decisiones + mapeo), upstream-bitchord-8-digits.md
+docs/           technical-proposal.md (decisiones + mapeo)
 deploy/vps/     zynchro.service (systemd, musl estático)
 index.html + i18n.js + styles.css + deploy-guide.*   sitio de GitHub Pages (7 idiomas)
 scripts/build_localized_pages.py   páginas /es /en /pt /id /ja /zh-Hans /zh-Hant
@@ -118,9 +118,14 @@ de implementarse.
 
 1. **Códigos compartidos 8↔6** — Metrolist exige 8 caracteres y BitChord
    6: canónico de 8 + alias de 6 por prefijo; `fullCode` en preview/party.
-   Hallazgo documentado: cross-join BitChord→Metrolist unidireccional (el
-   input de 6 de BitChord conserva los primeros 6 de un 8; el de
-   Metrolist exige 8) → `docs/upstream-bitchord-8-digits.md`.
+   El cross-join quedó bidireccional con el truco «00»: un código de 6 de
+   BitChord entra en Metrolist tecleándolo con «00» añadidos (el
+   resolvedor revierte el relleno cuando no existe sala exacta); el
+   constructor de 8 dígitos puros de la ronda 6 lo hizo universal para
+   las tres apps. Nota histórica: se propuso a BitChord ampliar su input
+   a 8 celdas y el autor no la atendió — se retiró la propuesta
+   (`docs/upstream-bitchord-8-digits.md`, eliminada) porque el truco «00»
+   la vuelve innecesaria.
 2. **Heartbeat `state` caminaba atrás** — reenviaba el par posición/ancla
    obsoleto; el cliente (`want = positionMs + (serverNow - anchorMs)`)
    retrocedía el playhead de forma audible cada 5 s. Ahora ancla la
