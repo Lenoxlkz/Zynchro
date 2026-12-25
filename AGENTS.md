@@ -34,7 +34,7 @@ src/
   client.rs      socket cliente + flag is_bitchord/is_mochy + gancho de traducción
   lifecycle.rs   workers de fondo (limpieza, failover… + heartbeat BitChord 5 s)
   http.rs        despachador HTTP/WS: rutas Metrolist + BitChord + Mochy + /healthz
-  codes.rs       códigos canónicos de 8 dígitos + alias de 6 (BitChord) + normalización
+  codes.rs       códigos canónicos de 8 dígitos + alias de 6 (BitChord y Mochy) + normalización
   bitchord.rs    modelos wire JSON de BitChord (nombres de campo exactos)
   bitchord_api.rs  adaptador BitChord: REST, WS loop, controles nativos, heartbeat
   mochy_api.rs     adaptador Mochy: l2g REST, hello/welcome, barrera load→ready→start
@@ -55,11 +55,11 @@ scripts/build_localized_pages.py   páginas /es /en /pt /id /ja /zh-Hans /zh-Han
    estado paralelo. La única excepción documentada es la extensión de sala
    (`RoomInner.bc` / `mochy`) que muta bajo la misma disciplina de bloqueo.
 2. **Un código canónico por sala**: 8 **dígitos puros** (ronda 6) — el
-   subconjunto universal de Metrolist (8 alfanuméricos), BitChord (6) y
-   Mochy (6 numéricos, su input filtra `Char::isDigit`). El alias de 6 =
-   primeros 6 caracteres; el resolvedor revierte el relleno «00» con que
-   BitChord rellena a 8. La misma sala comparte el mismo código tal cual
-   en las tres apps.
+   subconjunto universal de Metrolist (8 alfanuméricos). BitChord y Mochy
+   también aceptan el alias de 6 formado por los primeros 6 caracteres
+   (el input de Mochy filtra `Char::isDigit`); el resolvedor revierte el
+   relleno «00» con que cualquiera de esas dos apps rellena a 8. La misma
+   sala comparte el mismo código tal cual en las tres apps.
 3. **Solo el anfitrión cambia la pista con anfitrión Metrolist**: el
    `setTrack`/`next`/`previous`/`queueAdd` de un invitado se entrega al
    anfitrión como **sugerencia** (invariante upstream de Metrolist y del
@@ -116,10 +116,11 @@ Orden cronológico de las 8 rondas de trabajo. Cada fix de campo se
 verificó contra el código fuente de la app cliente correspondiente antes
 de implementarse.
 
-1. **Códigos compartidos 8↔6** — Metrolist exige 8 caracteres y BitChord
-   6: canónico de 8 + alias de 6 por prefijo; `fullCode` en preview/party.
-   El cross-join quedó bidireccional con el truco «00»: un código de 6 de
-   BitChord entra en Metrolist tecleándolo con «00» añadidos (el
+1. **Códigos compartidos 8↔6** — Metrolist exige 8 caracteres; BitChord y
+   Mochy aceptan el alias de 6 dígitos: canónico de 8 + alias de 6 por
+   prefijo; `fullCode` en preview/party. El cross-join quedó bidireccional
+   con el truco «00»: un código de 6 de BitChord o Mochy entra en Metrolist
+   tecleándolo con «00» añadidos (el
    resolvedor revierte el relleno cuando no existe sala exacta); el
    constructor de 8 dígitos puros de la ronda 6 lo hizo universal para
    las tres apps. Nota histórica: se propuso a BitChord ampliar su input

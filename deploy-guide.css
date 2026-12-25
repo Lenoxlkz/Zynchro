@@ -139,6 +139,10 @@ footer .page-credit{margin-left:auto}
 .beta{align-items:flex-start}
 .beta>span:first-child{flex:0 0 6px;margin-top:.52em}
 .beta>span:last-child{display:block;width:auto;height:auto;flex:1 1 auto;min-width:0;background:none;border-radius:0;box-shadow:none;line-height:1.7}
+.render-note{display:grid;grid-template-columns:28px 1fr;gap:11px;align-items:start;margin:16px 0 0;padding:13px 15px;border:1px solid #41433a;border-left:2px solid var(--acid);background:#141611;color:#aeb0a5}
+.render-note-icon{display:grid;place-items:center;width:26px;height:26px;border:1px solid #5a5d4f;border-radius:50%;color:var(--acid);font:700 13px/1 var(--mono)}
+.render-note strong{display:block;color:#e1e2d8;font:600 10px/1.4 var(--mono);letter-spacing:.06em}
+.render-note p{margin:4px 0 0;font-size:11px;line-height:1.65}
 .page-credit{max-width:none;flex:0 0 auto;white-space:nowrap;font-size:8px;letter-spacing:0}
 .openai-mark{width:16px;height:16px}
 @media(max-width:980px){footer{flex-wrap:wrap;justify-content:flex-start}footer .page-credit{margin-left:0}}
@@ -231,3 +235,4 @@ footer .page-credit{margin-left:auto}
 @media(prefers-reduced-motion:reduce){.release-guide[open]{animation:none}.release-guide::backdrop{backdrop-filter:none}.release-trigger{transition:none}}
 @media(max-width:760px){.node-left.client-link,.node-right.client-link{top:12%;bottom:auto}.node-left.client-link{left:0}.node-right.client-link{right:0}.node-mochy.client-link{left:50%;right:auto;bottom:2%;transform:translateX(-50%)}.node-mochy.client-link:hover{transform:translate(-50%,-3px)}.client-link{min-height:82px}.node-protocol{font-size:6px}.client-grid{grid-template-columns:1fr;gap:8px}.base-flow{grid-template-columns:1fr;gap:8px}.base-source{min-height:74px}.flow-join{height:25px}.flow-join span{display:none}.flow-join i{right:calc(50% - 5px);bottom:-8px}.merge-arrow{margin:-8px 0}}
 @media(prefers-reduced-motion:reduce){.client-link,.node-arrow{transition:none}.signal-dot{filter:none}}
+@media(max-width:760px){.render-note{grid-template-columns:24px 1fr;gap:9px;padding:11px 12px}.render-note-icon{width:22px;height:22px;font-size:11px}.render-note p{font-size:10px}}

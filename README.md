@@ -69,15 +69,13 @@ code map, fix log with root causes, invariants — live in
   core. A room can mix a Mochy host with Metrolist and BitChord guests (and
   any other combination).
 - **One room code, three faces**: Metrolist requires exactly 8 alphanumeric
-  characters to join; BitChord requires exactly 6; Mochy's input only
-  accepts digits. Zynchro generates **8-digit codes** — the universal subset:
-  the same code works unchanged in all three apps. The 6-char alias (= first
-  6 chars) resolves by unique prefix, and every `party` payload exposes the
-  full code as `fullCode`. Cross-joining works **both ways**: a Metrolist
-  code (8 digits) types directly into BitChord and Mochy, and a BitChord
-  code (6 digits) joins in Metrolist by appending `00` — the resolver
-  treats the padding as an alias of the same room, so one shared code
-  family covers all three apps.
+  characters to join. BitChord and Mochy use a 6-digit alias — the first 6
+  digits — which resolves by unique prefix to the same room. Zynchro
+  generates **8-digit canonical codes** and exposes the full value as
+  `fullCode`. Cross-joining works **both ways**: a 6-digit code from either
+  BitChord or Mochy joins Metrolist by appending `00` — the resolver treats
+  that padding as an alias of the same room — and the canonical code's first
+  6 digits can be used in BitChord and Mochy.
 - **Host invariants preserved across protocols**: with a Metrolist host, a
   guest's track change from BitChord or Mochy is delivered to the host as a
   **suggestion** (upstream Metrolist invariant, same as BitChord's Go
@@ -205,12 +203,12 @@ against its reference implementation (`LocalRoom`). The full root-cause log —
 ten classes of bugs found in the field, each traced to the shipped app
 source and fixed with a regression test — lives in [AGENTS.md](./AGENTS.md).
 
-A practical note worth repeating: the three apps take room codes in
-slightly different shapes, so the server emits **8-digit codes** that work
-unchanged in Metrolist, and their 6-digit short form joins BitChord and
-Mochy directly. In the other direction, a 6-digit BitChord code reaches
-Metrolist by appending `00` — the resolver undoes the padding and lands
-on the same room. One code family, three front doors.
+A practical note worth repeating: the canonical room code has **8 digits**;
+Metrolist uses it, while BitChord and Mochy use the **6-digit alias** formed
+by its first 6 digits. In the other direction, a 6-digit code from
+**BitChord or Mochy** reaches Metrolist by appending `00` — the resolver
+undoes the padding and lands on the same room. One code family, three front
+doors.
 
 Also by design (not a bug): Mochy's app never sends the profile photo or
 handle to remote servers — only the name — so avatars cannot appear on
@@ -259,15 +257,13 @@ está en [AGENTS.md](./AGENTS.md).
   núcleo compartido. Una sala puede mezclar anfitrión Mochy con invitados
   Metrolist y BitChord (y cualquier otra combinación).
 - **Una sala, un código, tres caras**: Metrolist exige 8 caracteres
-  alfanuméricos; BitChord, 6; el input de Mochy solo acepta dígitos. Zynchro
-  genera **códigos de 8 dígitos puros** — el subconjunto universal: el mismo
-  código funciona tal cual en las tres apps. El alias de 6 (= primeros 6
-  caracteres) resuelve por prefijo único, y todo payload `party` expone el
-  código completo como `fullCode`. El cross-join funciona **en ambos
-  sentidos**: un código de Metrolist (8 dígitos) se teclea tal cual en
-  BitChord y Mochy, y un código de BitChord (6 dígitos) entra en Metrolist
-  añadiendo `00` — el resolvedor trata el relleno como alias de la misma
-  sala, así que una sola familia de códigos cubre las tres apps.
+  alfanuméricos para entrar. BitChord y Mochy usan un alias de 6 dígitos
+  —los primeros 6— que resuelve por prefijo único hacia la misma sala.
+  Zynchro genera **códigos canónicos de 8 dígitos** y expone el valor
+  completo en `fullCode`. El cross-join funciona **en ambos sentidos**: un
+  código de 6 de BitChord o Mochy entra en Metrolist añadiendo `00` —el
+  resolvedor trata el relleno como alias de la misma sala— y los primeros
+  6 dígitos del código canónico sirven en BitChord y Mochy.
 - **Invariantes del anfitrión entre protocolos**: con anfitrión Metrolist,
   el cambio de pista de un invitado BitChord o Mochy se entrega al
   anfitrión como **sugerencia** (invariante upstream de Metrolist, igual
@@ -385,13 +381,11 @@ causas raíz — diez clases de bugs encontrados en campo, cada uno rastreado
 al código de la app y corregido con test de regresión — está en
 [AGENTS.md](./AGENTS.md).
 
-Nota práctica que conviene repetir: las tres apps aceptan los códigos de
-sala con formas ligeramente distintas, así que el servidor emite
-**códigos de 8 dígitos** que funcionan tal cual en Metrolist, y su forma
-corta de 6 entra directo en BitChord y Mochy. En el otro sentido, un
-código de 6 dígitos de BitChord llega a Metrolist añadiendo `00` — el
-resolvedor revierte el relleno y cae en la misma sala. Una familia de
-códigos, tres puertas.
+Nota práctica que conviene repetir: el código canónico tiene **8 dígitos**;
+BitChord y Mochy también aceptan el alias formado por los primeros 6. En
+sentido inverso, un código de 6 dígitos de **BitChord o Mochy** llega a
+Metrolist añadiendo `00` — el resolvedor revierte el relleno y llega a la
+misma sala. Una familia de códigos, tres puertas.
 
 También por diseño (no es un bug): la app de Mochy nunca envía la foto de
 perfil ni el handle a servidores remotos — solo el nombre — así que los
