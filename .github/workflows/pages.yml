@@ -10,6 +10,8 @@ on:
       - 'deploy-guide.js'
       - 'i18n.js'
       - 'favicon.svg'
+      - 'README.md'
+      - 'scripts/build_localized_pages.py'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
 
@@ -35,6 +37,7 @@ jobs:
         run: |
           mkdir _site
           cp index.html styles.css deploy-guide.css deploy-guide.js i18n.js favicon.svg _site/
+          python3 scripts/build_localized_pages.py --site _site
       - uses: actions/upload-pages-artifact@v3
         with:
           path: '_site'

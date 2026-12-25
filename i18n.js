@@ -376,6 +376,8 @@
   const select = document.querySelector('#language-select');
   const indicator = document.querySelector('#region-indicator');
   const languageTag = { es:'es', en:'en', pt:'pt-PT', id:'id-ID', ja:'ja-JP', 'zh-Hans':'zh-Hans', 'zh-Hant':'zh-Hant' };
+  const requestedPageLanguage = document.querySelector('meta[name="site-language"]')?.content || 'auto';
+  const routeLanguage = dictionaries[requestedPageLanguage] ? requestedPageLanguage : '';
 
   function translate(language) {
     const dictionary = dictionaries[language] || dictionaries.en;
@@ -408,12 +410,21 @@
     window.dispatchEvent(new CustomEvent('metro-bitch:languagechange', { detail: { language, region } }));
   }
 
-  const initialLanguage = savedLanguage && dictionaries[savedLanguage] ? savedLanguage : detectedLanguage;
+  const initialLanguage = routeLanguage || (savedLanguage && dictionaries[savedLanguage] ? savedLanguage : detectedLanguage);
   translate(initialLanguage);
   if (select) {
-    select.value = savedLanguage && dictionaries[savedLanguage] ? savedLanguage : 'auto';
+    select.value = routeLanguage || (savedLanguage && dictionaries[savedLanguage] ? savedLanguage : 'auto');
     select.addEventListener('change', () => {
       const choice = select.value;
+      if (routeLanguage) {
+        if (choice === 'auto') {
+          try { localStorage.removeItem(storageKey); } catch { /* Automatic mode still works for this navigation. */ }
+        }
+        const basePath = window.location.pathname.replace(new RegExp(`/${routeLanguage}/?$`), '/');
+        const nextPath = choice === 'auto' ? basePath : `${basePath}${choice}/`;
+        window.location.assign(`${nextPath}${window.location.hash || ''}`);
+        return;
+      }
       try {
         if (choice === 'auto') localStorage.removeItem(storageKey);
         else localStorage.setItem(storageKey, choice);

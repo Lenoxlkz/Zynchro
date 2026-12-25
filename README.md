@@ -12,6 +12,16 @@ Consulta la [página del proyecto](https://lenoxlkz.github.io/Metro-Bitch/).
 **Metro-Bitch** connects Metrolist and BitChord in shared music rooms.
 Visit the [project page](https://lenoxlkz.github.io/Metro-Bitch/).
 
+### Páginas por idioma / Language pages
+
+- **Español:** https://lenoxlkz.github.io/Metro-Bitch/es/
+- **English:** https://lenoxlkz.github.io/Metro-Bitch/en/
+- **Português:** https://lenoxlkz.github.io/Metro-Bitch/pt/
+- **Bahasa Indonesia:** https://lenoxlkz.github.io/Metro-Bitch/id/
+- **日本語:** https://lenoxlkz.github.io/Metro-Bitch/ja/
+- **中文（简体）:** https://lenoxlkz.github.io/Metro-Bitch/zh-Hans/
+- **中文（繁體）:** https://lenoxlkz.github.io/Metro-Bitch/zh-Hant/
+
 **A unified, protocol-hybrid room-music server in Rust.** Users of the
 **Metrolist** and **BitChord** mobile apps connect to the *same instance on a
 single port*, create shared rooms, and listen to synchronized music across
