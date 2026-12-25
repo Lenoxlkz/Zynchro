@@ -41,7 +41,7 @@
       <div class="quick-menu-top"><div><span class="quick-menu-overline" data-i18n="menu.overline">MAPA DEL SITIO</span><h2 id="quick-menu-title" data-i18n="menu.title">¿A dónde vamos?</h2></div><button class="quick-menu-close" type="button" aria-label="Cerrar accesos rápidos" data-i18n-aria="menu.close">×</button></div>
       <div class="quick-menu-items">
         <a class="quick-menu-item" href="#como-funciona"><span class="quick-menu-icon" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M13 3h6l1 4a10 10 0 0 1 2 1l4-1 3 5-3 3v2l3 3-3 5-4-1a10 10 0 0 1-2 1l-1 4h-6l-1-4a10 10 0 0 1-2-1l-4 1-3-5 3-3v-2l-3-3 3-5 4 1a10 10 0 0 1 2-1z"/><circle cx="16" cy="16" r="4"/><path d="M22 22l7 7"/></svg></span><span><strong data-i18n="menu.how.title">¿Cómo funciona?</strong><small data-i18n="menu.how.body">Tres protocolos, una sala</small></span><b aria-hidden="true">↘</b></a>
-        <a class="quick-menu-item" href="#base"><span class="quick-menu-icon" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M4 5h15v18H4zM8 9h7m-7 4h7m-7 4h4M22 3l7 7-11 11-7 2 2-7zM20 5l7 7"/><path d="M7 27h20"/></svg></span><span><strong data-i18n="menu.base.title">La base del proyecto</strong><small data-i18n="menu.base.body">De Metrolist + BitChord + Mochy a Zynchro</small></span><b aria-hidden="true">↘</b></a>
+        <a class="quick-menu-item" href="#base"><span class="quick-menu-icon" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M4 5h15v18H4zM8 9h7m-7 4h7m-7 4h4M22 3l7 7-11 11-7 2 2-7zM20 5l7 7"/><path d="M7 27h20"/></svg></span><span><strong data-i18n="menu.base.title">Origen y autoría</strong><small data-i18n="menu.base.body">Del ejemplo de metroserver al motor propio</small></span><b aria-hidden="true">↘</b></a>
         <a class="quick-menu-item" href="#clientes"><span class="quick-menu-icon" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M6 6v6a5 5 0 0 0 5 5h10a5 5 0 0 1 5 5v4M6 6l-3 3m3-3 3 3m17 20-3-3m3 3 3-3M6 6v18a5 5 0 0 0 5 5h3"/><circle cx="6" cy="5" r="2"/><circle cx="26" cy="26" r="2"/></svg></span><span><strong data-i18n="menu.apps.title">Conecta tus apps</strong><small data-i18n="menu.apps.body">Configura la URL de tu sala</small></span><b aria-hidden="true">↘</b></a>
       </div>
       <div class="quick-menu-foot"><span class="menu-orbit" aria-hidden="true">Z</span><span data-i18n="menu.foot">El puente está listo para cruzar.</span></div>
@@ -65,7 +65,7 @@
         <div class="hero-copy">
           <p class="eyebrow"><span class="pulse"></span><span data-i18n="hero.eyebrow">SERVIDOR HÍBRIDO · RUST</span></p>
           <h1 data-i18n-html="hero.title">Tres apps.<br>Una <em>sala.</em></h1>
-          <p class="intro" data-i18n="hero.intro">Música sincronizada entre Metrolist y BitChord, compartiendo el mismo servidor y el mismo instante.</p>
+          <p class="intro" data-i18n="hero.intro">Música sincronizada entre Metrolist, BitChord y Mochy, compartiendo el mismo servidor y el mismo instante.</p>
           <div class="hero-actions">
             <a class="button button-primary" href="#despliegue"><span data-i18n="hero.deploy">Ponerlo en marcha</span> <span aria-hidden="true">↘</span></a>
             <a class="button button-quiet" href="https://github.com/Lenoxlkz/Zynchro" target="_blank" rel="noreferrer"><span data-i18n="hero.code">Ver el código</span> <span aria-hidden="true">↗</span></a>
@@ -155,7 +155,7 @@
               <li><span class="step-no">01</span><div><strong data-i18n="render.step1.title">Crea un Web Service</strong><p data-i18n-html="render.step1.body">En Render, pulsa <b>New + → Web Service</b>. Elige la opción para desplegar desde un repositorio Git.</p></div></li>
               <li><span class="step-no">02</span><div><strong data-i18n="render.step2.title">Pega la dirección del repo</strong><p data-i18n="render.step2.body">Copia esta URL y pégala en Render para encontrar el proyecto:</p><div class="copy-repo"><code id="repo-url">https://github.com/Lenoxlkz/Zynchro.git</code><button type="button" id="copy-repo" aria-label="Copiar URL del repositorio" title="Copiar URL" data-i18n="render.copy" data-i18n-aria="render.copy" data-i18n-title="render.copy">Copiar</button></div><span class="copy-status" id="copy-status" aria-live="polite"></span></div></li>
               <li><span class="step-no">03</span><div><strong data-i18n="render.step3.title">Selecciona Docker</strong><p data-i18n="render.step3.body">Cuando pregunte cómo construirlo, usa Docker. Deja que Render detecte el Dockerfile del proyecto.</p></div></li>
-              <li><span class="step-no">04</span><div><strong data-i18n="render.step4.title">Revisa y crea el servicio</strong><p data-i18n="render.step4.body">Confirma la configuración y pulsa para desplegar. El disco de datos y la comprobación de salud ya están descritos en el repo.</p></div></li>
+              <li><span class="step-no">04</span><div><strong data-i18n="render.step4.title">Revisa y crea el servicio</strong><p data-i18n="render.step4.body">Confirma la configuración: usa el puerto 8080, añade un disco persistente en /data, define DATABASE_FILE=/data/zynchro.db y pulsa para desplegar. La comprobación de salud es /healthz.</p></div></li>
               <li><span class="step-no">05</span><div><strong data-i18n="render.step5.title">Espera el “Live” y copia tu URL</strong><p data-i18n="render.step5.body">Render mostrará el progreso. Cuando termine, abre la dirección del servicio y úsala en las apps.</p></div></li>
             </ol>
             <div class="deploy-console" aria-label="Ejemplo del orden de despliegue de un Web Service Docker" data-i18n-aria="render.console.aria">
@@ -194,31 +194,31 @@
       <section class="client-setup" id="clientes">
         <div class="section-label"><span>03</span> <span data-i18n="clients.label">CONECTA TUS APPS</span></div>
         <div class="client-grid">
-          <div><span class="client-name">METROLIST</span><p data-i18n="clients.metro">En servidor personalizado, usa la URL segura WebSocket.</p><code>wss://tu-servidor.example</code></div>
-          <div><span class="client-name">BITCHORD</span><p data-i18n="clients.bit">Usa la URL base HTTPS; la app añade sus propios endpoints.</p><code>https://tu-servidor.example</code></div>
-          <div><span class="client-name">MOCHY</span><p data-i18n="clients.mochy">Añade Zynchro en Ajustes; Mochy acepta la URL con o sin https:// y /l2g.</p><code>https://tu-servidor.example</code></div>
+          <div><span class="client-name">METROLIST</span><p data-i18n="clients.metro">Usa la URL literal con wss:// (la app no añade ruta); ws:// solo en red local.</p><code>wss://tu-servidor.example</code></div>
+          <div><span class="client-name">BITCHORD</span><p data-i18n="clients.bit">Usa la URL base HTTPS; la app añade /healthz, /api/* y /ws/parties/* por su cuenta.</p><code>https://tu-servidor.example</code></div>
+          <div><span class="client-name">MOCHY</span><p data-i18n="clients.mochy">Añádela en Ajustes → Together; acepta la URL con o sin https:// y /l2g, y comprueba /l2g/health.</p><code>https://tu-servidor.example</code></div>
         </div>
-        <p class="beta"><span></span><span data-i18n="clients.beta">En beta · probado con Metrolist, BitChord y Mochy en dispositivos reales · detalles en el README</span></p>
+        <p class="beta"><span></span><span data-i18n="clients.beta">En beta · 8 rondas de pruebas en dispositivos reales · 199 pruebas en verde · registro en AGENTS.md</span></p>
         <aside class="render-note" role="note" aria-labelledby="render-note-title"><span class="render-note-icon" aria-hidden="true">!</span><div><strong id="render-note-title" data-i18n="clients.rendernote.title">NOTA · RENDER GRATIS</strong><p data-i18n="clients.rendernote.body">Si usas Render gratis, el servidor puede tardar entre 30 y 50 segundos en responder tras estar inactivo; no está roto. Se duerme tras 15 minutos sin actividad. Con una cuenta de paga, los arranques en frío y las suspensiones dejan de ser notorios.</p></div></aside>
       </section>
 
       <section class="base-section" id="base">
-        <div class="section-label"><span>04</span> <span data-i18n="base.label">BASE / AUTORÍA</span></div>
-        <div class="base-intro"><h2 data-i18n-html="base.title">Tres orígenes.<br><em>Una obra.</em></h2><p data-i18n="base.intro">Zynchro nació al tomar el servidor de Metrolist como base y fusionarlo con los protocolos de BitChord y Mochy. Un mismo núcleo ahora habla los tres idiomas.</p></div>
-        <div class="base-flow" aria-label="Metrolist, BitChord y Mochy se fusionan en Zynchro" data-i18n-aria="base.flow.aria">
-          <div class="base-source source-metro"><span class="source-mark">M/</span><strong>METROLIST</strong><small data-i18n="base.source.core">metroserver · núcleo</small></div>
+        <div class="section-label"><span>04</span> <span data-i18n="base.label">ORIGEN / AUTORÍA</span></div>
+        <div class="base-intro"><h2 data-i18n-html="base.title">Tres orígenes.<br><em>Una obra.</em></h2><p data-i18n="base.intro">Zynchro partió de metroserver, el servidor de Metrolist, como ejemplo de arquitectura. Hoy corre con motor propio y un modelo normalizado de salas: el lado Metrolist se conservó y adaptó; BitChord y Mochy se construyeron aquí.</p></div>
+        <div class="base-flow" aria-label="Metrolist, BitChord y Mochy se unen en el motor propio de Zynchro" data-i18n-aria="base.flow.aria">
+          <div class="base-source source-metro"><span class="source-mark">M/</span><strong>METROLIST</strong><small data-i18n="base.source.core">metroserver · punto de partida</small></div>
           <div class="flow-join" aria-hidden="true"><span></span><b>+</b><span></span><i>↘</i></div>
           <div class="base-source source-bit"><span class="source-mark">B{ }</span><strong>BITCHORD</strong><small>REST · WS · JSON</small></div>
           <div class="flow-join" aria-hidden="true"><span></span><b>+</b><span></span><i>↘</i></div>
           <div class="base-source source-mochy"><span class="source-mark">Mo</span><strong>MOCHY</strong><small>LISTEN 2GATHER · JSON</small></div>
           <div class="merge-arrow" aria-hidden="true">↓</div>
-          <div class="base-result"><span class="result-mark">Z<span>×</span>³</span><div><strong>ZYNCHRO</strong><small data-i18n="base.result.sub">UN SERVIDOR · TRES PROTOCOLOS</small></div><span class="result-live"><i></i> <span data-i18n="base.result.status">FUSIONADO</span></span></div>
+          <div class="base-result"><span class="result-mark">Z<span>×</span>³</span><div><strong>ZYNCHRO</strong><small data-i18n="base.result.sub">UN SERVIDOR · TRES PROTOCOLOS</small></div><span class="result-live"><i></i> <span data-i18n="base.result.status">MOTOR PROPIO</span></span></div>
         </div>
         <div class="credits-heading"><span data-i18n="base.credits">QUIÉNES LO HICIERON</span><span data-i18n="base.credits.meta">01 PROYECTO / 02 APORTES</span></div>
         <div class="credits-grid">
           <article class="credit-card credit-writer">
             <div class="credit-art writer-art" aria-hidden="true"><span class="art-ghost">§</span><svg viewBox="0 0 180 120"><path class="blueprint-frame" d="M14 12h145v91H14zM25 25h52v32H25zm64 0h57M89 38h57M25 69h121M25 82h89"/><path class="pen-path" d="M41 91c18-24 22 10 41-12 13-15 15 9 31-11m-2 15 29-32 12 12-29 32-19 7z"/></svg><span class="art-cross cross-a">+</span><span class="art-cross cross-b">+</span></div>
-            <div class="credit-meta"><span data-i18n="credit.lenox.role">01 / GUIÓN</span><span data-i18n="credit.lenox.meta">IDEA · DIRECCIÓN</span></div><h3 class="credit-name"><img class="credit-portrait" src="https://avatars.githubusercontent.com/u/198505191?v=4" alt="Foto de perfil de Lenoxlkz" data-i18n-alt="credit.lenox.photo" width="38" height="38" loading="lazy" decoding="async" referrerpolicy="no-referrer">Lenoxlkz</h3><p data-i18n="credit.lenox.body">Guionista del proyecto: define el concepto, el rumbo y la historia que une las dos plataformas.</p><div class="credit-signature"><span>✳</span> <span data-i18n="credit.lenox.sig">SCRIPT / BLUEPRINT</span></div>
+            <div class="credit-meta"><span data-i18n="credit.lenox.role">01 / GUIÓN</span><span data-i18n="credit.lenox.meta">IDEA · DIRECCIÓN</span></div><h3 class="credit-name"><img class="credit-portrait" src="https://avatars.githubusercontent.com/u/198505191?v=4" alt="Foto de perfil de Lenoxlkz" data-i18n-alt="credit.lenox.photo" width="38" height="38" loading="lazy" decoding="async" referrerpolicy="no-referrer">Lenoxlkz</h3><p data-i18n="credit.lenox.body">Guionista del proyecto: define el concepto, el rumbo y la historia que une las tres apps.</p><div class="credit-signature"><span>✳</span> <span data-i18n="credit.lenox.sig">SCRIPT / BLUEPRINT</span></div>
           </article>
           <article class="credit-card credit-architect">
             <div class="credit-art architect-art" aria-hidden="true"><span class="art-ghost">⌂</span><svg viewBox="0 0 180 120"><path class="blueprint-frame" d="M15 103h150M28 103V47h31v56m8 0V22h42v81m10 0V57h34v46M20 47h47m-39 13h23m-23 13h23m1-25h56m-47 14h28m-28 13h28m25-1h22m-22 14h22"/><path class="helmet-path" d="M74 44a19 19 0 0 1 38 0zm-5 0h48v8H69zM93 26v-8m-23 20-7-5m48 5 7-5"/></svg><span class="art-cross cross-a">⌖</span><span class="art-cross cross-b">+</span></div>
