@@ -38,10 +38,10 @@ jobs:
         with:
           submodules: recursive
       - name: Build Docker image
-        run: docker build -t metrolist-bridge:ci .
+        run: docker build -t zynchro:ci .
       - name: Smoke test del contenedor (healthz en el PORT inyectado)
         run: |
-          docker run -d --name mb -p 18080:18080 -e PORT=18080 metrolist-bridge:ci
+          docker run -d --name mb -p 18080:18080 -e PORT=18080 zynchro:ci
           for i in $(seq 1 20); do
             if curl -fsS http://127.0.0.1:18080/healthz > /dev/null 2>&1; then
               echo "healthz OK tras ${i}s"; break

@@ -16,13 +16,13 @@ RUN rustup target add x86_64-unknown-linux-musl \
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /data
-COPY --from=builder /build/target/x86_64-unknown-linux-musl/release/metrolist-bridge /usr/local/bin/metrolist-bridge
+COPY --from=builder /build/target/x86_64-unknown-linux-musl/release/zynchro /usr/local/bin/zynchro
 # Render/Railway inyectan PORT en runtime (anula este ENV); el estado redb
 # vive en /data (disco persistente).
-ENV PORT=8080 DATABASE_FILE=/data/metroserver.db
+ENV PORT=8080 DATABASE_FILE=/data/zynchro.db
 EXPOSE 8080
 # Forma shell: ${PORT} se expande en runtime con el valor real de la
 # plataforma, no con el 8080 del ENV de build.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s \
   CMD curl -fsS "http://127.0.0.1:${PORT:-8080}/healthz" || exit 1
-ENTRYPOINT ["/usr/local/bin/metrolist-bridge"]
+ENTRYPOINT ["/usr/local/bin/zynchro"]

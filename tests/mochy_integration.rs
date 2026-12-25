@@ -10,13 +10,6 @@
 //!    en 00 alWS del núcleo y cae en la misma sala creada por l2g.
 
 use futures_util::{SinkExt, StreamExt};
-use metrolist_bridge::{
-    config::*,
-    policy::UaPolicy,
-    server::Server,
-    store::Store,
-    wire::{self, pb},
-};
 use prost::Message as _;
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -27,10 +20,17 @@ use tokio_tungstenite::{
     WebSocketStream, client_async,
     tungstenite::{Message, client::IntoClientRequest},
 };
+use zynchro::{
+    config::*,
+    policy::UaPolicy,
+    server::Server,
+    store::Store,
+    wire::{self, pb},
+};
 
 fn server() -> Arc<Server> {
     Server::new(
-        metrolist_bridge::config::Config::from_lookup(|_| None).unwrap(),
+        zynchro::config::Config::from_lookup(|_| None).unwrap(),
         Arc::new(Store::open_in_memory()),
         UaPolicy::default(),
     )

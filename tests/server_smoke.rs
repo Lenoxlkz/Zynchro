@@ -1,15 +1,5 @@
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use metrolist_bridge::{
-    client::Client,
-    config::*,
-    http::validate_upgrade,
-    model::*,
-    policy::UaPolicy,
-    server::{RoomInner, Server, generate_id, wall_ms},
-    store::Store,
-    wire::{self, DecodedRequest, pb},
-};
 use prost::Message as _;
 use std::{
     sync::{Arc, atomic::Ordering},
@@ -22,6 +12,16 @@ use tokio::{
 use tokio_tungstenite::{
     WebSocketStream, client_async,
     tungstenite::{Message, client::IntoClientRequest},
+};
+use zynchro::{
+    client::Client,
+    config::*,
+    http::validate_upgrade,
+    model::*,
+    policy::UaPolicy,
+    server::{RoomInner, Server, generate_id, wall_ms},
+    store::Store,
+    wire::{self, DecodedRequest, pb},
 };
 
 fn server() -> Arc<Server> {
@@ -1768,7 +1768,7 @@ async fn root_get_without_upgrade_returns_service_info_json() {
     let running = Running::start(UaPolicy::default(), "").await;
     let info = running.request("GET", "/", "").await;
     assert!(info.starts_with("HTTP/1.1 200"));
-    assert!(info.contains("\"service\":\"metrolist-bridge\""));
+    assert!(info.contains("\"service\":\"zynchro\""));
     assert!(info.contains("\"metrolist_ws\":\"/ws\""));
     // Sin upgrade, la raíz no es un WebSocket: un GET normal no debe
     // colgar esperando un 101.

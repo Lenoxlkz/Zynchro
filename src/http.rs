@@ -648,8 +648,8 @@ impl Server {
             // brazo por el guard de upgrade).
             "/" if request.method() == Method::GET => {
                 let body = serde_json::json!({
-                    "service": "metrolist-bridge",
-                    "protocols": ["metrolist", "bitchord"],
+                    "service": "zynchro",
+                    "protocols": ["metrolist", "bitchord", "mochy-l2g"],
                     "metrolist_ws": "/ws",
                     "bitchord_ws": "/ws/parties/{code}",
                     "health": "/healthz",

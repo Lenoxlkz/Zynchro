@@ -33,7 +33,7 @@ copyButton?.addEventListener('click', async () => {
   }
 });
 
-window.addEventListener('metro-bitch:languagechange', () => {
+window.addEventListener('zynchro:languagechange', () => {
   if (copyStatus) copyStatus.textContent = '';
 });
 

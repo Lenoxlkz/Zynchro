@@ -3,7 +3,6 @@
 //! conectar y límite efectivo de miembros aplicado por el núcleo.
 
 use futures_util::{SinkExt, StreamExt};
-use metrolist_bridge::{policy::UaPolicy, server::Server, store::Store};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -13,10 +12,11 @@ use tokio_tungstenite::{
     WebSocketStream, client_async,
     tungstenite::{Message, client::IntoClientRequest},
 };
+use zynchro::{policy::UaPolicy, server::Server, store::Store};
 
 fn server() -> Arc<Server> {
     Server::new(
-        metrolist_bridge::config::Config::from_lookup(|_| None).unwrap(),
+        zynchro::config::Config::from_lookup(|_| None).unwrap(),
         Arc::new(Store::open_in_memory()),
         UaPolicy::default(),
     )

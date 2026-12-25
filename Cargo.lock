@@ -401,35 +401,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
-name = "metrolist-bridge"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "crc32fast",
- "flate2",
- "futures-util",
- "getrandom",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "ipnet",
- "parking_lot",
- "prost",
- "prost-build",
- "redb",
- "serde",
- "serde_json",
- "sha2",
- "subtle",
- "time",
- "tokio",
- "tokio-tungstenite",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "mio"
 version = "1.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1064,3 +1035,32 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zynchro"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "crc32fast",
+ "flate2",
+ "futures-util",
+ "getrandom",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ipnet",
+ "parking_lot",
+ "prost",
+ "prost-build",
+ "redb",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "time",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "tracing-subscriber",
+]

@@ -1,5 +1,5 @@
 [package]
-name = "metrolist-bridge"
+name = "zynchro"
 version = "0.1.0"
 authors = ["Lenoxlkz"]
 edition = "2024"
@@ -7,11 +7,11 @@ rust-version = "1.100"
 license = "GPL-3.0-only"
 
 [lib]
-name = "metrolist_bridge"
+name = "zynchro"
 path = "src/lib.rs"
 
 [[bin]]
-name = "metrolist-bridge"
+name = "zynchro"
 path = "src/main.rs"
 
 [dependencies]

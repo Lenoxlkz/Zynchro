@@ -11,7 +11,7 @@
     }
   },
   "deploy": {
-    "startCommand": "./target/release/metrolist-bridge",
+    "startCommand": "./target/release/zynchro",
     "healthcheckPath": "/healthz",
     "restartPolicyType": "ON_FAILURE"
   }

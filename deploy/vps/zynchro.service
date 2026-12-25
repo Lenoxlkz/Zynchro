@@ -1,0 +1,26 @@
+# Unidad systemd para VPS (binario musl estático).
+# Instalación: cp deploy/vps/zynchro.service /etc/systemd/system/
+#   mkdir -p /opt/zynchro/data && cp target/.../zynchro /opt/zynchro/
+#   systemctl enable --now zynchro
+[Unit]
+Description=Zynchro (Metrolist + BitChord + Mochy hybrid server)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=zynchro
+Group=zynchro
+WorkingDirectory=/opt/zynchro
+ExecStart=/opt/zynchro/zynchro
+Environment=PORT=8080
+Environment=DATABASE_FILE=/opt/zynchro/data/zynchro.db
+Restart=on-failure
+RestartSec=2
+# Endurecimiento básico.
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/zynchro/data
+
+[Install]
+WantedBy=multi-user.target

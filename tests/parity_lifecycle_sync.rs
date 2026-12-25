@@ -1,15 +1,5 @@
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use metrolist_bridge::{
-    client::{self, Client},
-    config::*,
-    http::validate_upgrade,
-    model::*,
-    policy::{UaPolicy, UaTier},
-    server::{Room, RoomInner, Server, wall_ms},
-    store::Store,
-    wire::{self, DecodedRequest, pb},
-};
 use prost::Message as _;
 use std::{
     sync::{Arc, atomic::Ordering},
@@ -22,6 +12,16 @@ use tokio::{
 use tokio_tungstenite::{
     WebSocketStream, client_async,
     tungstenite::{Message, client::IntoClientRequest},
+};
+use zynchro::{
+    client::{self, Client},
+    config::*,
+    http::validate_upgrade,
+    model::*,
+    policy::{UaPolicy, UaTier},
+    server::{Room, RoomInner, Server, wall_ms},
+    store::Store,
+    wire::{self, DecodedRequest, pb},
 };
 
 fn server(old: bool) -> Arc<Server> {
@@ -1198,12 +1198,12 @@ fn generated_room_codes_ids_and_tokens_match_go_formats_and_do_not_repeat() {
     for _ in 0..100 {
         // Puente unificado: canónico de 8 (Metrolist exige 8; BitChord usa
         // el alias de 6 = prefijo). Ver docs/technical-proposal.md §3.4.
-        let code = metrolist_bridge::server::generate_room_code();
+        let code = zynchro::server::generate_room_code();
         assert_eq!(code.len(), 8);
         assert!(code.bytes().all(|b| b.is_ascii_alphanumeric()));
         assert!(!code.contains(['O', 'I', 'L']));
         for prefix in ["user", "sug"] {
-            let id = metrolist_bridge::server::generate_id(prefix);
+            let id = zynchro::server::generate_id(prefix);
             let fields = id.split('_').collect::<Vec<_>>();
             assert_eq!(fields.len(), 3);
             assert_eq!(fields[0], prefix);
@@ -1211,7 +1211,7 @@ fn generated_room_codes_ids_and_tokens_match_go_formats_and_do_not_repeat() {
             assert!(fields[2].parse::<u32>().unwrap() < 10000);
             assert!(ids.insert(id));
         }
-        let token = metrolist_bridge::server::generate_token();
+        let token = zynchro::server::generate_token();
         assert_eq!(token.len(), 64);
         assert!(
             token

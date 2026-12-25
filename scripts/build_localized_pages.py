@@ -9,49 +9,49 @@ import re
 from pathlib import Path
 
 
-SITE_URL = "https://lenoxlkz.github.io/Metro-Bitch/"
+SITE_URL = "https://lenoxlkz.github.io/Zynchro/"
 LOCALES = {
     "es": {
         "lang": "es-419",
         "og_locale": "es_419",
-        "title": "Metro-Bitch — salas compartidas, dos apps",
-        "description": "Metro-Bitch conecta Metrolist y BitChord en salas de música compartidas desde un servidor híbrido en Rust. Un solo núcleo, dos protocolos.",
+        "title": "Zynchro — salas compartidas, tres apps",
+        "description": "Zynchro conecta Metrolist, BitChord y Mochy en salas de música compartidas desde un servidor híbrido en Rust. Un solo núcleo, tres protocolos.",
     },
     "en": {
         "lang": "en",
         "og_locale": "en_US",
-        "title": "Metro-Bitch — shared rooms, two apps",
-        "description": "Metro-Bitch connects Metrolist and BitChord in shared music rooms through one hybrid Rust server. One core, two protocols.",
+        "title": "Zynchro — shared rooms, three apps",
+        "description": "Zynchro connects Metrolist, BitChord and Mochy in shared music rooms through one hybrid Rust server. One core, three protocols.",
     },
     "pt": {
         "lang": "pt-PT",
         "og_locale": "pt_PT",
-        "title": "Metro-Bitch — salas partilhadas, duas apps",
-        "description": "Metro-Bitch liga Metrolist e BitChord em salas de música partilhadas através de um servidor híbrido em Rust. Um núcleo, dois protocolos.",
+        "title": "Zynchro — salas partilhadas, três apps",
+        "description": "Zynchro liga Metrolist, BitChord e Mochy em salas de música partilhadas através de um servidor híbrido em Rust. Um núcleo, três protocolos.",
     },
     "id": {
         "lang": "id-ID",
         "og_locale": "id_ID",
-        "title": "Metro-Bitch — ruang bersama, dua aplikasi",
-        "description": "Metro-Bitch menghubungkan Metrolist dan BitChord dalam ruang musik bersama melalui satu server Rust hibrida. Satu inti, dua protokol.",
+        "title": "Zynchro — ruang bersama, tiga aplikasi",
+        "description": "Zynchro menghubungkan Metrolist, BitChord dan Mochy dalam ruang musik bersama melalui satu server Rust hibrida. Satu inti, tiga protokol.",
     },
     "ja": {
         "lang": "ja-JP",
         "og_locale": "ja_JP",
-        "title": "Metro-Bitch — 2つのアプリ、共有ルーム",
-        "description": "Metro-BitchはRust製のハイブリッドサーバーでMetrolistとBitChordをつなぎ、音楽ルームを共有します。ひとつのコア、2つのプロトコル。",
+        "title": "Zynchro — 2つのアプリ、共有ルーム",
+        "description": "ZynchroはRust製のハイブリッドサーバーでMetrolist、BitChordとMochyをつなぎ、音楽ルームを共有します。ひとつのコア、3つのプロトコル。",
     },
     "zh-Hans": {
         "lang": "zh-Hans",
         "og_locale": "zh_CN",
-        "title": "Metro-Bitch — 两个应用，一个共享房间",
-        "description": "Metro-Bitch通过一个Rust混合协议服务器连接Metrolist与BitChord，共享音乐房间。一个核心，两种协议。",
+        "title": "Zynchro — 两个应用，一个共享房间",
+        "description": "Zynchro通过一个Rust混合协议服务器连接Metrolist与BitChord，共享音乐房间。一个核心，两种协议。",
     },
     "zh-Hant": {
         "lang": "zh-Hant",
         "og_locale": "zh_TW",
-        "title": "Metro-Bitch — 兩個應用程式，一個共享房間",
-        "description": "Metro-Bitch透過一個Rust混合協定伺服器連接Metrolist與BitChord，共享音樂房間。一個核心，兩種協定。",
+        "title": "Zynchro — 兩個應用程式，一個共享房間",
+        "description": "Zynchro透過一個Rust混合協定伺服器連接Metrolist與BitChord，共享音樂房間。一個核心，兩種協定。",
     },
 }
 

@@ -1,5 +1,7 @@
 use bytes::Bytes;
-use metrolist_bridge::{
+use prost::Message;
+use std::sync::{Arc, atomic::Ordering};
+use zynchro::{
     client::Client,
     config::*,
     model::*,
@@ -8,8 +10,6 @@ use metrolist_bridge::{
     store::Store,
     wire::{self, DecodedRequest, pb},
 };
-use prost::Message;
-use std::sync::{Arc, atomic::Ordering};
 
 fn server() -> Arc<Server> {
     Server::new(
@@ -1390,7 +1390,7 @@ async fn policy_tiers_receive_distinct_direct_snapshots_and_broadcasts_without_m
                 .is_empty()
         );
     }
-    let snapshot = metrolist_bridge::policy::policy_state(
+    let snapshot = zynchro::policy::policy_state(
         &room.inner.read().state,
         UaTier::Rickroll,
         DEFAULT_ADVERT_TITLE,
@@ -1509,9 +1509,9 @@ fn fnv_insertion_uses_id_bytes_and_nul_delimiters_and_keeps_original_rick_entrie
         (vec!["a", "b", "c"], 0xae1e997d),
     ] {
         let q = records(&ids);
-        let hash = metrolist_bridge::policy::queue_fnv1a(q.tracks());
+        let hash = zynchro::policy::queue_fnv1a(q.tracks());
         assert_eq!(hash, expected_hash);
-        let result = metrolist_bridge::policy::with_rick(q.tracks());
+        let result = zynchro::policy::with_rick(q.tracks());
         let at = hash as usize % (q.len() + 1);
         assert_eq!(result[at].id, "dQw4w9WgXcQ");
         assert_eq!(
@@ -1525,7 +1525,7 @@ fn fnv_insertion_uses_id_bytes_and_nul_delimiters_and_keeps_original_rick_entrie
         );
     }
     let q = records(&["dQw4w9WgXcQ"]);
-    assert_eq!(metrolist_bridge::policy::with_rick(q.tracks()).len(), 2);
+    assert_eq!(zynchro::policy::with_rick(q.tracks()).len(), 2);
 }
 
 #[tokio::test]
@@ -1668,10 +1668,7 @@ async fn approve_join_counts_reserved_seats_and_preserves_pending_request_at_cap
 async fn room_capacity_error_does_not_create_membership_or_token() {
     let s = server();
     let c = client(&s, "candidate", UaTier::Allow);
-    let empty = s.new_room(
-        "existing".into(),
-        metrolist_bridge::server::RoomInner::default(),
-    );
+    let empty = s.new_room("existing".into(), zynchro::server::RoomInner::default());
     for i in 0..MAX_ROOMS {
         s.registry
             .write()

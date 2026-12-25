@@ -138,7 +138,7 @@ impl Server {
     /// del servidor en verde; `officialOnly:false` deja pasar forks.
     pub fn mochy_health(&self) -> Response<Body> {
         let body = serde_json::json!({
-            "name": "metrolist-bridge",
+            "name": "zynchro",
             "protocol": MOCHY_PROTOCOL_VERSION,
             "mode": "rooms",
             "needsPassword": false,

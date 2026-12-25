@@ -1,7 +1,7 @@
 # Propuesta upstream: compatibilidad de códigos de 8 dígitos en BitChord
 
 Borrador para un Issue/PR en `kushagrasinghx/BitChord` — bilingüe, listo
-para pegar. Contexto: el puente `metrolist-bridge` unifica Metrolist y
+para pegar. Contexto: el puente `zynchro` unifica Metrolist y
 BitChord en una sola instancia; este documento pide el cambio del lado del
 cliente BitChord para completar la interoperabilidad en la dirección que
 hoy falta.
