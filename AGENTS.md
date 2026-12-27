@@ -248,11 +248,12 @@ limpieza de documentación.
     source of metroserver (fork)…» desaparecieron: el origen quedó
     descrito como ejemplo de arquitectura, no como base de
     funcionamiento.
-12. **Cableado de Mochy desincronizado** — su punto reiniciaba en un punto
-    distinto, oculto detrás de la tarjeta, y su ciclo no cerraba como los
-    de Metrolist y BitChord. Ahora ambos cables y `animateMotion` regresan
-    al mismo puerto; la duración `4.18s` iguala la velocidad de recorrido
-    de los ciclos de `2.5s` de las otras apps.
+12. **Cableado de Mochy desincronizado** — mantener dos ramas claramente
+    separadas y simétricas, una de ida y otra de regreso, unidas en el mismo
+    puerto inferior de la tarjeta. El único `animateMotion` debe seguir ambas
+    ramas y cerrar exactamente en su inicio. Las longitudes de ida y vuelta
+    deben ser iguales; duración aproximada `4.76s` para igualar la velocidad
+    de los circuitos de Metrolist y BitChord.
 
 ### Notas de campo que conviene recordar
 
