@@ -606,14 +606,23 @@ async fn json_controls_error_frames_and_queue_ops() {
         .send(Message::Text(r#"{"type":"syncQueue"}"#.into()))
         .await
         .unwrap();
-    let queue = ws_text_of(&mut bc_socket, "queue").await;
-    let mut ids: Vec<&str> = queue["queue"]["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["videoId"].as_str().unwrap())
-        .collect();
-    ids.sort();
+    // Ronda 13: el notify del núcleo emite un `queue` tras cada pista del
+    // queueAdd (y otro tras el syncQueue): se leen hasta el queue final
+    // con ambas pistas.
+    let mut ids: Vec<String> = Vec::new();
+    for _ in 0..10 {
+        let queue = ws_text_of(&mut bc_socket, "queue").await;
+        ids = queue["queue"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["videoId"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        if ids == ["q1", "q2"] {
+            break;
+        }
+    }
     assert_eq!(ids, ["q1", "q2"]);
 
     // queueRemove por videoId.
@@ -627,14 +636,20 @@ async fn json_controls_error_frames_and_queue_ops() {
         .send(Message::Text(r#"{"type":"syncQueue"}"#.into()))
         .await
         .unwrap();
-    let queue = ws_text_of(&mut bc_socket, "queue").await;
-    let mut ids: Vec<&str> = queue["queue"]["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["videoId"].as_str().unwrap())
-        .collect();
-    ids.sort();
+    let mut ids: Vec<String> = Vec::new();
+    for _ in 0..10 {
+        let queue = ws_text_of(&mut bc_socket, "queue").await;
+        ids = queue["queue"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["videoId"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        if ids == ["q2"] {
+            break;
+        }
+    }
     assert_eq!(ids, ["q2"]);
 
     // Acción desconocida → unknown_action.

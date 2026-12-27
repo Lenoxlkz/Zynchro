@@ -369,6 +369,27 @@ impl Server {
             (payload, clients)
         };
         broadcast_playback(&clients, &payload);
+        // Sockets BitChord: el broadcast protobuf les es invisible (trama
+        // binaria que su runner descarta) — se les emite `state`+`queue` en
+        // el acto. Ronda 13, hallazgo 3: con anfitrión Metrolist (o Mochy
+        // por el núcleo), el cambio de pista/cola solo llegaba al BitChord
+        // por el heartbeat de 5 s.
+        if clients.iter().any(|c| c.is_bitchord())
+            && let Some(room) = clients.iter().find_map(|c| c.room())
+        {
+            crate::bitchord_api::notify_bc_state_and_queue(&room, self.now_ms()).await;
+        }
+        // Sockets Mochy: igual que BitChord — el broadcast protobuf les es
+        // invisible y no tienen heartbeat. Ronda 13, hallazgo 4: un cambio
+        // de pista del anfitrión BitChord/Metrolist nunca llegaba al
+        // invitado Mochy en el acto (solo al refrescar la sala). El frame
+        // `state` l2g lleva el rev/posición nuevos; la app Mochy atiende
+        // `state` con onState.
+        if clients.iter().any(|c| c.is_mochy())
+            && let Some(room) = clients.iter().find_map(|c| c.room())
+        {
+            crate::mochy_api::broadcast_mochy_state_from(self, &room);
+        }
         Ok(())
     }
     pub(crate) async fn buffer_ready(

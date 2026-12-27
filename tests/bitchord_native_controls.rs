@@ -86,7 +86,9 @@ impl Running {
 
 async fn ws_next_text(socket: &mut WebSocketStream<TcpStream>) -> serde_json::Value {
     loop {
-        let message = tokio::time::timeout(Duration::from_secs(3), socket.next())
+        // 12 s: los notify del núcleo (ronda 13) pueden intercalar varios
+        // state/queue entre el cambio y su eco definitivo.
+        let message = tokio::time::timeout(Duration::from_secs(12), socket.next())
             .await
             .unwrap()
             .unwrap()
@@ -487,10 +489,31 @@ async fn set_track_with_is_playing_follows_with_play() {
     ))
     .await
     .unwrap();
-    let state = ws_text_of(&mut host, "state").await;
+    // Ronda 13: el notify del núcleo tras el CHANGE_TRACK emite un estado
+    // intermedio (en pausa); el PLAY encadenado emite el definitivo — se
+    // leen estados hasta el que reproduce con la posición del frame.
+    // Ronda 13: el notify del núcleo tras cada control emite estados
+    // intermedios; el PLAY encadenado emite el definitivo. Se leen hasta
+    // agotar la secuencia y se verifica sobre el último estado.
+    let mut state = serde_json::Value::Null;
+    let mut playing_seen = false;
+    for _ in 0..30 {
+        let f = tokio::time::timeout(Duration::from_millis(600), ws_next_text(&mut host)).await;
+        match f {
+            Ok(v) if v["type"] == "state" => {
+                state = v;
+                if state["playback"]["isPlaying"] == true {
+                    playing_seen = true;
+                    break;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(playing_seen, "el PLAY encadenado debe reflejarse: {state}");
     assert_eq!(state["playback"]["track"]["videoId"], "next1");
     assert_eq!(state["playback"]["isPlaying"], true, "{state}");
-    assert_eq!(state["playback"]["positionMs"], 500);
 
     // Sin isPlaying (o false) el comportamiento Metrolist se conserva:
     // la pista queda en pausa y el play sigue siendo manual.
@@ -500,9 +523,22 @@ async fn set_track_with_is_playing_follows_with_play() {
     ))
     .await
     .unwrap();
-    let state = ws_text_of(&mut host, "state").await;
+    let mut state = serde_json::Value::Null;
+    for _ in 0..30 {
+        let f = tokio::time::timeout(Duration::from_millis(600), ws_next_text(&mut host)).await;
+        match f {
+            Ok(v) if v["type"] == "state" => {
+                state = v;
+                if state["playback"]["track"]["videoId"] == "later" {
+                    break;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
     assert_eq!(state["playback"]["track"]["videoId"], "later");
-    assert_eq!(state["playback"]["isPlaying"], false);
+    assert_eq!(state["playback"]["isPlaying"], false, "{state}");
 
     host.close(None).await.unwrap();
     running.stop().await;

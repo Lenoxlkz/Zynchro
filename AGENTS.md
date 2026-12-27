@@ -157,7 +157,7 @@ detalle técnico de cómo funciona el servidor.)
   de sesión del núcleo; persisten en `redb` y valen para reconnect y
   rejoin (BitChord/Mochy vía `memberId`).
 
-## Inventario de pruebas (200 en verde)
+## Inventario de pruebas (211 en verde)
 
 `cargo test --all` — CI ejecuta además `fmt --check`, `clippy -D warnings`,
 la suite completa y un smoke de Docker (`/healthz` con `PORT` inyectado)
@@ -171,7 +171,8 @@ en cada push.
 | `parity_lifecycle_sync` | 29 | reconexiones, failover, limpieza, formatos de código |
 | `server_smoke` | 30 | flujos Metrolist end-to-end, aliases de handshake `/`, `/ws/` |
 | `bridge_integration` | 12 | REST BitChord, auth, sala compartida bidireccional, alias 6↔8, sugerencias cross-protocol |
-| `mochy_integration` | 8 | l2g v1 completo: health/crear/hello/sugerencias/barrera/relay next/resume |
+| `mochy_integration` | 8 |
+| `e2e_matrix` | 11 | l2g v1 completo: health/crear/hello/sugerencias/barrera/relay next/resume |
 | `bitchord_native_controls` | 7 | controles nativos BitChord + bloqueo host-only |
 | unitarias en crate | 45 | códigos, wire, modelos |
 | `docker` (job CI) | — | construye la imagen y comprueba `/healthz` con `PORT` inyectado |
@@ -248,6 +249,31 @@ limpieza de documentación.
     source of metroserver (fork)…» desaparecieron: el origen quedó
     descrito como ejemplo de arquitectura, no como base de
     funcionamiento.
+14. **Matriz E2E 3×3 y notificación inmediata universal (ronda 13)** —
+    auditoría con pruebas end-to-end de las 9 combinaciones
+    anfitrión→invitado (Metrolist/BitChord/Mochy) más el escenario de
+    reinicio del servidor (post-mortem del redeploy de Render). Cuatro
+    hallazgos con el mismo patrón: el broadcast protobuf del núcleo es
+    invisible para los adaptadores JSON, y cada control solo notificaba
+    en el acto a su propio protocolo — (a) un `queueAdd` de un invitado
+    BitChord con anfitrión BitChord solo actualizaba al emisor (el host
+    veía la cola en el heartbeat de 5 s): `broadcast_bc_state` ahora viaja
+    con frame `queue` junto al `state`; (b) la sugerencia de un invitado
+    Metrolist a un anfitrión Mochy se enviaba como trama binaria que su
+    runner descarta: `suggest_track` ahora emite `broadcast_mochy_
+    suggestions` al host Mochy; (c) un cambio de pista de anfitrión
+    Metrolist/BitChord nunca llegaba en el acto a los invitados BitChord
+    (heartbeat de 5 s) ni Mochy (ninguno): `playback_action` ahora llama
+    `notify_bc_state_and_queue` y `broadcast_mochy_state` tras cada
+    control, con el núcleo como punto único; (d) el gate del PLAY
+    encadenado BitChord abortaba con CUALQUIER mensaje encolado (ronda 13:
+    el notify nuevo encola `state` legítimos) — ahora solo aborta con un
+    error real. La matrix capturó además el flujo del restart de campo:
+    RECONNECT con token tras la caída restaura la sesión en gracia y el
+    invitado sigue viendo la pista en curso (los «Room not found» de los
+    logs fueron el barrido de la sala vacía tras 120 s de retención,
+    inevitable cuando el redeploy tarda más que la gracia con la sala ya
+    sin miembros conectados). Suite: 199→211.
 13. **Sugerencias y membresía entre protocolos (ronda 12)** — tres fixes de
     campo reportados juntos: (a) `approve_suggestion` devolvía
     `duplicate_track` y dejaba la sugerencia viva → el banner del anfitrión

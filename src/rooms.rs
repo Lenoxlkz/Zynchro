@@ -732,12 +732,20 @@ impl Server {
                 wire::encode_suggestion_submitted(&suggestion.id, suggestion.track.as_deref()),
             );
         }
+        let host_is_mochy = host.as_ref().is_some_and(|h| h.is_mochy());
         if !duplicate && let Some(host) = host {
             host.send_payload(
                 MSG_TYPE_SUGGESTION_RECEIVED,
                 wire::encode_suggestion_received(&suggestion),
                 0,
             );
+        }
+        // Anfitrión Mochy: el payload protobuf de arriba es una trama binaria
+        // que su runner descarta — se le emite la lista `suggestions` l2g
+        // (ronda 13: antes el host Mochy no veía la sugerencia de un
+        // invitado Metrolist hasta refrescar la sala).
+        if !duplicate && host_is_mochy {
+            crate::mochy_api::broadcast_mochy_suggestions_from(self, &room);
         }
         Ok(())
     }

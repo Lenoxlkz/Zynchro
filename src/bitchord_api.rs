@@ -1961,9 +1961,19 @@ async fn handle_control(
     // Acción de seguimiento `PLAY` cuando BitChord pidió el cambio de pista
     // "ya reproduciendo" (fin de canción auto-publicado, next/previous): el
     // `CHANGE_TRACK` del núcleo pausa siempre, así que aquí se reanuda con
-    // la posición que trajo el frame. Solo se emite si la acción principal
-    // no devolvió error (un `error` en la cola del emisor aborta la cadena).
-    if follow_up_play && client.take_message().is_none() {
+    // la posición que trajo el frame. Ronda 13: el notify del núcleo tras
+    // cada control encola `state`/`queue` al emisor (no solo errores), así
+    // que el gate mira ÚNICAMENTE un error real — el eco inofensivo se
+    // descarta y la cadena sigue.
+    let mut has_error = false;
+    while let Some(raw) = client.take_message() {
+        if let Ok(decoded) = wire::decode_request(raw)
+            && decoded.msg_type == MSG_TYPE_ERROR
+        {
+            has_error = true;
+        }
+    }
+    if follow_up_play && !has_error {
         let play_payload = pb::PlaybackActionPayload {
             action: ACTION_PLAY.into(),
             track_id: frame
@@ -2052,9 +2062,19 @@ async fn broadcast_bc_state(server: &Arc<Server>, client: &Arc<Client>) {
         playback: playback_wire(&inner, now),
         server_ms: now,
     };
+    // Ronda 13: el frame `queue` viaja junto al `state`. Un `queueAdd`/
+    // `queueRemove` de un invitado BitChord solo actualizaba al emisor en
+    // el acto — el anfitrión BitChord veía la cola en el heartbeat de 5 s
+    // (hallazgo de la matrix E2E BC↔BC).
+    let queue = QueueFrame {
+        kind: "queue",
+        queue: queue_wire(&inner),
+        server_ms: now,
+    };
     drop(inner);
     for member in &members {
         enqueue_json(member, &state);
+        enqueue_json(member, &queue);
     }
 }
 

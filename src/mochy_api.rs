@@ -1689,6 +1689,12 @@ pub(crate) fn broadcast_mochy_suggestions_from(server: &Server, room: &Arc<Room>
 
 /// Difunde el frame `state` l2g (rev/position/playing) a los sockets Mochy.
 pub(crate) fn broadcast_mochy_state(server: &Arc<Server>, room: &Arc<Room>) {
+    broadcast_mochy_state_from(server.as_ref(), room);
+}
+
+/// Variante por referencia plana para llamadores con `&Server` (rutas del
+/// núcleo como el notify de playback a invitados Mochy).
+pub(crate) fn broadcast_mochy_state_from(server: &Server, room: &Arc<Room>) {
     let sockets: Vec<Arc<Client>> = {
         let inner = room.inner.read();
         inner
