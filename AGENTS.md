@@ -250,13 +250,14 @@ limpieza de documentación.
     funcionamiento.
 12. **Cableado de Mochy** — la tarjeta permanece centrada abajo, botón a la
     derecha; su borde superior sigue en SVG `(200,290)` y su posición no se
-    toca. El puerto flota en `(200,272)` con radio `3`, separado de la tarjeta
-    pero apuntando a ella, como Metro/BitChord. Dos cables verticales, ida en
-    `x=196` y regreso en `x=204`, suben desde el puerto hasta `y=172`; un solo
-    punto rosa recorre las dos ramas y vuelve al puerto. Los enlaces laterales
-    del ciclo quedan ocultos bajo la sala y el puerto. Duración `3.88s` iguala
-    la velocidad lineal de Metro (`2.5s`, 139.14 unidades): 216/3.88 ≈ 55.67
-    unidades/s.
+    toca. El puerto flota en `(196,272)` con radio `3`, unido solo al cable de
+    ida, en el lado izquierdo, separado de la tarjeta y apuntando a ella, como
+    Metro/BitChord. Dos cables verticales separados suben hasta `y=172`: ida en
+    `x=196` desde el puerto y regreso en `x=204`, cuyo extremo inferior queda
+    libre junto al puerto. El punto rosa sale del puerto, sube por la ida, cruza
+    oculto bajo la sala y baja por el regreso; al completar el ciclo reaparece
+    en el puerto. Duración `3.737s` iguala la velocidad lineal de Metro (`2.5s`,
+    139.14 unidades): 208/3.737 ≈ 55.66 unidades/s.
 
 ### Notas de campo que conviene recordar
 
