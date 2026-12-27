@@ -154,6 +154,31 @@
               <li><span class="step-no">04</span><div><strong data-i18n="render.step4.title">Revisa y crea el servicio</strong><p data-i18n="render.step4.body">Confirma lo que Render te propone y pulsa para crear el servicio. Si quieres conservar tu sala entre actualizaciones, activa un disco persistente; los detalles están en el repositorio.</p></div></li>
               <li><span class="step-no">05</span><div><strong data-i18n="render.step5.title">Espera a que esté lista y copia tu dirección</strong><p data-i18n="render.step5.body">Render te mostrará el avance. Cuando termine, copia la dirección que aparece y úsala en tus apps.</p></div></li>
             </ol>
+            <div class="deploy-console" id="deploy-console" aria-label="Vista ilustrativa del despliegue de Zynchro en Render" data-i18n-aria="render.terminal.aria">
+              <div class="console-head">
+                <span class="console-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                <span class="console-title">ZYNCHRO · WEB SERVICE</span>
+                <span class="console-live"><i></i><span data-i18n="render.terminal.live">EN VIVO</span></span>
+              </div>
+              <div class="console-body">
+                <div class="console-log" data-terminal-line data-gap="0"><time aria-hidden="true">03:41:02</time><span class="console-mark" aria-hidden="true">==&gt;</span><span data-i18n="render.terminal.1">Clonando el proyecto desde GitHub…</span></div>
+                <div class="console-log" data-terminal-line data-gap="420"><time aria-hidden="true">03:41:04</time><span class="console-mark" aria-hidden="true">==&gt;</span><span data-i18n="render.terminal.2">Revisando el último cambio de main</span></div>
+                <div class="console-log" data-terminal-line data-gap="460"><time aria-hidden="true">03:41:05</time><span class="console-mark" aria-hidden="true">==&gt;</span><span data-i18n="render.terminal.3">Usando Docker</span></div>
+                <div class="console-log" data-terminal-line data-gap="600"><time aria-hidden="true">03:41:06</time><span class="console-mark" aria-hidden="true">==&gt;</span><span data-i18n="render.terminal.4">Construyendo la imagen del servidor…</span></div>
+                <div class="console-log" data-terminal-line data-gap="850"><time aria-hidden="true">03:41:08</time><span class="console-mark" aria-hidden="true">==&gt;</span><span data-i18n="render.terminal.5">Imagen lista; preparando el servicio</span></div>
+                <div class="console-log" data-terminal-line data-gap="1050"><time aria-hidden="true">03:41:12</time><span class="console-mark" aria-hidden="true">==&gt;</span><span data-i18n="render.terminal.6">Iniciando el servicio…</span></div>
+                <div class="console-log" data-terminal-line data-gap="550"><time aria-hidden="true">03:41:14</time><span class="console-mark" aria-hidden="true">==&gt;</span><span data-i18n="render.terminal.7">Comprobando que responda…</span></div>
+                <div class="console-log is-success" data-terminal-line data-gap="500"><time aria-hidden="true">03:41:15</time><span class="console-mark" aria-hidden="true">==&gt;</span><span data-i18n="render.terminal.8">Tu servicio está en vivo 🎉</span></div>
+                <div class="console-url">
+                  <span class="console-url-label" data-i18n="render.terminal.urlLabel">DISPONIBLE EN</span>
+                  <code>https://zynchro.onrender.com</code>
+                </div>
+              </div>
+              <div class="console-foot">
+                <small class="console-caption" data-i18n="render.terminal.caption">Vista ilustrativa · así se ve un despliegue correcto en Render</small>
+                <button type="button" class="console-replay" aria-label="Reproducir de nuevo" data-i18n-aria="render.terminal.replay"><span data-i18n="render.terminal.replay">Reproducir de nuevo</span><span aria-hidden="true">↻</span></button>
+              </div>
+            </div>
             <a class="button button-primary quickstart-cta" href="https://dashboard.render.com/" target="_blank" rel="noreferrer"><span data-i18n="render.open">Abrir Render</span> <span aria-hidden="true">↗</span></a>
             <p class="quickstart-footnote" data-i18n="render.final">Copia la dirección de tu sala. En Metrolist, pégala empezando por wss://; en BitChord y Mochy, tal como te la dio Render.</p>
           </div>
@@ -168,9 +193,9 @@
       <section class="client-setup" id="clientes">
         <div class="section-label"><span>03</span> <span data-i18n="clients.label">CONECTA TUS APPS</span></div>
         <div class="client-grid">
-          <div><span class="client-name">METROLIST</span><p data-i18n="clients.metro">Abre Metrolist y pega ahí la dirección de tu servidor. Debe empezar por wss://, como se muestra abajo.</p><code>wss://tu-servidor.example</code></div>
-          <div><span class="client-name">BITCHORD</span><p data-i18n="clients.bit">Abre BitChord y pega la dirección de tu servidor tal como te la dio Render. Debe empezar por https://; la app hace el resto.</p><code>https://tu-servidor.example</code></div>
-          <div><span class="client-name">MOCHY</span><p data-i18n="clients.mochy">En Mochy, entra en Ajustes → Together y pega la misma dirección. Puedes escribirla con o sin https://. Las portadas de las salas deben empezar por https://.</p><code>https://tu-servidor.example</code></div>
+          <div><span class="client-name">METROLIST</span><p data-i18n="clients.metro">Abre Metrolist y pega ahí la dirección de tu servidor. Debe empezar por wss://, como se muestra abajo.</p><code>wss://zynchro.onrender.com</code></div>
+          <div><span class="client-name">BITCHORD</span><p data-i18n="clients.bit">Abre BitChord y pega la dirección de tu servidor tal como te la dio Render. Debe empezar por https://; la app hace el resto.</p><code>https://zynchro.onrender.com</code></div>
+          <div><span class="client-name">MOCHY</span><p data-i18n="clients.mochy">En Mochy, entra en Ajustes → Together y pega la misma dirección. Puedes escribirla con o sin https://. Las portadas de las salas deben empezar por https://.</p><code>https://zynchro.onrender.com</code></div>
         </div>
         <p class="beta"><span></span><span data-i18n="clients.beta">En beta · ya probado en dispositivos reales</span></p>
         <aside class="render-note" role="note" aria-labelledby="render-note-title"><span class="render-note-icon" aria-hidden="true">!</span><div><strong id="render-note-title" data-i18n="clients.rendernote.title">NOTA · RENDER GRATIS</strong><p data-i18n="clients.rendernote.body">Si usas Render gratis, la primera vez que entres puede tardar hasta un minuto en abrir; no está roto. Tras 15 minutos sin uso se pone en pausa y vuelve a arrancar cuando lo necesites. Con un plan de pago, esto no pasa.</p></div></aside>

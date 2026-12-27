@@ -37,6 +37,78 @@ window.addEventListener('zynchro:languagechange', () => {
   if (copyStatus) copyStatus.textContent = '';
 });
 
+const deployConsole = document.querySelector('#deploy-console');
+const terminalLines = deployConsole ? [...deployConsole.querySelectorAll('[data-terminal-line]')] : [];
+const terminalUrl = deployConsole?.querySelector('.console-url');
+const terminalReplay = deployConsole?.querySelector('.console-replay');
+const terminalReducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+let terminalTimers = [];
+let terminalPlayed = false;
+
+function clearTerminalTimers() {
+  terminalTimers.forEach((timer) => window.clearTimeout(timer));
+  terminalTimers = [];
+}
+
+function formatTerminalTime(start, elapsed) {
+  return new Date(start.getTime() + elapsed).toTimeString().slice(0, 8);
+}
+
+function playTerminal() {
+  if (!deployConsole) return;
+  clearTerminalTimers();
+  if (terminalReducedMotion) {
+    terminalLines.forEach((line) => line.classList.add('is-visible'));
+    terminalUrl?.classList.add('is-visible');
+    return;
+  }
+
+  deployConsole.classList.add('is-running');
+  deployConsole.classList.remove('is-complete');
+  terminalLines.forEach((line) => line.classList.remove('is-visible'));
+  terminalUrl?.classList.remove('is-visible');
+  if (terminalReplay) terminalReplay.disabled = true;
+
+  const start = new Date();
+  const firstGap = 120;
+  let elapsed = firstGap;
+
+  terminalLines.forEach((line, index) => {
+    if (index > 0) elapsed += Number(line.dataset.gap) || 450;
+    const offset = elapsed;
+    terminalTimers.push(window.setTimeout(() => {
+      const time = line.querySelector('time');
+      if (time) time.textContent = formatTerminalTime(start, offset);
+      line.classList.add('is-visible');
+    }, offset));
+  });
+
+  terminalTimers.push(window.setTimeout(() => {
+    terminalUrl?.classList.add('is-visible');
+    deployConsole.classList.remove('is-running');
+    deployConsole.classList.add('is-complete');
+    if (terminalReplay) terminalReplay.disabled = false;
+  }, elapsed + 550));
+}
+
+if (deployConsole && !terminalReducedMotion) {
+  deployConsole.classList.add('is-armed');
+  terminalReplay?.addEventListener('click', playTerminal);
+
+  if ('IntersectionObserver' in window) {
+    const terminalObserver = new IntersectionObserver((entries, observer) => {
+      if (!entries.some((entry) => entry.isIntersecting) || terminalPlayed) return;
+      terminalPlayed = true;
+      observer.disconnect();
+      playTerminal();
+    }, { threshold: 0.3 });
+    terminalObserver.observe(deployConsole);
+  } else {
+    terminalPlayed = true;
+    playTerminal();
+  }
+}
+
 const quickMenu = document.querySelector('#quick-menu');
 const quickMenuTrigger = document.querySelector('#quick-menu-trigger');
 const quickMenuClose = document.querySelector('.quick-menu-close');
