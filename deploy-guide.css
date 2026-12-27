@@ -253,3 +253,41 @@ footer .page-credit{margin-left:auto}
 @media(max-width:760px){.node-left.client-link,.node-right.client-link{top:12%;bottom:auto}.node-left.client-link{left:0}.node-right.client-link{right:0}.node-mochy.client-link{left:50%;right:auto;bottom:2%;transform:translateX(-50%)}.node-mochy.client-link:hover{transform:translate(-50%,-3px)}.client-link{min-height:82px}.node-protocol{font-size:6px}.client-grid{grid-template-columns:1fr;gap:8px}.base-flow{grid-template-columns:1fr;gap:8px}.base-source{min-height:74px}.flow-join{height:25px}.flow-join span{display:none}.flow-join i{right:calc(50% - 5px);bottom:-8px}.merge-arrow{margin:-8px 0}}
 @media(prefers-reduced-motion:reduce){.client-link,.node-arrow{transition:none}.signal-dot{filter:none}}
 @media(max-width:760px){.render-note{grid-template-columns:24px 1fr;gap:9px;padding:11px 12px}.render-note-icon{width:22px;height:22px;font-size:11px}.render-note p{font-size:10px}}
+
+/* Ronda 17: hero compacto, ondas blancas bajo las tarjetas y sala más pequeña */
+.protocol-art{isolation:isolate}
+.art-probes{position:absolute;inset:0;z-index:2;display:grid;place-items:center;pointer-events:none}
+.probe{position:absolute;inset:0;margin:auto;width:min(88%,420px);aspect-ratio:1;border:1.5px solid #fff;border-radius:50%;box-shadow:0 0 18px #ffffff4d,inset 0 0 18px #ffffff1f;opacity:0;animation:probe-wave 2.5s linear infinite;will-change:transform,opacity}
+.probe:first-child{animation-delay:1.25s}
+.probe:nth-child(2){animation-delay:1.4s}
+.probe:nth-child(3){animation-delay:1.55s}
+@keyframes probe-wave{0%{transform:scale(.2);opacity:0}10%{opacity:.6}50%{opacity:.28}76%,100%{transform:scale(1.05);opacity:0}}
+.room{z-index:3;width:92px;height:92px;box-shadow:0 0 34px #c6f05a1f}
+.room strong{font-size:13px}
+.room small{font-size:7px;margin-top:2px}
+.room-dot{width:4px;height:4px;margin-bottom:5px}
+.client-link{z-index:4;display:flex;flex-direction:row;align-items:stretch;gap:3px;width:auto;min-height:0;padding:0;border:0;background:transparent;transition:transform .18s}
+.client-link:hover{transform:translateY(-3px);border-color:transparent;background:transparent}
+.client-card{display:flex;align-items:center;gap:6px;min-width:0;min-height:40px;padding:7px 9px 7px 8px;border:1px solid #515448;border-radius:16px 5px 5px 16px;background:#171914;color:#eee;letter-spacing:0;text-decoration:none;transition:border-color .18s,background .18s}
+.client-card:hover,.client-card:focus-visible{border-color:var(--acid);background:#20231b}
+.client-card:focus-visible{outline:2px solid var(--acid);outline-offset:2px}
+.client-link .node-symbol{width:24px;height:24px;flex:0 0 24px;font-size:12px;border-radius:8px}
+.client-link .node-m{font-size:9px}
+.client-link .node-name{font-size:8.5px}
+.client-link .node-arrow{font-size:10px}
+.release-trigger{width:31px;height:auto;min-height:40px;flex:0 0 31px;border-radius:5px 16px 16px 5px;transform:none}
+.release-trigger:hover,.release-trigger[aria-expanded="true"]{transform:none;border-color:var(--acid);background:#29301d}
+.release-trigger svg{width:15px;height:15px}
+@media(max-width:760px){
+  .room{width:82px;height:82px;box-shadow:0 0 28px #c6f05a1a}
+  .room strong{font-size:12px}
+  .room small{font-size:6.5px;margin-top:2px}
+  .room-dot{width:4px;height:4px;margin-bottom:4px}
+  .client-card{min-height:42px;padding:7px 8px 7px 7px;gap:5px;border-radius:13px 4px 4px 13px}
+  .client-link .node-symbol{width:22px;height:22px;flex-basis:22px;font-size:11px;border-radius:7px}
+  .client-link .node-m{font-size:8.5px}
+  .client-link .node-name{font-size:8px}
+  .release-trigger{width:29px;flex-basis:29px;min-height:42px;border-radius:4px 13px 13px 4px}
+  .release-trigger svg{width:14px;height:14px}
+}
+@media(prefers-reduced-motion:reduce){.probe{animation:none;opacity:0}.signal-dot{display:none}.client-link:hover{transform:none}.node-mochy.client-link:hover{transform:translateX(-50%)}.client-card,.release-trigger,.node-arrow{transition:none}}
