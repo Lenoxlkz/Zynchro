@@ -157,7 +157,7 @@ detalle técnico de cómo funciona el servidor.)
   de sesión del núcleo; persisten en `redb` y valen para reconnect y
   rejoin (BitChord/Mochy vía `memberId`).
 
-## Inventario de pruebas (199 en verde)
+## Inventario de pruebas (200 en verde)
 
 `cargo test --all` — CI ejecuta además `fmt --check`, `clippy -D warnings`,
 la suite completa y un smoke de Docker (`/healthz` con `PORT` inyectado)
@@ -171,7 +171,7 @@ en cada push.
 | `parity_lifecycle_sync` | 29 | reconexiones, failover, limpieza, formatos de código |
 | `server_smoke` | 30 | flujos Metrolist end-to-end, aliases de handshake `/`, `/ws/` |
 | `bridge_integration` | 12 | REST BitChord, auth, sala compartida bidireccional, alias 6↔8, sugerencias cross-protocol |
-| `mochy_integration` | 7 | l2g v1 completo: health/crear/hello/sugerencias/barrera/relay next/resume |
+| `mochy_integration` | 8 | l2g v1 completo: health/crear/hello/sugerencias/barrera/relay next/resume |
 | `bitchord_native_controls` | 7 | controles nativos BitChord + bloqueo host-only |
 | unitarias en crate | 45 | códigos, wire, modelos |
 | `docker` (job CI) | — | construye la imagen y comprueba `/healthz` con `PORT` inyectado |
@@ -248,6 +248,30 @@ limpieza de documentación.
     source of metroserver (fork)…» desaparecieron: el origen quedó
     descrito como ejemplo de arquitectura, no como base de
     funcionamiento.
+13. **Sugerencias y membresía entre protocolos (ronda 12)** — tres fixes de
+    campo reportados juntos: (a) `approve_suggestion` devolvía
+    `duplicate_track` y dejaba la sugerencia viva → el banner del anfitrión
+    reproponía lo ya aprobado para siempre (el usuario veía «acepta la
+    sugerencia» con el auto-approve activo y la consola repetía el error):
+    ahora la aprobación de una pista ya sonando/en cola es idempotente — se
+    limpia el registro y se notifica al autor como aprobada; la
+    re-sugerencia de una pista ya en cola también notifica en vez de
+    devolver error de servidor (el INVITADO ve «ya está añadida»); (b) el
+    broadcast de membresía del núcleo (`user_joined/left/reconnected/
+    host_changed`) solo se traducía a BitChord: los sockets Mochy nunca
+    recibían `members` cuando entraba/salía alguien de otro protocolo y la
+    sala Mochy mostraba al anfitrión solitario — ahora `broadcast_with`
+    también dispara `broadcast_mochy_members` y saltea el framing protobuf
+    para sockets BitChord y Mochy (las tramas binarias encoladas ocupaban
+    la cola de salida a sabiendas de que el runner las descartaría); (c)
+    con anfitrión Mochy, un cambio de pista solo llegaba a BitChord por el
+    heartbeat de 5 s — `mochy_host_control` ahora emite `state`+`queue`
+    al BitChord en el acto tras cada control (la causa del «se me pega»:
+    el invitado BitChord seguía en la pista vieja mientras el `setTrack`
+    del anfitrión ya avanzaba). NOTA: el fix (b) es también la raíz del
+    «anfitrión solo» de Mochy: su cliente decide la barrera de arranque
+    con `listening > 1` — al no ver invitados, no pausaba ni esperaba
+    `ready` y BitChord recibía CHANGE_TRACK+PLAY sin barrera.
 12. **Cableado de Mochy** — la tarjeta permanece centrada abajo, botón a la
     derecha; su borde superior sigue en SVG `(200,290)` y su posición no se
     toca. El puerto flota en `(196,272)` con radio `3`, unido solo al cable de

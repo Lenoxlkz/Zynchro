@@ -647,18 +647,56 @@ impl Server {
                 .suggestions
                 .values()
                 .filter(|s| s.from_user_id == id)
+                .cloned()
                 .collect();
             if let Some(existing) = mine
                 .iter()
                 .find(|s| s.track.as_ref().is_some_and(|t| t.id() == track.id()))
             {
                 if !client.has_feature(FeatureFlags::SUGGESTION_ACK) {
+                    // Sin ACK no hay ID que confirmar: si la pista ya está en
+                    // la cola (aprobada antes), se informa al autor como
+                    // aprobada en lugar de devolver un error de servidor
+                    // (ronda 12: «Track is already playing or queued»).
+                    let already_queued = inner
+                        .state
+                        .current_track()
+                        .is_some_and(|t| t.id() == track.id())
+                        || inner.state.queue().iter().any(|t| t.id() == track.id());
+                    if already_queued {
+                        self.deliver_notice(
+                            &room,
+                            &id,
+                            PendingNotice::Approved {
+                                suggestion_id: existing.id.clone(),
+                                track: existing.track.clone(),
+                            },
+                        );
+                        return Ok(());
+                    }
                     return Err(error(
                         "duplicate_suggestion",
                         "You already suggested this track",
                     ));
                 }
-                ((**existing).clone(), None, true)
+                // Con ACK: si la pista ya está en la cola, el host recibe la
+                // aprobación pendiente como ya resuelta — se elimina la
+                // sugerencia en lugar de dejar el banner vivo para siempre.
+                let already_queued = inner
+                    .state
+                    .current_track()
+                    .is_some_and(|t| t.id() == track.id())
+                    || inner.state.queue().iter().any(|t| t.id() == track.id());
+                if already_queued {
+                    inner.suggestions.remove(&existing.id);
+                    self.mark_dirty(&room);
+                    let notice = PendingNotice::Approved {
+                        suggestion_id: existing.id.clone(),
+                        track: existing.track.clone(),
+                    };
+                    self.deliver_notice(&room, &id, notice);
+                }
+                (existing.clone(), None, true)
             } else {
                 if inner.suggestions.len() >= MAX_PENDING_SUGGESTIONS {
                     return Err(error("suggestions_full", "Too many pending suggestions"));
@@ -717,7 +755,7 @@ impl Server {
             .room()
             .ok_or_else(|| error("not_in_room", "You are not in a room"))?;
         let _gate = room.sync_gate.lock().await;
-        let (suggestion, payload, clients) = {
+        let (suggestion, payload, clients, already) = {
             let mut inner = room.inner.write();
             if !inner.is_host(client) {
                 return Err(error("not_host", "Only the host can approve suggestions"));
@@ -727,40 +765,46 @@ impl Server {
                 .get(&p.suggestion_id)
                 .cloned()
                 .ok_or_else(|| error("suggestion_not_found", "Suggestion not found"))?;
-            if let Some(track) = &suggestion.track {
+            let already = if let Some(track) = &suggestion.track {
                 if inner.state.queue().len() >= MAX_QUEUE_SIZE {
                     return Err(error("queue_full", "Queue is full"));
                 }
-                if inner
+                // Pista ya sonando o en cola: se toma como aprobada (el host
+                // la aprobó antes, o la pista llegó por otro protocolo). El
+                // registro se limpia y se notifica al autor como aprobada:
+                // devolver `duplicate_track` dejaba la sugerencia viva y el
+                // banner del host la reproponía para siempre (ronda 12).
+                let already = inner
                     .state
                     .current_track()
                     .is_some_and(|t| t.id() == track.id())
-                    || inner.state.queue().iter().any(|t| t.id() == track.id())
-                {
-                    return Err(error(
-                        "duplicate_track",
-                        "Track is already playing or queued",
-                    ));
+                    || inner.state.queue().iter().any(|t| t.id() == track.id());
+                if !already {
+                    let mut info = track.to_info();
+                    info.suggested_by = suggestion.from_username.clone();
+                    let track = TrackRecord::from_persisted(info);
+                    if inner
+                        .state
+                        .queue()
+                        .wire_size()
+                        .saturating_add(track.wire_cost())
+                        > MAX_QUEUE_BYTES
+                    {
+                        return Err(error("queue_too_large", "Queue is too large"));
+                    }
+                    let mut queue = inner.state.queue().tracks().to_vec();
+                    queue.insert(0, track.clone());
+                    inner.state.set_queue(QueueRecord::new(queue));
+                    suggestion.track = Some(track);
                 }
-                let mut info = track.to_info();
-                info.suggested_by = suggestion.from_username.clone();
-                let track = TrackRecord::from_persisted(info);
-                if inner
-                    .state
-                    .queue()
-                    .wire_size()
-                    .saturating_add(track.wire_cost())
-                    > MAX_QUEUE_BYTES
-                {
-                    return Err(error("queue_too_large", "Queue is too large"));
-                }
-                let mut queue = inner.state.queue().tracks().to_vec();
-                queue.insert(0, track.clone());
-                inner.state.set_queue(QueueRecord::new(queue));
-                suggestion.track = Some(track);
-            }
+                already
+            } else {
+                false
+            };
             inner.suggestions.remove(&p.suggestion_id);
-            inner.state.revision = inner.state.revision.wrapping_add(1);
+            if !already {
+                inner.state.revision = inner.state.revision.wrapping_add(1);
+            }
             let payload = PlaybackAction {
                 action: ACTION_QUEUE_ADD.into(),
                 track_info: suggestion.track.clone(),
@@ -771,15 +815,21 @@ impl Server {
                 ..PlaybackAction::default()
             };
             self.mark_dirty(&room);
-            (suggestion, payload, inner.clients())
+            (suggestion, payload, inner.clients(), already)
         };
-        broadcast_playback(&clients, &payload);
-        // Los sockets BitChord de la sala no reciben el broadcast Protobuf
-        // (`enqueue_json` los excluye del framing del núcleo): se les emite
-        // un frame `state`+`queue` fresco para que un anfitrión BitChord que
-        // aprobó una sugerencia desde Metrolist (u otro protocolo) vea la
-        // cola actualizarse al instante en vez de esperar al heartbeat de 5 s.
-        crate::bitchord_api::notify_bc_state_and_queue(&room, self.now_ms()).await;
+        if !already {
+            broadcast_playback(&clients, &payload);
+            // Los sockets BitChord de la sala no reciben el broadcast Protobuf
+            // (`enqueue_json` los excluye del framing del núcleo): se les emite
+            // un frame `state`+`queue` fresco para que un anfitrión BitChord que
+            // aprobó una sugerencia desde Metrolist (u otro protocolo) vea la
+            // cola actualizarse al instante en vez de esperar al heartbeat de 5 s.
+            crate::bitchord_api::notify_bc_state_and_queue(&room, self.now_ms()).await;
+        } else {
+            // Rama idempotente: solo los sockets Mochy pueden tener una vista
+            // propia de sugerencias pendientes — se refresca su lista.
+            crate::mochy_api::broadcast_mochy_suggestions_from(self, &room);
+        }
         self.deliver_notice(
             &room,
             &suggestion.from_user_id,

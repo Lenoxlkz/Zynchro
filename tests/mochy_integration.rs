@@ -1024,3 +1024,84 @@ async fn l2g_solo_host_starts_without_barrier_wait() {
     host_socket.close(None).await.unwrap();
     running.stop().await;
 }
+
+// ---------------------------------------------------------------------------
+// Ronda 12: el frame `members` debe llegar a los sockets Mochy cuando un
+// invitado de OTRO protocolo (Metrolist) entra a la sala — antes solo
+// BitChord recibía la traducción y Mochy mostraba al anfitrión solitario.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn metro_join_reaches_mochy_members_frame() {
+    let running = Running::start().await;
+    let create_body = r#"{"size": 4, "roomBased": false, "name": "Roo"}"#;
+    let (status, body) = running
+        .request(
+            "POST",
+            "/l2g/rooms",
+            "Content-Type: application/json\r\n",
+            Some(create_body),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let alias = created["code"].as_str().unwrap().to_string();
+    let host_key = created["hostKey"].as_str().unwrap().to_string();
+    let mut host_socket = mochy_socket(&running, &alias).await;
+    host_socket
+        .send(Message::Text(
+            serde_json::json!({
+                "t": "hello",
+                "v": 1,
+                "hostKey": host_key,
+                "name": "Roo",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let _welcome = mochy_text_of(&mut host_socket, "welcome").await;
+
+    // Invitado Metrolist entra por el WS protobuf del núcleo con «00».
+    let mut metro = metro_socket(&running).await;
+    metro
+        .send(Message::Binary(wire::encode_envelope(
+            MSG_TYPE_JOIN_ROOM,
+            pb::JoinRoomPayload {
+                room_code: format!("{alias}00"),
+                username: "MetroGuest".into(),
+            }
+            .encode_to_vec(),
+            0,
+            false,
+        )))
+        .await
+        .unwrap();
+    // Anfitrión Mochy: auto-aprobación del lado servidor + frame members.
+    // El primer `members` (post-hello) no trae al invitado: se leen frames
+    // hasta el que lo incluye (el USER_JOINED del núcleo ya dispara el
+    // broadcast a los sockets Mochy).
+    let mut members = serde_json::Value::Null;
+    for _ in 0..20 {
+        members = mochy_text_of(&mut host_socket, "members").await;
+        let has = members["members"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|m| m["name"] == "MetroGuest"));
+        if has {
+            break;
+        }
+    }
+    let names: Vec<&str> = members["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["name"].as_str())
+        .collect();
+    assert!(
+        names.contains(&"MetroGuest"),
+        "el invitado Metrolist debe aparecer en el members de Mochy: {names:?}"
+    );
+    host_socket.close(None).await.unwrap();
+    metro.close(None).await.unwrap();
+    running.stop().await;
+}

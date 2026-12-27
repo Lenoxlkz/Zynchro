@@ -474,19 +474,29 @@ where
 }
 
 pub fn broadcast_with(clients: &[Arc<Client>], kind: &str, encode: impl Fn(&Client) -> Bytes) {
-    // Mensajes del núcleo con homólogo JSON en BitChord: se entregan como
-    // frames `members`/`bye` a los sockets BitChord de la misma lista.
+    // Mensajes del núcleo con homólogo JSON en BitChord o Mochy: se entregan
+    // como frames `members` a los sockets de esos adaptadores. BitChord lo
+    // hace translate_membership_broadcast; Mochy tiene su broadcast propio
+    // (ronda 12: antes solo BitChord recibía la lista — con un invitado de
+    // otro protocolo, la sala seguía mostrando al anfitrión solitario).
     if kind == crate::config::MSG_TYPE_USER_JOINED
         || kind == crate::config::MSG_TYPE_USER_LEFT
         || kind == crate::config::MSG_TYPE_USER_DISCONNECTED
+        || kind == crate::config::MSG_TYPE_USER_RECONNECTED
+        || kind == crate::config::MSG_TYPE_HOST_CHANGED
     {
         crate::bitchord_api::translate_membership_broadcast(clients, kind);
+        if let Some(room) = clients.iter().find_map(|c| c.room()) {
+            crate::mochy_api::broadcast_mochy_members_from_server_time(&room);
+        }
     }
     let mut variants: Vec<(bool, UaTier, &str, Bytes)> = Vec::new();
     for client in clients {
-        // Los sockets BitChord reciben frames JSON del adaptador, no tramas
-        // Protobuf del núcleo.
-        if client.is_bitchord() {
+        // Los sockets BitChord y Mochy reciben frames JSON de su adaptador,
+        // no tramas Protobuf del núcleo (el runner de cada protocolo solo
+        // escribe texto 0x81; una trama binaria encolada se descarta y solo
+        // ocupaba la cola de salida).
+        if client.is_bitchord() || client.is_mochy() {
             continue;
         }
         let title = if matches!(client.tier, UaTier::Advert | UaTier::Rickroll) {

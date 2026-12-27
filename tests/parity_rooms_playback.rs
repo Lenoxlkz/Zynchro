@@ -1968,6 +1968,9 @@ async fn sparse_nil_suggestion_approval_and_normal_approval_errors_preserve_pend
         },
     );
     room.inner.write().state.set_queue(records(&["a"]));
+    // Ronda 12: aprobar una sugerencia cuya pista ya está en cola es
+    // idempotente — se limpia el registro y se notifica al autor como
+    // aprobada (antes: error `duplicate_track` y banner eterno).
     send(
         &s,
         &host,
@@ -1977,35 +1980,37 @@ async fn sparse_nil_suggestion_approval_and_normal_approval_errors_preserve_pend
         },
     )
     .await;
-    error(
-        &host,
-        "duplicate_track",
-        "Track is already playing or queued",
-    );
-    assert!(room.inner.read().suggestions.contains_key("duplicate"));
+    let approved: pb::SuggestionApprovedPayload = typed(&guest, "suggestion_approved");
+    assert_eq!(approved.suggestion_id, "duplicate");
+    assert!(!room.inner.read().suggestions.contains_key("duplicate"));
+    // La cola al tope de bytes: una sugerencia NUEVA (pista no en cola)
+    // sigue encontrando el error real `queue_too_large`.
     room.inner.write().state.set_queue(QueueRecord::new(
         budget_queue(MAX_QUEUE_BYTES)
             .into_iter()
             .map(|t| TrackRecord::new(t.into()).unwrap())
             .collect(),
     ));
-    room.inner
-        .write()
-        .suggestions
-        .get_mut("duplicate")
-        .unwrap()
-        .track = Some(TrackRecord::new(track("new").into()).unwrap());
+    room.inner.write().suggestions.insert(
+        "fresh".into(),
+        Suggestion {
+            id: "fresh".into(),
+            from_user_id: "guest".into(),
+            from_username: "Guest".into(),
+            track: Some(TrackRecord::new(track("new").into()).unwrap()),
+        },
+    );
     send(
         &s,
         &host,
         "approve_suggestion",
         pb::ApproveSuggestionPayload {
-            suggestion_id: "duplicate".into(),
+            suggestion_id: "fresh".into(),
         },
     )
     .await;
     error(&host, "queue_too_large", "Queue is too large");
-    assert!(room.inner.read().suggestions.contains_key("duplicate"));
+    assert!(room.inner.read().suggestions.contains_key("fresh"));
 }
 
 #[tokio::test]

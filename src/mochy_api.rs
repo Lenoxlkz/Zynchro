@@ -1422,6 +1422,12 @@ async fn mochy_host_control(
     // El estado resultante se refleja en el broadcast del núcleo; los
     // sockets Mochy reciben el frame `state` l2g con el rev nuevo.
     broadcast_mochy_state(server, &room);
+    // Los sockets BitChord de la sala tampoco reciben el broadcast Protobuf
+    // del núcleo: se les emite un frame `state`+`queue` fresco en el acto
+    // (antes solo llegaba el heartbeat de 5 s: un invitado BitChord seguía
+    // oyendo la pista vieja hasta 5 s tras cada cambio, y con `setTrack`
+    // rebotaba el playhead — ronda 12).
+    crate::bitchord_api::notify_bc_state_and_queue(&room, server.now_ms()).await;
     // Barrera l2g de arranque: la app espera `load` (invitados cargan y
     // responden `ready`) y después `start` con el instante común — sin
     // `start` nadie hace autoplay, solo el host tocando solo.
@@ -1567,6 +1573,17 @@ async fn mochy_start_barrier(server: &Arc<Server>, room: &Arc<Room>, fresh_load:
 
 /// Difunde el frame `members` a los sockets Mochy de la sala.
 pub(crate) fn broadcast_mochy_members(server: &Arc<Server>, room: &Arc<Room>) {
+    broadcast_mochy_members_at(room, server.now_ms());
+}
+
+/// Igual que [broadcast_mochy_members] sin `Arc<Server>` a mano (rutas del
+/// núcleo como el broadcast de membresía). El `server_ms` del frame usa el
+/// reloj de pared — solo etiqueta el frame, no alimenta cálculo de posición.
+pub(crate) fn broadcast_mochy_members_from_server_time(room: &Arc<Room>) {
+    broadcast_mochy_members_at(room, crate::server::wall_ms());
+}
+
+fn broadcast_mochy_members_at(room: &Arc<Room>, server_ms: i64) {
     let sockets: Vec<Arc<Client>> = {
         let inner = room.inner.read();
         inner
@@ -1620,7 +1637,7 @@ pub(crate) fn broadcast_mochy_members(server: &Arc<Server>, room: &Arc<Room>) {
         "t": "members",
         "members": members,
         "seats": seats,
-        "server_ms": server.now_ms(),
+        "server_ms": server_ms,
     });
     for socket in sockets {
         mochy_enqueue_json(&socket, &frame);
@@ -1629,6 +1646,12 @@ pub(crate) fn broadcast_mochy_members(server: &Arc<Server>, room: &Arc<Room>) {
 
 /// Difunde el frame `suggestions` (lista completa) a los sockets Mochy.
 pub(crate) fn broadcast_mochy_suggestions(server: &Arc<Server>, room: &Arc<Room>) {
+    broadcast_mochy_suggestions_from(server.as_ref(), room);
+}
+
+/// Variante por referencia plana para llamadores con `&Server` (rutas del
+/// núcleo como la aprobación idempotente de sugerencias).
+pub(crate) fn broadcast_mochy_suggestions_from(server: &Server, room: &Arc<Room>) {
     let sockets: Vec<Arc<Client>> = {
         let inner = room.inner.read();
         inner
