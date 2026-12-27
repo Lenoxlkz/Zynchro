@@ -157,7 +157,7 @@ detalle técnico de cómo funciona el servidor.)
   de sesión del núcleo; persisten en `redb` y valen para reconnect y
   rejoin (BitChord/Mochy vía `memberId`).
 
-## Inventario de pruebas (211 en verde)
+## Inventario de pruebas (232 en verde)
 
 `cargo test --all` — CI ejecuta además `fmt --check`, `clippy -D warnings`,
 la suite completa y un smoke de Docker (`/healthz` con `PORT` inyectado)
@@ -172,7 +172,8 @@ en cada push.
 | `server_smoke` | 30 | flujos Metrolist end-to-end, aliases de handshake `/`, `/ws/` |
 | `bridge_integration` | 12 | REST BitChord, auth, sala compartida bidireccional, alias 6↔8, sugerencias cross-protocol |
 | `mochy_integration` | 8 |
-| `e2e_matrix` | 11 | l2g v1 completo: health/crear/hello/sugerencias/barrera/relay next/resume |
+| `e2e_matrix` | 11 |
+| `adversarial` | 21 | l2g v1 completo: health/crear/hello/sugerencias/barrera/relay next/resume |
 | `bitchord_native_controls` | 7 | controles nativos BitChord + bloqueo host-only |
 | unitarias en crate | 45 | códigos, wire, modelos |
 | `docker` (job CI) | — | construye la imagen y comprueba `/healthz` con `PORT` inyectado |
@@ -249,6 +250,28 @@ limpieza de documentación.
     source of metroserver (fork)…» desaparecieron: el origen quedó
     descrito como ejemplo de arquitectura, no como base de
     funcionamiento.
+15. **Batería adversarial: seguridad, resistencia y funcionalidad (ronda 14)**
+    — 21 pruebas E2E que intentan ROMPER invariantes en los tres
+    protocolos como anfitrión e invitado. Hallazgos de auditoría: el
+    servidor resiste los ataques diseñados — (a) acciones host-only
+    (playback, approve, kick, transfer) rechazadas a invitados con
+    not_host; (b) kick revoca TODOS los tokens del usuario (revoke_user)
+    y su RECONNECT posterior cae con session_not_found; (c) join a
+    sala inexistente rechazado en los tres protocolos (protobuf
+    room_not_found, REST 404, l2g 404 textual pre-upgrade); (d) WS
+    BitChord con token inventado rechazado pre-upgrade; (e)
+    maxMembers=99 rechazado con 422 validation_error (rango 2–10, sin
+    escalado por payload); (f) flood de 40 conexiones cortado por el
+    limitador per-source (429, tope 32) y el servidor sigue vivo; (g)
+    cola de 2500 pistas de un solo frame limitada (MAX_QUEUE_INPUT/
+    BYTES); (h) rate de mensajería 60 msg/s con penalización; (i) churn
+    de 30 guests consistente (USER_LEFT por cada uno); (j) posición
+    compensada en PLAY (no reinicia); (k) sanitización de NUL/control y
+    longitudes; (l) idempotencia de sugerencias duplicadas; (m) la
+    sugerencia de pista ya en cola NO produce error de servidor (el
+    «Track is already playing or queued» de los logs de campo lo emite
+    la APP Metro contra su cola local — el núcleo resuelve con banner
+    único o suggestion_approved inmediato). Suite: 211→232.
 14. **Matriz E2E 3×3 y notificación inmediata universal (ronda 13)** —
     auditoría con pruebas end-to-end de las 9 combinaciones
     anfitrión→invitado (Metrolist/BitChord/Mochy) más el escenario de
