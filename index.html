@@ -194,9 +194,9 @@
       <section class="client-setup" id="clientes">
         <div class="section-label"><span>03</span> <span data-i18n="clients.label">CONECTA TUS APPS</span></div>
         <div class="client-grid">
-          <div><span class="client-name">METROLIST</span><p data-i18n="clients.metro">Usa la URL literal con wss:// (la app no añade ruta); ws:// solo en red local.</p><code>wss://tu-servidor.example</code></div>
-          <div><span class="client-name">BITCHORD</span><p data-i18n="clients.bit">Usa la URL base HTTPS; la app añade /healthz, /api/* y /ws/parties/* por su cuenta.</p><code>https://tu-servidor.example</code></div>
-          <div><span class="client-name">MOCHY</span><p data-i18n="clients.mochy">Añádela en Ajustes → Together; acepta la URL con o sin https:// y /l2g, y comprueba /l2g/health.</p><code>https://tu-servidor.example</code></div>
+          <div><span class="client-name">METROLIST</span><p data-i18n="clients.metro">Usa la URL literal con wss:// (la app no añade ruta y rechaza URLs sin wss://); ws:// solo en red local. Sirven wss://host y wss://host/ws: Zynchro atiende /ws, /ws/ y la raíz.</p><code>wss://tu-servidor.example</code></div>
+          <div><span class="client-name">BITCHORD</span><p data-i18n="clients.bit">Usa la URL base HTTPS; la app añade /healthz, /api/* y /ws/parties/* por su cuenta. Abrir la URL base en el navegador devuelve un JSON de servicio con los tres protocolos.</p><code>https://tu-servidor.example</code></div>
+          <div><span class="client-name">MOCHY</span><p data-i18n="clients.mochy">Añádela en Ajustes → Together; acepta la URL con o sin https:// y /l2g, y comprueba /l2g/health (protocol 1, mode rooms). No envía foto ni handle; las portadas deben ser https://.</p><code>https://tu-servidor.example</code></div>
         </div>
         <p class="beta"><span></span><span data-i18n="clients.beta">En beta · 8 rondas de pruebas en dispositivos reales · 199 pruebas en verde · registro en AGENTS.md</span></p>
         <aside class="render-note" role="note" aria-labelledby="render-note-title"><span class="render-note-icon" aria-hidden="true">!</span><div><strong id="render-note-title" data-i18n="clients.rendernote.title">NOTA · RENDER GRATIS</strong><p data-i18n="clients.rendernote.body">Si usas Render gratis, el servidor puede tardar entre 30 y 50 segundos en responder tras estar inactivo; no está roto. Se duerme tras 15 minutos sin actividad. Con una cuenta de paga, los arranques en frío y las suspensiones dejan de ser notorios.</p></div></aside>
