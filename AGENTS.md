@@ -249,12 +249,13 @@ limpieza de documentación.
     descrito como ejemplo de arquitectura, no como base de
     funcionamiento.
 12. **Cableado de Mochy** — la tarjeta permanece centrada abajo, botón a la
-    derecha; su borde superior y el puerto coinciden en SVG `(200,290)`.
-    Mantener dos cables visibles estrictamente verticales entre `y=172` y
-    `y=290`, en `x=196` (ida) y `x=204` (regreso), con un solo punto rosa que
-    recorre las dos ramas y vuelve al puerto. Los enlaces laterales del ciclo
-    quedan ocultos bajo la sala y el puerto. Duración `4.53s` iguala la
-    velocidad lineal de Metro (`2.5s`) por el recorrido vertical más largo.
+    derecha; su borde superior sigue en SVG `(200,290)` y su posición no se
+    toca. El puerto flota en `(200,228)` con radio `3`, como Metro/BitChord:
+    una U corta y vertical bajo la sala, con las ramas en `x=196` (ida) y
+    `x=204` (regreso) entre `y=172` y `y=228`. Un solo punto rosa recorre las
+    dos ramas y vuelve al puerto; los enlaces laterales del ciclo quedan
+    ocultos bajo la sala y el puerto. Duración `2.3s` iguala la velocidad
+    lineal de Metro (`2.5s`, 139.14 unidades): 128/2.3 ≈ 55.65 unidades/s.
 
 ### Notas de campo que conviene recordar
 
