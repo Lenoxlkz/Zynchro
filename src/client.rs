@@ -164,6 +164,20 @@ impl Client {
     pub(crate) fn mark_mochy_spectator(&self, spectator: bool) {
         self.is_mochy_spectator.store(spectator, Ordering::Relaxed);
     }
+    /// Cara para la gracia nativa (ronda 21): solo cuenta si el socket
+    /// llegó a conectarse (`framed`); un asiento REST sin socket conserva
+    /// la gracia del núcleo como ventana de claim.
+    pub(crate) fn session_face(&self) -> &'static str {
+        if !self.framed.load(Ordering::Relaxed) {
+            ""
+        } else if self.is_bitchord() {
+            "bitchord"
+        } else if self.is_mochy() {
+            "mochy"
+        } else {
+            ""
+        }
+    }
     /// Rate-limit del relay `pos` Mochy: un frame aceptado cada
     /// `interval`; el resto se descarta en silencio (sin error, para no
     /// amplificar la ráfaga con respuestas).
@@ -201,15 +215,17 @@ impl Client {
                     if let Ok(e) = decoded.decode_payload::<pb::ErrorPayload>() {
                         errors.push((e.code, e.message));
                     }
+                    let header = crate::websocket::header_len(&frame);
                     queue.queued_bytes = queue
                         .queued_bytes
-                        .saturating_sub(frame.len().saturating_sub(2));
+                        .saturating_sub(frame.len().saturating_sub(header));
                 }
                 // Otro Protobuf para un socket JSON: indigerible, fuera.
                 _ if self.is_mochy() || self.is_bitchord() => {
+                    let header = crate::websocket::header_len(&frame);
                     queue.queued_bytes = queue
                         .queued_bytes
-                        .saturating_sub(frame.len().saturating_sub(2));
+                        .saturating_sub(frame.len().saturating_sub(header));
                 }
                 _ => kept.push_back(frame),
             }
@@ -250,6 +266,65 @@ impl Client {
     pub(crate) fn configure(&self, compression: bool, features: FeatureFlags) {
         self.compression.store(compression, Ordering::Relaxed);
         self.features.store(features.bits(), Ordering::Relaxed);
+    }
+    /// Encola una trama JSON ya construida (ronda 21, común a BitChord
+    /// y Mochy): cuenta frames Y bytes, desaloja frames superseded
+    /// (state/members/queue/pos/next/suggestions/pong) para hacer hueco
+    /// y, si ni así cabe, aborta al consumidor lento para que reconecte
+    /// y resincronice — un evento crítico nunca se pierde en silencio.
+    /// Los efímeros (`pos`/`pong`) se descartan sin cerrar.
+    pub(crate) fn enqueue_json_frame(&self, frame: Bytes, payload_len: usize, kind: &str) -> bool {
+        let ephemeral = matches!(kind, "pos" | "pong");
+        let mut queue = self.outbound.lock();
+        if self.is_closed() {
+            return false;
+        }
+        let fits = |queue: &OutboundQueue, kept: usize| {
+            queue.messages.len() + kept < SEND_QUEUE_CAPACITY
+                && queue.queued_bytes.saturating_add(payload_len) <= MAX_SEND_QUEUE_BYTES
+        };
+        if !fits(&queue, 0) && !ephemeral {
+            let mut kept = VecDeque::new();
+            while let Some(old) = queue.messages.pop_front() {
+                let header = crate::websocket::header_len(&old);
+                let body = &old[header.min(old.len())..];
+                let old_kind = serde_json::from_slice::<serde_json::Value>(body)
+                    .ok()
+                    .and_then(|v| {
+                        v["t"]
+                            .as_str()
+                            .or_else(|| v["type"].as_str())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_default();
+                let superseded = matches!(
+                    old_kind.as_str(),
+                    "pos" | "state" | "members" | "queue" | "next" | "suggestions" | "pong"
+                );
+                if superseded && !fits(&queue, kept.len() + 1) {
+                    queue.queued_bytes = queue.queued_bytes.saturating_sub(body.len());
+                } else {
+                    kept.push_back(old);
+                }
+            }
+            queue.messages = kept;
+        }
+        if !fits(&queue, 0) {
+            if ephemeral {
+                return false;
+            }
+            self.closed.store(true, Ordering::Release);
+            self.aborted.store(true, Ordering::Release);
+            drop(queue);
+            self.abort.notify_one();
+            self.notify.notify_one();
+            return false;
+        }
+        queue.queued_bytes += payload_len;
+        queue.messages.push_back(frame);
+        drop(queue);
+        self.notify.notify_one();
+        true
     }
     pub fn enqueue(&self, data: Bytes) -> bool {
         let payload_len = data.len();
@@ -361,6 +436,55 @@ impl Client {
             pong.request_id,
             self.compression(),
         ))
+    }
+}
+
+/// Limitador deslizante para frames JSON (ronda 21): BitChord 30
+/// frames/s y 25 controles/s (paridad Go); Mochy controles 25/s sobre
+/// su burst de 80/5 s. El aviso `rate_limited` sale una vez por ventana.
+pub(crate) struct SlidingRateLimiter {
+    events: VecDeque<Instant>,
+    limit: usize,
+    window: std::time::Duration,
+    notified: bool,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RateDecision {
+    Allowed,
+    Rejected,
+    RejectedNotify,
+}
+impl SlidingRateLimiter {
+    pub(crate) fn new(limit: usize, window: std::time::Duration) -> Self {
+        Self {
+            events: VecDeque::new(),
+            limit,
+            window,
+            notified: false,
+        }
+    }
+    pub(crate) fn accept(&mut self, now: Instant) -> RateDecision {
+        while self
+            .events
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= self.window)
+        {
+            self.events.pop_front();
+        }
+        if self.events.len() >= self.limit {
+            if self.notified {
+                RateDecision::Rejected
+            } else {
+                self.notified = true;
+                RateDecision::RejectedNotify
+            }
+        } else {
+            if self.events.is_empty() {
+                self.notified = false;
+            }
+            self.events.push_back(now);
+            RateDecision::Allowed
+        }
     }
 }
 
@@ -621,4 +745,72 @@ pub fn broadcast_with(clients: &[Arc<Client>], kind: &str, encode: impl Fn(&Clie
 pub fn broadcast<M: prost::Message>(clients: &[Arc<Client>], kind: &str, payload: &M) {
     let payload: Bytes = payload.encode_to_vec().into();
     broadcast_with(clients, kind, |_| payload.clone());
+}
+
+#[cfg(test)]
+mod tests_ronda21 {
+    use super::*;
+    use crate::policy::{UaPolicy, UaTier};
+
+    fn json_client() -> Arc<Client> {
+        let client = Client::new(
+            1,
+            "user".into(),
+            String::new(),
+            Arc::new(UaPolicy::default()),
+            UaTier::Allow,
+        );
+        client.framed.store(true, Ordering::Relaxed);
+        client.mark_bitchord();
+        client
+    }
+
+    fn frame(kind: &str) -> (Bytes, usize) {
+        let json = serde_json::json!({"type": kind, "x": 1}).to_string();
+        let mut out = bytes::BytesMut::new();
+        out.extend_from_slice(&[0x81, json.len() as u8]);
+        out.extend_from_slice(json.as_bytes());
+        (out.freeze(), json.len())
+    }
+
+    #[test]
+    fn queued_bytes_sube_al_encolar_y_baja_al_pop() {
+        let client = json_client();
+        let (f, len) = frame("state");
+        assert!(client.enqueue_json_frame(f, len, "state"));
+        assert_eq!(client.outbound.lock().queued_bytes, len);
+        assert!(client.pop_outbound().is_some());
+        assert_eq!(client.outbound.lock().queued_bytes, 0);
+    }
+
+    #[test]
+    fn critico_sin_hueco_aborta_en_vez_de_perderse() {
+        let client = json_client();
+        for _ in 0..SEND_QUEUE_CAPACITY {
+            let (f, len) = frame("bye");
+            assert!(client.enqueue_json_frame(f, len, "bye"));
+        }
+        // Efímero con la cola llena: se descarta sin cerrar.
+        let (f, len) = frame("pos");
+        assert!(!client.enqueue_json_frame(f, len, "pos"));
+        assert!(!client.is_closed());
+        // Crítico sin superseded que desalojar: aborta para resincronizar.
+        let (f, len) = frame("bye");
+        assert!(!client.enqueue_json_frame(f, len, "bye"));
+        assert!(client.is_closed());
+        assert!(client.aborted.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn limitador_deslizante_avisa_una_vez_por_ventana() {
+        let mut limiter = SlidingRateLimiter::new(3, std::time::Duration::from_secs(1));
+        let now = Instant::now();
+        for _ in 0..3 {
+            assert_eq!(limiter.accept(now), RateDecision::Allowed);
+        }
+        assert_eq!(limiter.accept(now), RateDecision::RejectedNotify);
+        assert_eq!(limiter.accept(now), RateDecision::Rejected);
+        let later = now + std::time::Duration::from_millis(1001);
+        assert_eq!(limiter.accept(later), RateDecision::Allowed);
+    }
 }

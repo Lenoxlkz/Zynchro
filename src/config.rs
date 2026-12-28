@@ -7,6 +7,22 @@ use std::{
 };
 
 pub const RECONNECT_GRACE_PERIOD: Duration = Duration::from_secs(900);
+/// Gracias nativas por adaptador (ronda 21): solo para sockets que ya
+/// estuvieron conectados por esa cara. Un asiento REST que nunca abrió
+/// socket conserva la gracia del núcleo (ventana de claim tras crear).
+pub const BITCHORD_DISCONNECT_GRACE: Duration = Duration::from_secs(45);
+pub const MOCHY_GUEST_DISCONNECT_GRACE: Duration = Duration::from_secs(30);
+pub const MOCHY_HOST_DISCONNECT_GRACE: Duration = Duration::from_secs(60);
+/// Lead común de arranque/seek/cambio (ronda 21): el ancla de reproducción
+/// se fija 350 ms en el futuro con la posición objetivo en ese instante.
+pub const PLAYBACK_LEAD_MS: i64 = 350;
+/// Intentos fallidos por alias de 6 dígitos: 3 fallos por fuente en una
+/// ventana deslizante de 10 min bloquean nuevos intentos por alias. El
+/// código completo de 8 y los rejoins con credencial no cuentan ni se
+/// bloquean. La clave es la fuente (no fuente+alias: eso permitiría
+/// probar cada alias 3 veces); el riesgo es NAT compartida.
+pub const ALIAS_JOIN_MAX_FAILURES: usize = 3;
+pub const ALIAS_JOIN_WINDOW: Duration = Duration::from_secs(600);
 pub const HOST_FAILOVER_TIMEOUT: Duration = Duration::from_secs(30);
 pub const HOST_FAILOVER_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 pub const SESSION_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
@@ -30,7 +46,10 @@ pub const MESSAGE_RATE_WINDOW: Duration = Duration::from_secs(1);
 pub const SYNC_RESPONSE_INTERVAL: Duration = Duration::from_secs(1);
 pub const FLUSH_HEARTBEAT: Duration = Duration::from_secs(30);
 pub const DATABASE_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
-pub const MAX_ACTION_TRANSIT_COMPENSATION: Duration = Duration::from_secs(30);
+/// Techo de compensación de tránsito (ronda 21, antes 30 s): una muestra
+/// `captured_at` válida contra revisión/ancla no necesita más que esto
+/// para cubrir red + reintento; más allá es replay o reloj roto.
+pub const MAX_ACTION_TRANSIT_COMPENSATION: Duration = Duration::from_secs(5);
 pub const HTTP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 pub const CLIENT_DRAIN_TIMEOUT: Duration = Duration::from_secs(8);
 pub const FORCED_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(1);

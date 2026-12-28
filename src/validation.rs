@@ -152,12 +152,26 @@ pub fn server_now_ms() -> i64 {
 pub fn clamp_playback_position(position: i64) -> i64 {
     position.clamp(0, MAX_TRACK_DURATION)
 }
+/// Posición capada a la duración si se conoce (ronda 21): nadie suena
+/// más allá del fin de la pista por un seek/compensación desbocado.
+pub fn clamp_position_for_track(position: i64, duration_ms: Option<i64>) -> i64 {
+    let cap = match duration_ms {
+        Some(duration) if duration > 0 => duration.min(MAX_TRACK_DURATION),
+        _ => MAX_TRACK_DURATION,
+    };
+    position.clamp(0, cap)
+}
 pub fn live_playback_position(state: &RoomState, now_ms: i64) -> i64 {
     let mut position = state.position.max(0);
     if state.is_playing && state.last_update > 0 {
+        // Ancla futura (lead de 350 ms o barrera Mochy, ronda 21): hasta
+        // el ancla la posición viva ES la objetivo (la pista está en
+        // espera en ese punto, no rebobinada por debajo); desde el ancla
+        // avanza. Las caras comunican (objetivo, ancla futura) para que
+        // cada cliente programe el arranque en el mismo instante.
         position = position.saturating_add(now_ms.saturating_sub(state.last_update).max(0));
     }
-    position.min(MAX_TRACK_DURATION)
+    clamp_position_for_track(position, state.current_track().map(|t| t.info().duration))
 }
 pub fn compensate_action_transit(
     position: i64,
@@ -425,14 +439,22 @@ mod tests {
             })
             .unwrap(),
         ));
-        assert_eq!(live_playback_position(&s, 200), 300100);
+        assert_eq!(live_playback_position(&s, 200), 1);
+        // Ancla futura (lead): hasta el ancla se sostiene la objetivo.
+        s.set_current_track(None);
+        s.position = 10_000;
+        s.last_update = 1_350;
+        assert_eq!(live_playback_position(&s, 1_000), 10_000);
+        assert_eq!(live_playback_position(&s, 1_350), 10_000);
+        assert_eq!(live_playback_position(&s, 2_350), 11_000);
         for (capture, now, rtt, expected) in [
             (0, 100, 101, 1050),
-            (100, 30100, 2, 31000),
-            (100, 30101, 100, 1000),
+            (100, 5100, 2, 6000),
+            (100, 5101, 2, 1000),
+            (100, 30100, 2, 1000),
             (200, 100, 100, 1000),
             (0, 100, -1, 1000),
-            (0, 100, 60000, 31000),
+            (0, 100, 60000, 1000),
         ] {
             assert_eq!(compensate_action_transit(1000, capture, now, rtt), expected);
         }

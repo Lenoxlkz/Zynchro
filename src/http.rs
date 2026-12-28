@@ -409,7 +409,8 @@ impl Server {
                         Err(response) => return Ok(response),
                     }
                 } else {
-                    self.mochy_room_info(&rest, &request)
+                    let source = self.request_source(&request, peer);
+                    self.mochy_room_info(&rest, &request, &source)
                 }
             }
             "/api/parties" => {
@@ -441,7 +442,8 @@ impl Server {
                     && !rest.ends_with("/leave")
                 {
                     let headers = request.headers().clone();
-                    self.bc_party_snapshot_rest(&headers, &rest)
+                    let source = self.request_source(&request, peer);
+                    self.bc_party_snapshot_rest(&headers, &rest, &source)
                 } else {
                     crate::bitchord_api::bc_method_not_allowed_for(request.method())
                 }
@@ -454,7 +456,7 @@ impl Server {
                 }
                 let code = path.trim_start_matches("/api/parties/");
                 let code = code.strip_suffix("/preview").unwrap_or(code);
-                self.bc_preview_party(code)
+                self.bc_preview_party(code, &self.request_source(&request, peer))
             }
             path if path.starts_with("/api/parties") => {
                 plain(StatusCode::NOT_FOUND, "404 page not found\n")
@@ -696,13 +698,6 @@ impl Server {
         peer: std::net::SocketAddr,
         raw_code: &str,
     ) -> Result<Response<Body>, Response<Body>> {
-        let Some((code, room)) = self.resolve_mochy_room(raw_code) else {
-            return Ok(crate::bitchord_api::bc_ws_text_error(
-                StatusCode::NOT_FOUND,
-                "no such room",
-            ));
-        };
-        let _ = code;
         let source = extract_request_source(
             &peer.to_string(),
             request
@@ -711,6 +706,22 @@ impl Server {
                 .and_then(|h| h.to_str().ok()),
             &self.config.trusted_proxies,
         );
+        let Some((code, room)) = self.resolve_mochy_room(raw_code) else {
+            // Upgrade a alias inexistente = intento fallido (ronda 21).
+            let normalized = crate::codes::normalize_code(raw_code);
+            if self.alias_join_blocked(&source, &normalized) {
+                return Ok(crate::bitchord_api::bc_ws_text_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limited",
+                ));
+            }
+            self.alias_join_failed(&source, &normalized);
+            return Ok(crate::bitchord_api::bc_ws_text_error(
+                StatusCode::NOT_FOUND,
+                "no such room",
+            ));
+        };
+        let _ = code;
         let reservation = match Reservation::acquire(self.clone(), source.clone()) {
             Ok(reservation) => reservation,
             Err(response) => return Ok(response),
@@ -727,7 +738,7 @@ impl Server {
             .unwrap_or_default();
         // Cliente puente Mochy: la identidad nace aquí y el `hello` decide
         // si es anfitrión (hostKey), rejoin (memberId) o invitado/visitante.
-        let client = match self.mochy_ws_client(&room.code) {
+        let client = match self.mochy_ws_client(&room.code, &source) {
             Some(client) => client,
             None => {
                 return Ok(crate::bitchord_api::bc_ws_text_error(
@@ -771,6 +782,7 @@ impl Server {
         let admin_digest = (!self.config.ua_admin_token.is_empty())
             .then(|| Sha256::digest(self.config.ua_admin_token.as_bytes()).into());
         let mut connections = tokio::task::JoinSet::new();
+        let mut accept_backoff = std::time::Duration::from_millis(50);
         loop {
             let stop = self.stopped.notified();
             tokio::pin!(stop);
@@ -782,7 +794,23 @@ impl Server {
                 _ = &mut stop => { if self.shutting_down.load(Ordering::Acquire) { break; } },
                 Some(_) = connections.join_next(), if !connections.is_empty() => {},
                 accepted = listener.accept() => {
-                    let (stream, peer) = accepted?; stream.set_nodelay(true)?;
+                    // Backoff en EMFILE/ENFILE (ronda 21): sin descriptores
+                    // libres, accept falla en caliente y antes el error
+                    // mataba el servidor entero; ahora espera y reintenta.
+                    let (stream, peer) = match accepted {
+                        Ok(pair) => {
+                            accept_backoff = std::time::Duration::from_millis(50);
+                            pair
+                        }
+                        Err(e) => {
+                            tracing::warn!(%e, "accept failed; backing off");
+                            tokio::time::sleep(accept_backoff).await;
+                            accept_backoff = (accept_backoff * 2)
+                                .min(std::time::Duration::from_secs(1));
+                            continue;
+                        }
+                    };
+                    let _ = stream.set_nodelay(true);
                     let server = self.clone();
                     connections.spawn(async move {
                         let upgraded = Arc::new(AtomicBool::new(false));

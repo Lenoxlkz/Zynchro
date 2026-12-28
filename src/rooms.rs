@@ -121,23 +121,6 @@ impl Server {
         if username.is_empty() {
             return Err(error("invalid_username", "Username is invalid"));
         }
-        let mut code = None;
-        for _ in 0..MAX_ROOM_CODE_ATTEMPTS {
-            let candidate = generate_room_code();
-            // El alias BitChord (prefijo de 6) debe identificar una sola sala
-            // viva: si otra sala comparte prefijo, el código se descarta.
-            let alias_taken = self
-                .registry
-                .read()
-                .rooms
-                .keys()
-                .any(|live| live.starts_with(crate::codes::alias_of(&candidate)));
-            if !alias_taken && !self.registry.read().rooms.contains_key(&candidate) {
-                code = Some(candidate);
-                break;
-            }
-        }
-        let code = code.ok_or_else(|| error("server_error", "Failed to create room"))?;
         if self.registry.read().rooms.len() >= MAX_ROOMS {
             return Err(error("room_limit_reached", "Server is at room capacity"));
         }
@@ -167,37 +150,17 @@ impl Server {
         }
         let user_id = client.id();
         let token = generate_token();
-        let mut state = RoomState::default();
-        state.room_code = code.clone();
-        state.host_id = user_id.clone();
-        state.users = vec![UserInfo {
-            user_id: user_id.clone(),
-            username: username.clone(),
-            is_host: true,
-            is_connected: true,
-        }];
-        state.last_update = self.now_ms();
-        state.volume = 1.0;
-        let room = self.new_room(
-            code.clone(),
-            RoomInner {
-                host: Some(client.clone()),
-                clients: [(user_id.clone(), client.clone())].into(),
-                state,
-                ..RoomInner::default()
-            },
-        );
-        {
+        // Reserva atómica del alias (ronda 21): el candidato se elige y
+        // la sala se inserta bajo el mismo `registry.write()` — antes
+        // dos creaciones simultáneas podían quedarse con el mismo
+        // prefijo de 6 y el alias quedaba ambiguo para siempre.
+        let code = {
             let mut registry = self.registry.write();
             if registry.rooms.len() >= MAX_ROOMS {
                 return Err(error("room_limit_reached", "Server is at room capacity"));
             }
-            if registry.rooms.contains_key(&code) {
-                return Err(error("server_error", "Failed to create room"));
-            }
             {
-                let mut identity = client.identity.write();
-                identity.affiliation_started = true;
+                let identity = client.identity.read();
                 if identity.room.upgrade().is_some() {
                     return Err(error("already_in_room", "You are already in a room"));
                 }
@@ -207,6 +170,43 @@ impl Server {
                         "Cancel the pending join request before creating a room",
                     ));
                 }
+            }
+            let mut code = None;
+            for _ in 0..MAX_ROOM_CODE_ATTEMPTS {
+                let candidate = generate_room_code();
+                let alias_taken = registry
+                    .rooms
+                    .keys()
+                    .any(|live| live.starts_with(crate::codes::alias_of(&candidate)));
+                if !alias_taken && !registry.rooms.contains_key(&candidate) {
+                    code = Some(candidate);
+                    break;
+                }
+            }
+            let code = code.ok_or_else(|| error("server_error", "Failed to create room"))?;
+            let mut state = RoomState::default();
+            state.room_code = code.clone();
+            state.host_id = user_id.clone();
+            state.users = vec![UserInfo {
+                user_id: user_id.clone(),
+                username: username.clone(),
+                is_host: true,
+                is_connected: true,
+            }];
+            state.last_update = self.now_ms();
+            state.volume = 1.0;
+            let room = self.new_room(
+                code.clone(),
+                RoomInner {
+                    host: Some(client.clone()),
+                    clients: [(user_id.clone(), client.clone())].into(),
+                    state,
+                    ..RoomInner::default()
+                },
+            );
+            {
+                let mut identity = client.identity.write();
+                identity.affiliation_started = true;
                 identity.room = Arc::downgrade(&room);
                 identity.username = username;
                 identity.token = token.clone();
@@ -215,7 +215,8 @@ impl Server {
             registry.index_token(&code, &user_id, &token);
             registry.rooms.insert(code.clone(), room.clone());
             self.mark_dirty(&room);
-        }
+            code
+        };
         context.reply_pb(
             client,
             MSG_TYPE_ROOM_CREATED,
@@ -266,13 +267,26 @@ impl Server {
         // truco «00» (un invitado BitChord comparte su código de 6 con «00»
         // añadidos para que quepa en las 8 celdas de Metrolist: el usuario
         // Metrolist teclea esos 8 y aquí se revierte el relleno).
+        // Límite de intentos por alias de 6 (ronda 21): 3 fallos por
+        // fuente en 10 min bloquean el alias (también con relleno «00»);
+        // el código completo de 8 no cuenta ni se bloquea.
+        if self.alias_join_blocked(&client.source, &code) {
+            return Err(error(
+                "rate_limited",
+                "Too many failed join attempts; try again in a few minutes",
+            ));
+        }
         let room = {
             let registry = self.registry.read();
             let resolved =
                 crate::codes::resolve_alias(&code, registry.rooms.keys().map(String::as_str));
             resolved.and_then(|resolved| registry.rooms.get(&resolved).cloned())
-        }
-        .ok_or_else(|| error("room_not_found", "Room not found"))?;
+        };
+        let Some(room) = room else {
+            self.alias_join_failed(&client.source, &code);
+            return Err(error("room_not_found", "Room not found"));
+        };
+        self.alias_join_succeeded(&client.source, &code);
         // El gate vive solo en el bloque de registro: el auto-approve final
         // (anfitrión BitChord/Mochy) despacha APPROVE_JOIN al núcleo, que
         // toma el gate de nuevo — mantenerlo aquí interbloquearía.

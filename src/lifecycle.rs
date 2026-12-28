@@ -286,6 +286,7 @@ impl Server {
                 room_code: room.code.clone(),
                 is_host: was_host,
                 disconnect_at: now,
+                face: client.session_face().to_owned(),
                 claimed: false,
             };
             inner.clients.remove(&id);
@@ -326,13 +327,26 @@ impl Server {
     }
     fn claim_session(&self, token: &str) -> AppResult<SessionClaim<'_>> {
         let mut registry = self.registry.write();
+        let grace = {
+            let session = registry
+                .sessions
+                .get(token)
+                .filter(|s| !s.claimed)
+                .ok_or_else(|| error("session_not_found", "Session not found or expired"))?;
+            let owner_or_host = session.is_host
+                || registry.rooms.get(&session.room_code).is_some_and(|room| {
+                    let inner = room.inner.read();
+                    inner.owner_id == session.user_id || inner.state.host_id == session.user_id
+                });
+            session_grace(session, owner_or_host)
+        };
         let session = registry
             .sessions
             .get_mut(token)
             .filter(|s| !s.claimed)
             .ok_or_else(|| error("session_not_found", "Session not found or expired"))?;
         if (GoTime::now().0 - session.disconnect_at.0).whole_nanoseconds()
-            > RECONNECT_GRACE_PERIOD.as_nanos() as i128
+            > grace.as_nanos() as i128
         {
             return Err(error("session_expired", "Session has expired"));
         }
@@ -668,8 +682,13 @@ impl Server {
                 .sessions
                 .iter()
                 .filter(|(_, s)| {
+                    let owner_or_host = s.is_host
+                        || registry.rooms.get(&s.room_code).is_some_and(|room| {
+                            let inner = room.inner.read();
+                            inner.owner_id == s.user_id || inner.state.host_id == s.user_id
+                        });
                     (now.0 - s.disconnect_at.0).whole_nanoseconds()
-                        > RECONNECT_GRACE_PERIOD.as_nanos() as i128
+                        > session_grace(s, owner_or_host).as_nanos() as i128
                 })
                 .map(|(token, _)| token.clone())
                 .collect::<Vec<_>>();
@@ -682,13 +701,24 @@ impl Server {
             let room = self.registry.read().rooms.get(&session.room_code).cloned();
             let Some(room) = room else {
                 let mut registry = self.registry.write();
-                unindex_token(&mut registry, &session, &token);
+                // No desindexar un reconnect posterior con el mismo token
+                // (ronda 21): si volvió a conectarse o a desconectarse,
+                // el índice es de la sesión nueva, no de esta expirada.
+                if !registry.active_tokens.contains_key(&token)
+                    && !registry.sessions.contains_key(&token)
+                {
+                    unindex_token(&mut registry, &session, &token);
+                }
                 continue;
             };
             let _gate = room.sync_gate.lock().await;
             let outcome = {
                 let mut registry = self.registry.write();
-                unindex_token(&mut registry, &session, &token);
+                if !registry.active_tokens.contains_key(&token)
+                    && !registry.sessions.contains_key(&token)
+                {
+                    unindex_token(&mut registry, &session, &token);
+                }
                 if !registry.registered(&room) {
                     continue;
                 }
@@ -853,6 +883,19 @@ impl Server {
                 })
             })
             .collect()
+    }
+}
+/// Gracia de reconexión según la cara que estuvo conectada (ronda 21):
+/// BitChord 45 s, Mochy invitado 30 s / anfitrión (o dueño en failover)
+/// 60 s, núcleo/Metrolist y asientos REST sin socket 15 min. El
+/// failover de anfitrión sigue a los 30 s: la gracia larga del dueño
+/// solo conserva su derecho a reclamar, no bloquea al suplente.
+pub(crate) fn session_grace(session: &Session, owner_or_host: bool) -> std::time::Duration {
+    match session.face.as_str() {
+        "bitchord" => BITCHORD_DISCONNECT_GRACE,
+        "mochy" if owner_or_host => MOCHY_HOST_DISCONNECT_GRACE,
+        "mochy" => MOCHY_GUEST_DISCONNECT_GRACE,
+        _ => RECONNECT_GRACE_PERIOD,
     }
 }
 fn revoke_room(registry: &mut Registry, code: &str) {

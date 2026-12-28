@@ -1268,7 +1268,8 @@ async fn paused_actions_clamp_and_omitted_volume_mutes_without_changing_track_re
     )
     .await;
     let p: pb::PlaybackActionPayload = typed(&host, "sync_playback");
-    assert_eq!(p.position, 100);
+    // PAUSE compensa el tránsito como PLAY/SEEK (ronda 21): 100 + RTT/2.
+    assert_eq!(p.position, 140);
     drain(&guest);
     action(
         &s,
@@ -1589,6 +1590,7 @@ async fn join_capacity_pending_duplicate_and_invalid_room_errors() {
                             room_code: room.code.clone(),
                             is_host: false,
                             disconnect_at: GoTime::now(),
+                            face: String::new(),
                             claimed: false,
                         },
                     );
@@ -1647,6 +1649,7 @@ async fn approve_join_counts_reserved_seats_and_preserves_pending_request_at_cap
         room_code: room.code.clone(),
         is_host: false,
         disconnect_at: GoTime::now(),
+        face: String::new(),
         claimed: false,
     };
     for i in 0..MAX_CLIENTS_PER_ROOM {
@@ -2183,7 +2186,9 @@ async fn drift_capture_age_boundaries_and_host_exclusion_do_not_require_features
             .unwrap()
             .drift_valid
     );
-    room.inner.write().state.last_update = now + 1;
+    // Captura anterior a la ventana del lead/barrera (700 ms): inválida.
+    // Dentro de la ventana la muestra sí vale contra la objetivo.
+    room.inner.write().state.last_update = now + 701;
     s.handle_message(
         &guest,
         wire::encode_envelope(
