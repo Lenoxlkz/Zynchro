@@ -198,15 +198,22 @@ impl Server {
             }];
             state.last_update = self.now_ms();
             state.volume = 1.0;
-            let room = self.new_room(
-                code.clone(),
-                RoomInner {
-                    host: Some(client.clone()),
-                    clients: [(user_id.clone(), client.clone())].into(),
-                    state,
-                    ..RoomInner::default()
-                },
+            let mut inner = RoomInner {
+                host: Some(client.clone()),
+                clients: [(user_id.clone(), client.clone())].into(),
+                state,
+                ..RoomInner::default()
+            };
+            // Meta BitChord real desde el nacimiento (ronda 24).
+            crate::bitchord_api::ensure_bc_meta(
+                &mut inner,
+                &user_id,
+                self.now_ms(),
+                Some(&username),
+                None,
+                None,
             );
+            let room = self.new_room(code.clone(), inner);
             {
                 let mut identity = client.identity.write();
                 identity.affiliation_started = true;
@@ -489,6 +496,14 @@ impl Server {
                     is_connected: true,
                 });
             }
+            crate::bitchord_api::ensure_bc_meta(
+                &mut inner,
+                user_id,
+                self.now_ms(),
+                Some(&username),
+                None,
+                None,
+            );
             inner.disconnected.remove(user_id);
             registry
                 .active_tokens
