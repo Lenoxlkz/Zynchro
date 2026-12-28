@@ -60,6 +60,13 @@ pub struct BcRoomExt {
     pub host_only_control: bool,
     pub autoplay_enabled: bool,
     pub last_activity_ms: i64,
+    /// Secuencia de la cola comunicada a BitChord (`queueSeq`/`queue.seq`
+    /// del Go): avanza solo cuando cambia el contenido comunicado
+    /// ([actual, …upcoming]), no con cada play/pause. El cliente compara
+    /// `playback.queueSeq` con su copia y pide `syncQueue` si difieren;
+    /// fusionarla con la revisión general (como antes) le hacía pedir la
+    /// cola tras cada control de reproducción.
+    pub queue_seq: i64,
     /// Memoria anti-eco de sugerencias (ronda 16): la app BitChord publica
     /// el fin de una canción como `setTrack`+`isPlaying:true` del protocolo
     /// Go. Con anfitrión Metrolist eso se traducía a SUGERENCIA de la pista
@@ -80,6 +87,7 @@ impl BcRoomExt {
             host_only_control: false,
             autoplay_enabled: false,
             last_activity_ms: 0,
+            queue_seq: 0,
             played_ids: std::collections::VecDeque::new(),
         }
     }
@@ -283,6 +291,52 @@ impl BcMemberMeta {
 
 // --------------------------- Snapshot → wire JSON ---------------------------
 
+/// Contrato de cola comunicado a BitChord (ronda 18).
+///
+/// El núcleo guarda SOLO upcoming (la actual va aparte); el cliente
+/// BitChord espera historial+actual+upcoming con un índice
+/// (`PartyQueueReading.kt`: lo que viene es `items` tras el índice de la
+/// pista actual; `PartySync.reconcileQueue` aplica ese sufijo como su
+/// upcoming local). La proyección coherente del modelo upcoming es:
+///
+/// - con pista actual: `items = [actual, …upcoming]`, `index = 0`,
+///   `queueIndex = 0`, `queueLength = items.len()`;
+/// - sin pista actual: `items = […upcoming]`, `index = -1`.
+///
+/// Así el sufijo tras el índice es exactamente la upcoming del núcleo,
+/// `queueIndex` nunca es −1 sonando una pista, y el cliente no muestra
+/// historial fantasma. La upcoming comunicada se capa a
+/// `BC_MAX_UPCOMING_QUEUE` (25, el `MAX_PARTY_UPCOMING_QUEUE` del cliente
+/// y el `MaxUpcomingQueue` del Go): una cola Metrolist más larga se ve
+/// truncada en BitChord pero el núcleo la conserva entera hasta que un
+/// `setQueue` BitChord la reemplace. El historial y `previous` son la
+/// pérdida aceptada del modelo upcoming.
+fn communicated_queue(inner: &RoomInner) -> Vec<std::sync::Arc<TrackRecord>> {
+    let mut items = Vec::with_capacity(BC_MAX_UPCOMING_QUEUE + 1);
+    if let Some(current) = inner.state.current_track() {
+        items.push(current.clone());
+    }
+    items.extend(
+        inner
+            .state
+            .queue()
+            .tracks()
+            .iter()
+            .take(BC_MAX_UPCOMING_QUEUE)
+            .cloned(),
+    );
+    items
+}
+
+/// Firma del contenido comunicado (ids + nivel AutoPlay), para avanzar
+/// `queue_seq` solo cuando la cola que ve BitChord cambia de verdad.
+pub(crate) fn bc_queue_signature(inner: &RoomInner) -> Vec<(String, bool)> {
+    communicated_queue(inner)
+        .iter()
+        .map(|t| (t.id().to_owned(), t.from_autoplay()))
+        .collect()
+}
+
 fn playback_wire(inner: &RoomInner, now_ms: i64) -> bitchord::PlaybackWire {
     let state = &inner.state;
     // Posición viva al instante del frame: el cliente BitChord computa
@@ -292,19 +346,17 @@ fn playback_wire(inner: &RoomInner, now_ms: i64) -> bitchord::PlaybackWire {
     // recalcular: cada heartbeat llegaba con una posición ya recorrida y el
     // cliente retrocedía el playhead de forma audible cada 5 s.
     let live = state.live_snapshot(now_ms);
-    // Índice de la pista actual dentro de la cola completa (−1 si no está o
-    // no hay cola): proyección del `queueIndex` del backend Go.
-    let queue_index = state
-        .current_track()
-        .and_then(|t| state.queue().iter().position(|q| q.id() == t.id()))
-        .map(|i| i as i64)
-        .unwrap_or(-1);
+    // Contrato comunicado (ver `communicated_queue`): con pista sonando el
+    // índice es 0 y la longitud incluye la actual; nunca −1 con pista.
+    let has_track = state.current_track().is_some();
+    let queue_index = if has_track { 0 } else { -1 };
+    let queue_length = communicated_queue(inner).len() as i64;
     bitchord::PlaybackWire {
         seq: state.revision as i64,
         track: state.current_track().map(TrackWire::from_core),
-        queue_seq: state.revision as i64,
+        queue_seq: inner.bc.queue_seq,
         queue_index,
-        queue_length: state.queue().len() as i64,
+        queue_length,
         is_playing: state.is_playing,
         position_ms: live.position,
         anchor_ms: now_ms,
@@ -323,16 +375,13 @@ fn playback_wire(inner: &RoomInner, now_ms: i64) -> bitchord::PlaybackWire {
 
 fn queue_wire(inner: &RoomInner) -> QueueWire {
     QueueWire {
-        seq: inner.state.revision as i64,
-        index: inner
-            .state
-            .current_track()
-            .and_then(|t| inner.state.queue().iter().position(|q| q.id() == t.id()))
-            .map(|i| i as i64)
-            .unwrap_or(-1),
-        items: inner
-            .state
-            .queue()
+        seq: inner.bc.queue_seq,
+        index: if inner.state.current_track().is_some() {
+            0
+        } else {
+            -1
+        },
+        items: communicated_queue(inner)
             .iter()
             .map(TrackWire::from_core)
             .collect(),
@@ -1600,6 +1649,115 @@ async fn dispatch_json(server: &Arc<Server>, client: &Arc<Client>, data: &[u8], 
     }
 }
 
+fn bc_error(client: &Client, code: &str, message: &str) {
+    enqueue_json(
+        client,
+        &ErrorFrame {
+            kind: "error",
+            error: code.into(),
+            message: message.into(),
+        },
+    );
+}
+
+/// `MayControl` del Go: el anfitrión siempre; los demás salvo
+/// `hostOnlyControl`. Se comprueba ANTES de traducir la acción (ronda 18:
+/// `queueMove`, `setAutoplay` y la ruta de sugerencia lo saltaban y un
+/// invitado bloqueado reordenaba la cola, cambiaba el autoplay o sugería
+/// igualmente). Sin sala no hay nada que bloquear: el núcleo responderá
+/// `not_in_room`.
+fn bc_may_control(client: &Arc<Client>) -> bool {
+    let Some(room) = client.room() else {
+        return true;
+    };
+    let inner = room.inner.read();
+    inner.is_host(client) || !inner.bc.host_only_control
+}
+
+/// Posición viva de la sala (para play/pause sin `positionMs`: el Go usa
+/// la posición actual, no 0).
+fn bc_live_position(server: &Server, client: &Client) -> i64 {
+    let Some(room) = client.room() else { return 0 };
+    let inner = room.inner.read();
+    inner.state.live_snapshot(server.now_ms()).position.max(0)
+}
+
+/// Snapshot (actual, upcoming, título) para traducir operaciones de cola
+/// BitChord — que hablan de la cola comunicada [actual, …upcoming] — a un
+/// `sync_queue` del núcleo con la upcoming resultante.
+type BcQueueSnapshot = (
+    Option<std::sync::Arc<TrackRecord>>,
+    Vec<std::sync::Arc<TrackRecord>>,
+    String,
+);
+
+fn bc_queue_snapshot(client: &Client) -> Option<BcQueueSnapshot> {
+    let room = client.room()?;
+    let inner = room.inner.read();
+    Some((
+        inner.state.current_track().cloned(),
+        inner.state.queue().tracks().to_vec(),
+        inner.state.queue_title.clone(),
+    ))
+}
+
+/// Payload `sync_queue` con la upcoming dada + niveles `fromAutoplay`
+/// alineados (el protobuf no los transporta; ver
+/// `playback_action_with_autoplay`).
+fn bc_sync_queue_payload(
+    upcoming: &[std::sync::Arc<TrackRecord>],
+    queue_title: &str,
+) -> (pb::PlaybackActionPayload, Vec<bool>) {
+    let payload = pb::PlaybackActionPayload {
+        action: ACTION_SYNC_QUEUE.into(),
+        queue: upcoming
+            .iter()
+            .map(|t| pb::TrackInfo::from(&t.to_info()))
+            .collect(),
+        queue_title: queue_title.to_owned(),
+        ..Default::default()
+    };
+    let flags = upcoming.iter().map(|t| t.from_autoplay()).collect();
+    (payload, flags)
+}
+
+/// Copia de `video_id` más cercana a `around` en una cola con historial
+/// (`nearestIndexOf` del Go): la siguiente primero, luego la anterior, y
+/// detrás del cursor cuesta un poco más que delante.
+fn bc_nearest_index(
+    queue: &[bitchord::IncomingTrack],
+    video_id: &str,
+    around: i64,
+) -> Option<usize> {
+    let at = |i: i64| -> Option<usize> {
+        usize::try_from(i)
+            .ok()
+            .filter(|&i| i < queue.len() && queue[i].video_id == video_id)
+    };
+    if let Some(i) = at(around + 1) {
+        return Some(i);
+    }
+    if let Some(i) = at(around - 1) {
+        return Some(i);
+    }
+    let mut best: Option<(usize, i64)> = None;
+    for (i, track) in queue.iter().enumerate() {
+        if track.video_id != video_id {
+            continue;
+        }
+        let distance = i as i64 - around;
+        let distance = if distance < 0 {
+            -distance * 2 + 1
+        } else {
+            distance
+        };
+        if best.is_none_or(|(_, d)| distance < d) {
+            best = Some((i, distance));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
 /// Traduce una acción `control` de BitChord a un `playback_action` Protobuf
 /// del núcleo y lo difunde; el broadcast del núcleo llega a TODOS los
 /// sockets (Metrolist Protobuf y BitChord JSON) mediante el gancho de
@@ -1613,30 +1771,61 @@ async fn handle_control(
     let Some(action) = frame.action.clone() else {
         return;
     };
+    // MayControl antes que nada para reproducción, cola y autoplay: con
+    // `hostOnlyControl` un invitado recibe `host_only` y no sugiere ni
+    // aplica (ronda 18). Los controles nativos de anfitrión
+    // (setMaxMembers/setHostOnlyControl/kick) tienen su propio chequeo.
+    if matches!(
+        action.as_str(),
+        "play"
+            | "pause"
+            | "seek"
+            | "setTrack"
+            | "setQueue"
+            | "queueAdd"
+            | "queueRemove"
+            | "queueClear"
+            | "queueMove"
+            | "next"
+            | "previous"
+            | "setAutoplay"
+    ) && !bc_may_control(client)
+    {
+        bc_error(
+            client,
+            "host_only",
+            "Only the host can control the music in this party.",
+        );
+        return;
+    }
     let mut payload = pb::PlaybackActionPayload {
         ..Default::default()
     };
+    // Niveles fromAutoplay que acompañan al payload (ver helpers arriba).
+    let mut autoplay_hint: Option<Vec<bool>> = None;
     match action.as_str() {
         "play" => {
             payload.action = ACTION_PLAY.into();
-            payload.position = frame.position_ms.unwrap_or(0);
+            // Sin positionMs el Go arranca en la posición actual.
+            payload.position = frame
+                .position_ms
+                .map(|p| p.max(0))
+                .unwrap_or_else(|| bc_live_position(server, client));
         }
         "pause" => {
             payload.action = ACTION_PAUSE.into();
-            payload.position = frame.position_ms.unwrap_or(0);
+            payload.position = frame
+                .position_ms
+                .map(|p| p.max(0))
+                .unwrap_or_else(|| bc_live_position(server, client));
         }
         "seek" => {
             let Some(position) = frame.position_ms else {
-                let error = ErrorFrame {
-                    kind: "error",
-                    error: "missing_position".into(),
-                    message: "Seek requires positionMs.".into(),
-                };
-                enqueue_json(client, &error);
+                bc_error(client, "missing_position", "Seek requires positionMs.");
                 return;
             };
             payload.action = ACTION_SEEK.into();
-            payload.position = position;
+            payload.position = position.max(0);
         }
         "setTrack" => {
             let Some(track) = frame.track.clone() else {
@@ -1660,30 +1849,66 @@ async fn handle_control(
             }
             payload.action = ACTION_CHANGE_TRACK.into();
             payload.track_info = Some(pb::TrackInfo::from(&incoming_track_info(&track)));
-            payload.position = frame.position_ms.unwrap_or(0);
-            payload.replace_queue = true;
-            let queue = frame.queue.clone().unwrap_or_default();
-            payload.queue = queue
-                .iter()
-                .map(|t| pb::TrackInfo::from(&incoming_track_info(t)))
-                .collect();
+            payload.position = frame.position_ms.unwrap_or(0).max(0);
+            autoplay_hint = Some(vec![track.from_autoplay]);
+            // Ronda 18: setTrack NO toca la cola. El cliente real manda la
+            // cola antes en un `setQueue` previo solo si difiere
+            // (PartySync.publish) y el `setTrack` lleva solo
+            // track+positionMs+isPlaying; antes esto ponía
+            // `replace_queue` con el `queue` del frame (vacío en campo) y
+            // borraba la upcoming en cada cambio de pista. Un `queue`
+            // heredado en el frame se ignora, como en el Go.
         }
         "setQueue" => {
+            // El cliente publica historial+actual+upcoming con
+            // `queueIndex` en su pista local (PartySync.publish, antes del
+            // setTrack si la pista cambió). Al núcleo solo va la upcoming:
+            // lo posterior al ancla. Ancla, como el Go: el índice del
+            // emisor si nombra la pista actual del núcleo; si no, la copia
+            // de la actual más cercana a ese índice. Si la actual no está
+            // en la lista (salto a otra cola: el setTrack viene detrás),
+            // el índice del emisor manda y la upcoming es lo posterior a
+            // su pista. Sin índice válido ni actual en la lista, toda la
+            // lista es upcoming. Cola vacía = upcoming vacía, aceptada
+            // (antes rebotaba con missing_track).
             let queue = frame.queue.clone().unwrap_or_default();
-            if queue.is_empty() {
-                let error = ErrorFrame {
-                    kind: "error",
-                    error: "missing_track".into(),
-                    message: "Queue must include tracks.".into(),
-                };
-                enqueue_json(client, &error);
-                return;
+            let (current, _upcoming, queue_title) =
+                bc_queue_snapshot(client).unwrap_or((None, Vec::new(), String::new()));
+            let sent_index = frame.queue_index.unwrap_or(-1);
+            let anchor: Option<usize> = match &current {
+                Some(current) => {
+                    let sent_names_current = usize::try_from(sent_index)
+                        .ok()
+                        .and_then(|i| queue.get(i))
+                        .is_some_and(|t| t.video_id == current.id());
+                    if sent_names_current {
+                        usize::try_from(sent_index).ok()
+                    } else {
+                        bc_nearest_index(&queue, current.id(), sent_index).or_else(|| {
+                            usize::try_from(sent_index)
+                                .ok()
+                                .filter(|&i| i < queue.len())
+                        })
+                    }
+                }
+                None => usize::try_from(sent_index)
+                    .ok()
+                    .filter(|&i| i < queue.len()),
+            };
+            let upcoming: Vec<_> = match anchor {
+                Some(anchor) => queue[anchor + 1..].to_vec(),
+                None => queue.clone(),
             }
+            .into_iter()
+            .take(BC_MAX_UPCOMING_QUEUE)
+            .collect();
             payload.action = ACTION_SYNC_QUEUE.into();
-            payload.queue = queue
+            payload.queue = upcoming
                 .iter()
                 .map(|t| pb::TrackInfo::from(&incoming_track_info(t)))
                 .collect();
+            payload.queue_title = queue_title;
+            autoplay_hint = Some(upcoming.iter().map(|t| t.from_autoplay).collect());
         }
         "queueAdd" => {
             let tracks = match (frame.tracks.clone(), frame.track.clone()) {
@@ -1716,118 +1941,155 @@ async fn handle_control(
                 send_direct_state(server, client).await;
                 return;
             }
-            payload.action = ACTION_QUEUE_ADD.into();
-            // Una adición por frame: la primera pista; las demás se aplican
-            // en cascada con acciones adicionales.
-            payload.track_info = Some(pb::TrackInfo::from(&incoming_track_info(&tracks[0])));
-            for extra in &tracks[1..] {
-                let mut extra_payload = pb::PlaybackActionPayload {
-                    action: ACTION_QUEUE_ADD.into(),
-                    track_info: Some(pb::TrackInfo::from(&incoming_track_info(extra))),
-                    ..Default::default()
-                };
-                if frame.play_next == Some(true) {
-                    extra_payload.insert_next = true;
-                }
-                let request = wire::encode_envelope(
-                    MSG_TYPE_PLAYBACK_ACTION,
-                    extra_payload.encode_to_vec(),
-                    0,
-                    false,
-                );
-                server.handle_message(client, request, received_at).await;
-            }
-            // Consumir la cola de errores intermedios para no acumularla.
-            while client.take_message().is_some() {}
-        }
-        "queueRemove" => {
-            payload.action = ACTION_QUEUE_REMOVE.into();
-            payload.track_id = frame.video_id.clone().unwrap_or_default();
-            if payload.track_id.is_empty() && frame.index.is_none() {
-                let error = ErrorFrame {
-                    kind: "error",
-                    error: "missing_track".into(),
-                    message: "Queue remove requires videoId or index.".into(),
-                };
-                enqueue_json(client, &error);
+            // AddUpcoming del Go sobre la upcoming del núcleo, en un solo
+            // sync_queue (antes: una acción por pista, con los extras
+            // aplicados ANTES que la primera — el lote quedaba invertido —
+            // y `insert_next` en cascada invertía también el playNext):
+            // - tope de 25 upcoming; sin hueco, `queue_full` visible;
+            // - duplicados manuales permitidos, incluso de la actual;
+            // - duplicados fromAutoplay filtrados (ya esperando o
+            //   repetidos en el lote: dos proveedores de AutoPlay a la vez
+            //   no duplican la estación); si todo el lote era eso, éxito
+            //   sin mutación, como el Go;
+            // - playNext inserta el lote al frente EN ORDEN; si no, al
+            //   final en orden. El lote se trunca a los huecos libres.
+            let (_current, upcoming, queue_title) =
+                bc_queue_snapshot(client).unwrap_or((None, Vec::new(), String::new()));
+            let slots = BC_MAX_UPCOMING_QUEUE.saturating_sub(upcoming.len());
+            if slots == 0 {
+                bc_error(client, "queue_full", "The upcoming queue is full.");
                 return;
             }
-            if payload.track_id.is_empty() {
-                // Traducción index → videoId desde la cola canónica.
-                let Some(room) = client.room() else { return };
-                let inner = room.inner.read();
-                let Some(track) = frame
-                    .index
-                    .and_then(|i| usize::try_from(i).ok())
-                    .and_then(|i| inner.state.queue().get(i))
-                else {
-                    drop(inner);
-                    let error = ErrorFrame {
-                        kind: "error",
-                        error: "not_found".into(),
-                        message: "Track is not in the upcoming queue.".into(),
-                    };
-                    enqueue_json(client, &error);
-                    return;
-                };
-                payload.track_id = track.id().to_string();
+            let mut waiting: std::collections::HashSet<&str> =
+                upcoming.iter().map(|t| t.id()).collect();
+            let mut to_add: Vec<bitchord::IncomingTrack> = Vec::new();
+            for track in &tracks {
+                if track.from_autoplay {
+                    if waiting.contains(track.video_id.as_str()) {
+                        continue;
+                    }
+                    waiting.insert(track.video_id.as_str());
+                }
+                to_add.push(track.clone());
             }
+            if to_add.is_empty() {
+                send_control_activity(server, client, "queueAdd").await;
+                broadcast_bc_state(server, client).await;
+                send_direct_state(server, client).await;
+                return;
+            }
+            to_add.truncate(slots);
+            let added: Vec<std::sync::Arc<TrackRecord>> = to_add
+                .iter()
+                .filter_map(|t| t.clone().into_core())
+                .collect();
+            if added.is_empty() {
+                bc_error(client, "invalid_track", "Track must include videoId.");
+                return;
+            }
+            let new_upcoming: Vec<_> = if frame.play_next == Some(true) {
+                added.iter().cloned().chain(upcoming).collect()
+            } else {
+                upcoming.iter().cloned().chain(added).collect()
+            };
+            let (sync_payload, flags) = bc_sync_queue_payload(&new_upcoming, &queue_title);
+            payload = sync_payload;
+            autoplay_hint = Some(flags);
+        }
+        "queueRemove" => {
+            // Solo upcoming, una copia (RemoveUpcoming del Go): el cliente
+            // manda videoId y se quita la primera copia esperando; si
+            // manda index (índice en la cola comunicada [actual,
+            // …upcoming]) se quita esa copia concreta. La actual (índice
+            // 0) no se puede quitar, y una pista que solo suena o ya sonó
+            // rebota con not_found visible en vez de borrar todas las
+            // copias en silencio como antes.
+            let video_id = frame.video_id.clone().unwrap_or_default();
+            if video_id.is_empty() && frame.index.is_none() {
+                bc_error(
+                    client,
+                    "missing_track",
+                    "Queue remove requires videoId or index.",
+                );
+                return;
+            }
+            let (current, mut upcoming, queue_title) =
+                bc_queue_snapshot(client).unwrap_or((None, Vec::new(), String::new()));
+            let offset = usize::from(current.is_some());
+            let target = match frame.index {
+                Some(index) => usize::try_from(index)
+                    .ok()
+                    .and_then(|i| i.checked_sub(offset))
+                    .filter(|&i| i < upcoming.len())
+                    .filter(|&i| video_id.is_empty() || upcoming[i].id() == video_id),
+                None => upcoming.iter().position(|t| t.id() == video_id),
+            };
+            let Some(target) = target else {
+                bc_error(client, "not_found", "Track is not in the upcoming queue.");
+                return;
+            };
+            upcoming.remove(target);
+            let (sync_payload, flags) = bc_sync_queue_payload(&upcoming, &queue_title);
+            payload = sync_payload;
+            autoplay_hint = Some(flags);
         }
         "queueClear" => {
+            // ClearUpcoming del Go: fuera la upcoming, la actual sigue.
             payload.action = ACTION_QUEUE_CLEAR.into();
         }
         "queueMove" => {
+            // MoveUpcoming del Go sobre la cola comunicada: from/to son
+            // índices en [actual, …upcoming] y ambos deben caer en la
+            // upcoming (con pista sonando, 1..=upcoming.len()). Si el
+            // from no nombra el videoId enviado, se mueve la primera
+            // copia upcoming de ese videoId, como el Go. from == to es
+            // éxito sin mutación. (El gate MayControl de arriba ya cerró
+            // el bypass de hostOnlyControl de esta ruta.)
             let (Some(from), Some(to)) = (frame.from_index, frame.to_index) else {
-                let error = ErrorFrame {
-                    kind: "error",
-                    error: "missing_indices".into(),
-                    message: "Queue move requires fromIndex and toIndex.".into(),
-                };
-                enqueue_json(client, &error);
+                bc_error(
+                    client,
+                    "missing_indices",
+                    "Queue move requires fromIndex and toIndex.",
+                );
                 return;
             };
-            let Some(room) = client.room() else { return };
-            // Recolocación sobre una copia + sync_queue con la nueva cola.
-            let request = {
-                let inner = room.inner.read();
-                let mut tracks = inner.state.queue().tracks().to_vec();
-                let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) else {
-                    drop(inner);
-                    let error = ErrorFrame {
-                        kind: "error",
-                        error: "invalid_move".into(),
-                        message: "Invalid queue indices.".into(),
-                    };
-                    enqueue_json(client, &error);
-                    return;
-                };
-                if from >= tracks.len() || to > tracks.len() || from == to {
-                    drop(inner);
-                    let error = ErrorFrame {
-                        kind: "error",
-                        error: "invalid_move".into(),
-                        message: "Invalid queue indices.".into(),
-                    };
-                    enqueue_json(client, &error);
-                    return;
+            let (current, mut upcoming, queue_title) =
+                bc_queue_snapshot(client).unwrap_or((None, Vec::new(), String::new()));
+            let offset = i64::from(current.is_some());
+            let video_id = frame.video_id.clone().unwrap_or_default();
+            let mut from_upcoming = from - offset;
+            if !video_id.is_empty() {
+                let names_it = usize::try_from(from_upcoming)
+                    .ok()
+                    .and_then(|i| upcoming.get(i))
+                    .is_some_and(|t| t.id() == video_id);
+                if !names_it {
+                    match upcoming.iter().position(|t| t.id() == video_id) {
+                        Some(i) => from_upcoming = i as i64,
+                        None => {
+                            bc_error(client, "not_found", "Track is not in the upcoming queue.");
+                            return;
+                        }
+                    }
                 }
-                let track = tracks.remove(from);
-                tracks.insert(to.min(tracks.len()), track);
-                let mut action = pb::PlaybackActionPayload {
-                    action: ACTION_SYNC_QUEUE.into(),
-                    queue: tracks
-                        .iter()
-                        .map(|t| pb::TrackInfo::from(&t.to_info()))
-                        .collect(),
-                    ..Default::default()
-                };
-                action.queue_title = inner.state.queue_title.clone();
-                wire::encode_envelope(MSG_TYPE_PLAYBACK_ACTION, action.encode_to_vec(), 0, false)
-            };
-            server.handle_message(client, request, received_at).await;
-            while client.take_message().is_some() {}
-            send_control_activity(server, client, "queueMove").await;
-            return;
+            }
+            let to_upcoming = to - offset;
+            let len = upcoming.len() as i64;
+            if from_upcoming < 0 || from_upcoming >= len || to_upcoming < 0 || to_upcoming >= len {
+                bc_error(client, "invalid_move", "Invalid queue indices.");
+                return;
+            }
+            if from_upcoming == to_upcoming {
+                send_control_activity(server, client, "queueMove").await;
+                broadcast_bc_state(server, client).await;
+                send_direct_state(server, client).await;
+                return;
+            }
+            let track = upcoming.remove(from_upcoming as usize);
+            upcoming.insert(to_upcoming as usize, track);
+            let (sync_payload, flags) = bc_sync_queue_payload(&upcoming, &queue_title);
+            payload = sync_payload;
+            autoplay_hint = Some(flags);
         }
         "next" | "previous" => {
             // Con anfitrión Metrolist el salto no avanza la cola global (solo
@@ -1965,120 +2227,79 @@ async fn handle_control(
             return;
         }
     }
-    if frame.play_next == Some(true) {
-        payload.insert_next = true;
-    }
     // BitChord trata el cambio de pista como parte de la reproducción: el
-    // fin de una canción se publica como `setTrack`+`isPlaying:true` (y el
-    // `Step(±1)` del Go aplica `SetTrack(..., isPlaying=true)`), con la
-    // posición a la que arrancar. El protocolo Metrolist, en cambio, deja la
-    // pista en pausa tras un cambio y la reanuda vía `buffer_ready`, así que
-    // el núcleo siempre deja `is_playing=false`. Sin el `PLAY` encadenado la
-    // música paraba al terminar cada canción y había que darle al play a
-    // mano. Se emite como acción de seguimiento inmediata (el mismo patrón
-    // de las pistas múltiples de `queueAdd`), heredando el emisor.
-    let follow_up_play = matches!(action.as_str(), "setTrack" | "next" | "previous")
-        && frame.is_playing.unwrap_or(false)
+    // fin de una canción se publica como `setTrack`+`isPlaying:true` y el
+    // `Step(±1)` del Go aplica `SetTrack(..., isPlaying=true)`. Sin
+    // opcionales, setTrack/next/previous quedan SONANDO como el Go
+    // (ronda 18; antes exigían isPlaying y positionMs explícitos y un
+    // next pelado dejaba la sala en pausa). El núcleo Metrolist pausa en
+    // cada cambio de pista, así que se encadena PLAY con la posición del
+    // frame (0 si no vino); si el frame pide pausa con positionMs, se
+    // encadena SEEK para conservar esa posición en pausa.
+    let track_change = matches!(action.as_str(), "setTrack" | "next" | "previous")
         && matches!(
             payload.action.as_str(),
             ACTION_CHANGE_TRACK | ACTION_SKIP_NEXT | ACTION_SKIP_PREV
-        )
-        && frame.position_ms.is_some_and(|pos| pos >= 0);
-    let request =
-        wire::encode_envelope(MSG_TYPE_PLAYBACK_ACTION, payload.encode_to_vec(), 0, false);
-    // `MayControl` del backend Go original: el host siempre puede; los demás
-    // pueden salvo que el host haya activado `hostOnlyControl`. Antes se
-    // re-enrutaba toda acción de un invitado a través del host del núcleo —
-    // que además muere si el host está desconectado (`inner.host` vacío) — y
-    // eso desincronizaba a los invitados (seguían oyendo su propia selección
-    // sin enterarse) porque el echo les confirmaba un cambio que el núcleo
-    // nunca aplicó al broadcast. Ahora la acción se aplica con la identidad
-    // del emisor y el núcleo la difunde a ambos protocolos.
-    let actor = {
-        let room = client.room();
-        match room {
-            Some(room) => {
-                let inner = room.inner.read();
-                if inner.is_host(client) || !inner.bc.host_only_control {
-                    client.clone()
-                } else {
-                    let blocked = ErrorFrame {
-                        kind: "error",
-                        error: "host_only".into(),
-                        message: "Only the host can control the music in this party.".into(),
-                    };
-                    enqueue_json(client, &blocked);
-                    return;
-                }
-            }
-            None => client.clone(),
-        }
-    };
-    server.handle_message(&actor, request, received_at).await;
-    // Acción de seguimiento `PLAY` cuando BitChord pidió el cambio de pista
-    // "ya reproduciendo" (fin de canción auto-publicado, next/previous): el
-    // `CHANGE_TRACK` del núcleo pausa siempre, así que aquí se reanuda con
-    // la posición que trajo el frame. Ronda 13: el notify del núcleo tras
-    // cada control encola `state`/`queue` al emisor (no solo errores), así
-    // que el gate mira ÚNICAMENTE un error real — el eco inofensivo se
-    // descarta y la cadena sigue.
-    let mut has_error = false;
-    while let Some(raw) = client.take_message() {
-        if let Ok(decoded) = wire::decode_request(raw)
-            && decoded.msg_type == MSG_TYPE_ERROR
-        {
-            has_error = true;
-        }
-    }
-    if follow_up_play && !has_error {
-        let play_payload = pb::PlaybackActionPayload {
-            action: ACTION_PLAY.into(),
-            track_id: frame
-                .track
-                .as_ref()
-                .map(|t| t.video_id.clone())
-                .unwrap_or_default(),
-            position: frame.position_ms.unwrap_or(0).clamp(0, i64::MAX),
-            ..Default::default()
-        };
-        let play_request = wire::encode_envelope(
-            MSG_TYPE_PLAYBACK_ACTION,
-            play_payload.encode_to_vec(),
-            0,
-            false,
         );
-        server
-            .handle_message(&actor, play_request, received_at)
-            .await;
-    }
-    // Difunde el estado resultante a los sockets BitChord de la sala (el
-    // broadcast Protobuf ya los excluye).
-    broadcast_bc_state(server, client).await;
-    // Confirmación directa al emisor: garantiza un frame `state` (0x81) en
-    // su socket incluso si el broadcast no le llegó (sala sin otros BC).
-    send_direct_state(server, client).await;
-    // Traslada el error de validación (si lo hay) a un frame JSON `error`.
-    if let Some(raw) = client.take_message() {
-        match wire::decode_request(raw.clone())
-            .ok()
-            .and_then(|m| (m.msg_type == MSG_TYPE_ERROR).then_some(m))
-        {
-            Some(error_reply) => {
-                if let Ok(error) = error_reply.decode_payload::<pb::ErrorPayload>() {
-                    let mapped = map_core_error(&error.code);
-                    let error_frame = ErrorFrame {
-                        kind: "error",
-                        error: mapped.into(),
-                        message: error.message,
-                    };
-                    enqueue_json(client, &error_frame);
-                }
+    let wants_playing = frame.is_playing.unwrap_or(true);
+    let follow_up = track_change.then(|| {
+        if wants_playing {
+            pb::PlaybackActionPayload {
+                action: ACTION_PLAY.into(),
+                track_id: frame
+                    .track
+                    .as_ref()
+                    .map(|t| t.video_id.clone())
+                    .unwrap_or_default(),
+                position: frame.position_ms.unwrap_or(0).max(0),
+                ..Default::default()
             }
-            None => {
-                // No era un error: re-encola para no perder el mensaje.
-                client.enqueue(raw);
+        } else {
+            pb::PlaybackActionPayload {
+                action: ACTION_SEEK.into(),
+                track_id: frame
+                    .track
+                    .as_ref()
+                    .map(|t| t.video_id.clone())
+                    .unwrap_or_default(),
+                position: frame.position_ms.unwrap_or(0).max(0),
+                ..Default::default()
             }
         }
+    });
+    // La acción se aplica con la identidad del emisor (MayControl ya se
+    // comprobó arriba; el núcleo lo reverifica bajo su lock) y con los
+    // niveles fromAutoplay que el protobuf no transporta.
+    let request = wire::DecodedRequest {
+        msg_type: MSG_TYPE_PLAYBACK_ACTION.into(),
+        payload: payload.encode_to_vec().into(),
+        request_id: 0,
+    };
+    let result = server
+        .playback_action_with_autoplay(client, &request, autoplay_hint)
+        .await;
+    let mut failure = result.err();
+    if failure.is_none()
+        && let Some(follow_up) = follow_up
+        && (wants_playing || frame.position_ms.is_some())
+    {
+        let follow_request = wire::DecodedRequest {
+            msg_type: MSG_TYPE_PLAYBACK_ACTION.into(),
+            payload: follow_up.encode_to_vec().into(),
+            request_id: 0,
+        };
+        if let Err(e) = server.playback_action(client, &follow_request).await {
+            failure = Some(e);
+        }
+    }
+    let _ = received_at;
+    // Difunde el estado resultante a los sockets BitChord de la sala (el
+    // broadcast Protobuf ya los excluye) y confirma al emisor.
+    broadcast_bc_state(server, client).await;
+    send_direct_state(server, client).await;
+    if let Some(failure) = failure {
+        bc_error(client, map_core_error(failure.code), &failure.message);
+        return;
     }
     send_control_activity(server, client, &action).await;
 }
@@ -2476,6 +2697,7 @@ fn incoming_track_info(track: &crate::bitchord::IncomingTrack) -> TrackInfo {
         duration: track.duration_ms,
         thumbnail: track.thumbnail_url.clone(),
         suggested_by: String::new(),
+        from_autoplay: track.from_autoplay,
     }
 }
 
@@ -2493,42 +2715,29 @@ fn map_core_error(code: &str) -> &'static str {
         "missing_max_members" => "missing_max_members",
         "user_not_found" => "not_found",
         "cannot_kick_self" => "bad_request",
+        "end_of_queue" => "end_of_queue",
+        "duplicate_track" | "duplicate_suggestion" => "duplicate_track",
+        "not_in_room" => "not_in_party",
+        "invalid_position" => "invalid_position",
         _ => "unknown_action",
     }
 }
 
-/// Resuelve la pista destino de un `Step(±1)` de BitChord (`next`/`previous`)
-/// sobre la cola del núcleo, con el mismo cursor que usa el `ACTION_SKIP_*`
-/// del núcleo: el índice de la pista actual dentro de la cola completa (−1 si
-/// no está). Devuelve `None` en fin/inicio de cola — el caso en el que el
-/// núcleo respondería `end_of_queue` igual que el Go, y no hay pista que
-/// pedir como sugerencia.
+/// Resuelve la pista destino de un `next` de BitChord sobre la upcoming
+/// del núcleo: su cabeza. `previous` no tiene destino en el modelo
+/// upcoming (sin historial) y devuelve `None`, así que el flujo normal
+/// rebota con `end_of_queue` visible. También `None` sin upcoming.
 async fn queue_step_track(
     _server: &Arc<Server>,
     client: &Arc<Client>,
     action: &str,
 ) -> Option<bitchord::IncomingTrack> {
-    let room = client.room()?;
-    let inner = room.inner.read();
-    let delta = if action == "next" { 1 } else { -1 };
-    let current_id = inner
-        .state
-        .current_track()
-        .map(|t| t.id().to_string())
-        .unwrap_or_default();
-    let current_index = inner
-        .state
-        .queue()
-        .iter()
-        .position(|t| t.id() == current_id)
-        .map(|i| i as i64)
-        .unwrap_or(-1);
-    let target = current_index + delta;
-    let queue_len = inner.state.queue().len() as i64;
-    if target < 0 || target >= queue_len {
+    if action != "next" {
         return None;
     }
-    let track = inner.state.queue().get(target as usize)?;
+    let room = client.room()?;
+    let inner = room.inner.read();
+    let track = inner.state.queue().first()?;
     let info = track.to_info();
     Some(bitchord::IncomingTrack {
         video_id: info.id,
@@ -2536,7 +2745,7 @@ async fn queue_step_track(
         artist: info.artist,
         duration_ms: info.duration,
         thumbnail_url: info.thumbnail,
-        from_autoplay: false,
+        from_autoplay: info.from_autoplay,
     })
 }
 
@@ -2569,10 +2778,13 @@ async fn suggest_to_metro_host(
     if is_guest {
         return false;
     }
-    // Colaboración solo con anfitrión Metrolist (protocolo con sugerencias):
-    // su presencia es la condición, la notificación al host la hace el
-    // núcleo dentro de `suggest_track` (SUGGESTION_RECEIVED).
-    if !host.filter(|h| !h.is_bitchord()).is_some() {
+    // Colaboración solo con anfitrión Metrolist de verdad (ni BitChord ni
+    // Mochy): ronda 18, un anfitrión Mochy se trataba como Metrolist y el
+    // invitado BitChord sugería en vez de encolar directo, aunque Mochy
+    // no tiene el invariante de solo-el-host ni banner de aprobación del
+    // mismo tipo. Con anfitrión Mochy/BitChord (o sin anfitrión) manda
+    // MayControl y la acción entra directa.
+    if !host.filter(|h| !h.is_bitchord() && !h.is_mochy()).is_some() {
         return false;
     }
     // Una sugerencia por pista (el núcleo deduplica por pista+usuario).

@@ -87,9 +87,14 @@ fn mutate(
         ));
     }
     let mut track_info = None;
+    // Acciones que cambian la cola upcoming: el broadcast adjunta la cola
+    // resultante (con `replace_queue` para que una cola vacía también se
+    // entienda como reemplazo y no como «sin cambios»).
     let queue_action = matches!(
         p.action.as_str(),
         ACTION_CHANGE_TRACK
+            | ACTION_SKIP_NEXT
+            | ACTION_SKIP_PREV
             | ACTION_QUEUE_ADD
             | ACTION_QUEUE_REMOVE
             | ACTION_QUEUE_CLEAR
@@ -130,13 +135,31 @@ fn mutate(
             let track = TrackRecord::new(track.into())
                 .ok_or_else(|| error("invalid_track_info", "Track must have ID and title"))?;
             let replacement = !p.queue.is_empty() || p.replace_queue;
+            // La cola del núcleo es SOLO upcoming (la actual va aparte, como
+            // dice el propio .proto en `replace_queue`). Sin reemplazo
+            // explícito, cambiar de pista no borra la cola: si la pista
+            // nueva estaba esperando, se consume su primera copia y todo lo
+            // anterior a ella (saltar a una pista posterior convierte las
+            // intermedias en historial, que el modelo upcoming no guarda).
+            // Excepción: un setTrack BitChord/Mochy de la misma pista que
+            // suena es reinicio/repeat — su setQueue previo ya ancló la
+            // upcoming tras la actual — y no debe comerse la copia
+            // duplicada que espera su turno. En Metrolist, en cambio, un
+            // change_track al mismo id ES el avance a la siguiente copia
+            // (semántica upstream) y sí la consume.
+            let same_as_current = inner
+                .state
+                .current_track()
+                .is_some_and(|t| t.id() == track.id())
+                && (client.is_bitchord() || client.is_mochy());
             let queue = if replacement {
                 QueueRecord::new(sanitize_queue(p.queue.into_iter().map(Into::into)))
-            } else if let Some(index) = inner
-                .state
-                .queue()
-                .iter()
-                .position(|t| t.id() == track.id())
+            } else if !same_as_current
+                && let Some(index) = inner
+                    .state
+                    .queue()
+                    .iter()
+                    .position(|t| t.id() == track.id())
             {
                 QueueRecord::new(inner.state.queue()[index + 1..].to_vec())
             } else {
@@ -157,54 +180,31 @@ fn mutate(
             track_info = Some(track);
         }
         ACTION_SKIP_NEXT | ACTION_SKIP_PREV => {
-            // `Step(±1)` del backend Go original: avanza (o retrocede) sobre
-            // la cola desde la pista actual. La posición del cursor es el
-            // índice de la pista actual en la cola (−1 si no está); el salto
-            // reemplaza la cola a partir del destino y es un cambio de pista
-            // completo (posición 0, sin autoplay). Antes esto era un no-op
-            // silencioso y "next" no hacía nada.
-            let delta = if p.action == ACTION_SKIP_NEXT { 1 } else { -1 };
-            let current = inner.state.current_track();
-            let current_id = current.map(|t| t.id().to_string()).unwrap_or_default();
-            let current_index = inner
-                .state
-                .queue()
-                .iter()
-                .position(|t| t.id() == current_id)
-                .map(|i| i as i64)
-                .unwrap_or(-1);
-            let target = current_index + delta;
-            let queue_len = inner.state.queue().len() as i64;
-            if target < 0 || target >= queue_len {
+            // Modelo upcoming: la cola guarda solo lo que viene después de
+            // la actual. `skip_next` consume la cabeza de la upcoming y la
+            // convierte en actual (la actual anterior sale del modelo: no
+            // hay historial). `skip_prev` no tiene destino en este modelo
+            // — el historial es la pérdida aceptada del upcoming — y
+            // rebota con `end_of_queue` visible en vez de fingir un salto.
+            // (Antes el salto dejaba la pista destino DENTRO de la cola,
+            // como si la cola incluyera la actual al estilo BitChord Go, y
+            // cada protocolo leía una cola distinta.)
+            if p.action == ACTION_SKIP_PREV {
                 return Err(error(
                     "end_of_queue",
-                    if delta > 0 {
-                        "Already at the end of the queue."
-                    } else {
-                        "Already at the beginning of the queue."
-                    },
+                    "Already at the beginning of the queue.",
                 ));
             }
-            let Some(track) = inner.state.queue().get(target as usize).cloned() else {
+            let Some(track) = inner.state.queue().first().cloned() else {
                 return Err(error("end_of_queue", "Already at the end of the queue."));
             };
-            let title = inner.state.queue_title.clone();
-            inner.state.set_queue(QueueRecord::new(
-                inner.state.queue()[target as usize..].to_vec(),
-            ));
-            inner.state.queue_title = title;
+            let rest = inner.state.queue()[1..].to_vec();
+            inner.state.set_queue(QueueRecord::new(rest));
             inner.state.set_current_track(Some(track.clone()));
             inner.state.position = 0;
             inner.state.is_playing = false;
             inner.state.last_update = now;
             p.track_id = track.id().to_owned();
-            p.queue = inner
-                .state
-                .queue()
-                .tracks()
-                .iter()
-                .map(|t| pb::TrackInfo::from(&t.to_info()))
-                .collect();
             track_info = Some(track);
         }
         ACTION_QUEUE_ADD => {
@@ -216,17 +216,13 @@ fn mutate(
             if inner.state.queue().len() >= MAX_QUEUE_SIZE {
                 return Err(error("queue_full", "Queue is full"));
             }
-            if inner
-                .state
-                .current_track()
-                .is_some_and(|t| t.id() == track.id())
-                || inner.state.queue().iter().any(|t| t.id() == track.id())
-            {
-                return Err(error(
-                    "duplicate_track",
-                    "Track is already playing or queued",
-                ));
-            }
+            // Duplicados permitidos en la upcoming (ronda 18): encolar dos
+            // veces la misma canción — o la que está sonando — es intención
+            // válida en BitChord («queueing a song twice is allowed», Go) y
+            // la cola Metrolist ya los representaba vía `sync_queue`. La
+            // deduplicación vive donde toca: sugerencias (una por usuario y
+            // pista) y el filtro anti-duplicado de AutoPlay del adaptador
+            // BitChord. Antes esto rebotaba con `duplicate_track`.
             if inner
                 .state
                 .queue()
@@ -252,13 +248,15 @@ fn mutate(
                     "Track ID is required for queue remove",
                 ));
             }
-            let queue = inner
-                .state
-                .queue()
-                .iter()
-                .filter(|t| t.id() != p.track_id)
-                .cloned()
-                .collect();
+            // Una sola copia: la primera de la upcoming. La actual nunca
+            // está en la cola, así que quitar «la que suena» solo puede
+            // quitar una copia futura, no parar la reproducción. Si no
+            // está, no-op (semántica Metrolist heredada; el adaptador
+            // BitChord valida antes y devuelve `not_found` visible).
+            let mut queue = inner.state.queue().tracks().to_vec();
+            if let Some(index) = queue.iter().position(|t| t.id() == p.track_id) {
+                queue.remove(index);
+            }
             inner.state.set_queue(QueueRecord::new(queue));
         }
         ACTION_QUEUE_CLEAR => inner.state.set_queue(QueueRecord::new(Vec::new())),
@@ -299,7 +297,12 @@ fn mutate(
         inner.last_host_sequence = p.host_sequence;
     }
     inner.state.revision = inner.state.revision.wrapping_add(1);
-    if p.action == ACTION_CHANGE_TRACK {
+    if matches!(
+        p.action.as_str(),
+        ACTION_CHANGE_TRACK | ACTION_SKIP_NEXT | ACTION_SKIP_PREV
+    ) {
+        // El salto también cambia la pista: sin esto, el `buffer_ready`
+        // del invitado Metrolist rebotaba con `stale_track` tras un next.
         inner.track_revision = inner.state.revision;
     }
     Ok(Some(PlaybackAction {
@@ -308,14 +311,16 @@ fn mutate(
         position: live_playback_position(&inner.state, now),
         track_info,
         insert_next: p.insert_next,
-        queue: (queue_action && !inner.state.queue().is_empty())
-            .then(|| inner.state.queue().clone()),
+        queue: queue_action.then(|| inner.state.queue().clone()),
         queue_title: inner.state.queue_title.clone(),
         volume: inner.state.volume,
         server_time: now,
         revision: inner.state.revision,
         captured_at_server_time: 0,
-        replace_queue: p.replace_queue,
+        // En acciones de cola el broadcast lleva la upcoming resultante
+        // completa; `replace_queue` distingue «cola vacía» de «sin cola
+        // en el frame» para quien lo honre fuera de change_track.
+        replace_queue: p.replace_queue || queue_action,
         origin_user_id: client.id(),
         host_sequence: 0,
     }))
@@ -325,6 +330,21 @@ impl Server {
         &self,
         client: &Arc<Client>,
         request: &DecodedRequest,
+    ) -> AppResult {
+        self.playback_action_with_autoplay(client, request, None)
+            .await
+    }
+
+    /// Igual que `playback_action`, con los niveles `fromAutoplay` de
+    /// BitChord que el protobuf no puede transportar: en `sync_queue`
+    /// alineados con la cola enviada; en `change_track` un único nivel
+    /// para la pista nueva. Se aplican bajo el mismo lock que la mutación,
+    /// antes de difundir, así ningún frame sale con el nivel equivocado.
+    pub(crate) async fn playback_action_with_autoplay(
+        &self,
+        client: &Arc<Client>,
+        request: &DecodedRequest,
+        autoplay_hint: Option<Vec<bool>>,
     ) -> AppResult {
         let room = client
             .room()
@@ -354,9 +374,39 @@ impl Server {
             if !may_control(&inner) {
                 return Err(error("not_host", "Only the host can control playback"));
             }
-            let Some(payload) = mutate(&mut inner, p, self.now_ms(), client)? else {
+            let queue_before = crate::bitchord_api::bc_queue_signature(&inner);
+            let Some(mut payload) = mutate(&mut inner, p, self.now_ms(), client)? else {
                 return Ok(());
             };
+            if let Some(flags) = autoplay_hint {
+                match payload.action.as_str() {
+                    ACTION_SYNC_QUEUE if flags.len() == inner.state.queue().len() => {
+                        let queue = QueueRecord::new(
+                            inner
+                                .state
+                                .queue()
+                                .tracks()
+                                .iter()
+                                .zip(&flags)
+                                .map(|(track, flag)| track.with_from_autoplay(*flag))
+                                .collect(),
+                        );
+                        inner.state.set_queue(queue.clone());
+                        payload.queue = Some(queue);
+                    }
+                    ACTION_CHANGE_TRACK if flags.len() == 1 => {
+                        if let Some(track) = inner.state.current_track().cloned() {
+                            let track = track.with_from_autoplay(flags[0]);
+                            inner.state.set_current_track(Some(track.clone()));
+                            payload.track_info = Some(track);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if crate::bitchord_api::bc_queue_signature(&inner) != queue_before {
+                inner.bc.queue_seq = inner.bc.queue_seq.wrapping_add(1);
+            }
             // Ronda 16, memoria anti-eco: cuando el núcleo aplica un cambio
             // de pista, la pista queda registrada como reproducida por el
             // emisor. La app BitChord publica el fin de una canción como

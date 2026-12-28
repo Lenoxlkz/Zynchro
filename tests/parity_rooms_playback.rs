@@ -727,15 +727,9 @@ async fn playback_validation_catalogue_preserves_state_and_sequence_on_failure()
             "invalid_track_info",
             "Track must have ID and title",
         ),
-        (
-            pb::PlaybackActionPayload {
-                action: "queue_add".into(),
-                track_info: Some(track("current")),
-                ..Default::default()
-            },
-            "duplicate_track",
-            "Track is already playing or queued",
-        ),
+        // Ronda 18: queue_add de la actual ya no es error (duplicados
+        // manuales permitidos en la upcoming); se cubre en
+        // queue_mutations_keep_duplicates_and_remove_one_match.
         (
             pb::PlaybackActionPayload {
                 action: "queue_remove".into(),
@@ -925,9 +919,10 @@ async fn every_mutating_action_consumes_sequence_and_skips_do_not() {
 }
 
 #[tokio::test]
-async fn skip_steps_through_queue_like_go() {
+async fn skip_next_consumes_upcoming_head() {
     let (s, room, host, guest) = fixture().await;
-    let queue = ["first", "second", "third"]
+    // Cola upcoming: la actual («first») va aparte, no dentro de la cola.
+    let queue = ["second", "third"]
         .iter()
         .map(|t| TrackRecord::new(track(t).into()).unwrap())
         .collect();
@@ -957,7 +952,7 @@ async fn skip_steps_through_queue_like_go() {
     }
     drain(&host);
     drain(&guest);
-    // La cola quedó a partir de "second": skip_prev rebota (principio).
+    // Sin historial en el modelo upcoming: skip_prev rebota (principio).
     action(
         &s,
         &host,
@@ -1074,7 +1069,7 @@ async fn advancing_queue_removes_only_prefix_through_first_repeated_current_id()
 }
 
 #[tokio::test]
-async fn queue_mutations_keep_duplicates_drop_invalid_entries_and_remove_all_matches() {
+async fn queue_mutations_keep_duplicates_drop_invalid_entries_and_remove_one_match() {
     let (s, room, host, guest) = fixture().await;
     action(
         &s,
@@ -1092,6 +1087,7 @@ async fn queue_mutations_keep_duplicates_drop_invalid_entries_and_remove_all_mat
         ["a", "a", "b"]
     );
     drain(&guest);
+    // Duplicado manual permitido (ronda 18): entra otra copia al final.
     action(
         &s,
         &host,
@@ -1102,11 +1098,12 @@ async fn queue_mutations_keep_duplicates_drop_invalid_entries_and_remove_all_mat
         },
     )
     .await;
-    error(
-        &host,
-        "duplicate_track",
-        "Track is already playing or queued",
+    let p: pb::PlaybackActionPayload = typed(&host, "sync_playback");
+    assert_eq!(
+        p.queue.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+        ["a", "a", "b", "a"]
     );
+    drain(&guest);
     action(
         &s,
         &host,
@@ -1131,12 +1128,13 @@ async fn queue_mutations_keep_duplicates_drop_invalid_entries_and_remove_all_mat
         },
     )
     .await;
+    // queue_remove quita UNA copia (la primera), no todas.
     let p: pb::PlaybackActionPayload = typed(&host, "sync_playback");
     assert_eq!(
         p.queue.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
-        ["front", "b"]
+        ["front", "a", "b", "a"]
     );
-    assert_eq!(room.inner.read().state.revision, 3);
+    assert_eq!(room.inner.read().state.revision, 4);
 }
 
 #[tokio::test]
@@ -1384,11 +1382,17 @@ async fn policy_tiers_receive_distinct_direct_snapshots_and_broadcasts_without_m
     .await;
     drain(&host);
     for c in &guests {
-        assert!(
-            typed::<pb::PlaybackActionPayload>(c, "sync_playback")
-                .queue
-                .is_empty()
+        // El broadcast lleva la upcoming vacía como reemplazo (ronda 18);
+        // el tier Rickroll la ve con su pista inyectada, como en el
+        // snapshot.
+        let p = typed::<pb::PlaybackActionPayload>(c, "sync_playback");
+        assert_eq!(
+            p.queue.len(),
+            if c.tier == UaTier::Rickroll { 1 } else { 0 },
+            "{:?}",
+            c.tier
         );
+        assert!(p.replace_queue);
     }
     let snapshot = zynchro::policy::policy_state(
         &room.inner.read().state,

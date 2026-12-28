@@ -36,7 +36,7 @@ impl TrackWire {
             artist: info.artist.clone(),
             thumbnail_url: (!info.thumbnail.is_empty()).then(|| info.thumbnail.clone()),
             duration_ms: (info.duration > 0).then_some(info.duration),
-            from_autoplay: false,
+            from_autoplay: info.from_autoplay,
         }
     }
 }
@@ -198,6 +198,7 @@ impl IncomingTrack {
             duration: self.duration_ms,
             thumbnail: self.thumbnail_url,
             suggested_by: String::new(),
+            from_autoplay: self.from_autoplay,
         };
         validation::sanitize_track_info(&mut info).then(|| TrackRecord::from_persisted(info))
     }

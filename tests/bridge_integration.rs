@@ -606,9 +606,8 @@ async fn json_controls_error_frames_and_queue_ops() {
         .send(Message::Text(r#"{"type":"syncQueue"}"#.into()))
         .await
         .unwrap();
-    // Ronda 13: el notify del núcleo emite un `queue` tras cada pista del
-    // queueAdd (y otro tras el syncQueue): se leen hasta el queue final
-    // con ambas pistas.
+    // Ronda 18: la cola comunicada es [actual, …upcoming] en orden exacto
+    // (sin ordenar los ids, que enmascaraba el orden invertido del lote).
     let mut ids: Vec<String> = Vec::new();
     for _ in 0..10 {
         let queue = ws_text_of(&mut bc_socket, "queue").await;
@@ -618,12 +617,11 @@ async fn json_controls_error_frames_and_queue_ops() {
             .iter()
             .map(|t| t["videoId"].as_str().unwrap().to_string())
             .collect();
-        ids.sort();
-        if ids == ["q1", "q2"] {
+        if ids == ["abc123", "q1", "q2"] {
             break;
         }
     }
-    assert_eq!(ids, ["q1", "q2"]);
+    assert_eq!(ids, ["abc123", "q1", "q2"]);
 
     // queueRemove por videoId.
     bc_socket
@@ -645,12 +643,11 @@ async fn json_controls_error_frames_and_queue_ops() {
             .iter()
             .map(|t| t["videoId"].as_str().unwrap().to_string())
             .collect();
-        ids.sort();
-        if ids == ["q2"] {
+        if ids == ["abc123", "q2"] {
             break;
         }
     }
-    assert_eq!(ids, ["q2"]);
+    assert_eq!(ids, ["abc123", "q2"]);
 
     // Acción desconocida → unknown_action.
     bc_socket
@@ -1021,7 +1018,7 @@ async fn bc_guest_actions_become_suggestions_to_metro_host() {
     let _welcome = ws_next_text(&mut bc_socket).await;
     bc_socket
         .send(Message::Text(
-            r#"{"type":"control","action":"setTrack","track":{"videoId":"trkBob","title":"Bob track","durationMs":200000},"queue":[{"videoId":"trkBob"},{"videoId":"trkNext"}],"positionMs":0,"isPlaying":true}"#
+            r#"{"type":"control","action":"setTrack","track":{"videoId":"trkBob","title":"Bob track","durationMs":200000},"positionMs":0,"isPlaying":true}"#
                 .into(),
         ))
         .await
