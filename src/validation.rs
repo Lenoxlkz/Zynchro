@@ -59,6 +59,10 @@ pub fn sanitize_track_info(track: &mut TrackInfo) -> bool {
     track.album = sanitize_string(&track.album, MAX_TRACK_ARTIST_LENGTH);
     track.thumbnail = sanitize_string(&track.thumbnail, MAX_TRACK_URL_LENGTH);
     track.suggested_by = sanitize_string(&track.suggested_by, MAX_USERNAME_LENGTH);
+    track.isrc = sanitize_string(&track.isrc, 64)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
     if track.title.is_empty() {
         track.title = sanitize_string(&track.id, MAX_TRACK_TITLE_LENGTH);
     }
@@ -330,6 +334,7 @@ mod tests {
             thumbnail: "x".repeat(3000),
             suggested_by: "s".repeat(60),
             from_autoplay: false,
+            isrc: "US-ABC-12-34567".into(),
             duration: -1,
         };
         assert!(sanitize_track_info(&mut t));

@@ -179,7 +179,14 @@ fn mutate(
                 inner.state.queue_title = p.queue_title;
             }
             inner.state.set_current_track(Some(track.clone()));
-            inner.state.position = 0;
+            // Mochy/BitChord publican el cambio con la posición a la que
+            // debe sonar (play con positionMs); Metrolist siempre arranca
+            // en 0 en su change_track (semántica upstream).
+            inner.state.position = if client.is_mochy() || client.is_bitchord() {
+                clamp_playback_position(p.position)
+            } else {
+                0
+            };
             inner.state.is_playing = false;
             inner.state.last_update = now;
             p.track_id = track.id().to_owned();
@@ -480,6 +487,17 @@ impl Server {
                 .collect::<Vec<_>>();
             (payload, clients)
         };
+        // Pausa/cambio/salto de cualquier protocolo cancela la barrera
+        // Mochy en curso: su start tardío no resucita lo ya mandado
+        // (ronda 20). El play Mochy abre su barrera después, con otra
+        // generación.
+        if matches!(
+            payload.action.as_str(),
+            ACTION_PAUSE | ACTION_CHANGE_TRACK | ACTION_SKIP_NEXT | ACTION_SKIP_PREV
+        ) && let Some(room) = clients.iter().find_map(|c| c.room())
+        {
+            crate::mochy_api::mochy_cancel_barrier(&room);
+        }
         broadcast_playback(&clients, &payload);
         // Sockets BitChord: el broadcast protobuf les es invisible (trama
         // binaria que su runner descarta) — se les emite `state`+`queue` en
@@ -501,6 +519,9 @@ impl Server {
             && let Some(room) = clients.iter().find_map(|c| c.room())
         {
             crate::mochy_api::broadcast_mochy_state_from(self, &room);
+            // Precarga `next` desde la cola del núcleo cuando manda
+            // otro protocolo (ronda 20).
+            crate::mochy_api::broadcast_mochy_next_from(self, &room);
         }
         Ok(())
     }

@@ -32,6 +32,11 @@ pub struct TrackInfo {
     /// cada reconcile y republicaba `setQueue` sin parar.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_autoplay: bool,
+    /// ISRC que Mochy comparte en su `SharedTrack`; el protobuf de
+    /// Metrolist no tiene campo, así que viaja solo en el modelo interno
+    /// y la persistencia (como `from_autoplay`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub isrc: String,
 }
 
 impl From<pb::TrackInfo> for TrackInfo {
@@ -45,6 +50,7 @@ impl From<pb::TrackInfo> for TrackInfo {
             thumbnail: t.thumbnail,
             suggested_by: t.suggested_by,
             from_autoplay: false,
+            isrc: String::new(),
         }
     }
 }
@@ -70,6 +76,7 @@ pub struct TrackRecord {
     /// `from_autoplay` no cabe en el protobuf codificado en `encoded`, así
     /// que se guarda aparte y se reinyecta en `to_info()`.
     from_autoplay: bool,
+    isrc: String,
     info: OnceLock<Box<TrackInfo>>,
 }
 impl Deref for TrackRecord {
@@ -91,6 +98,7 @@ impl TrackRecord {
             encoded: pb::TrackInfo::from(&info).encode_to_vec().into(),
             id_len,
             from_autoplay: info.from_autoplay,
+            isrc: info.isrc.clone(),
             info: OnceLock::new(),
         })
     }
@@ -108,10 +116,14 @@ impl TrackRecord {
             .expect("stored track was encoded by prost")
             .into();
         info.from_autoplay = self.from_autoplay;
+        info.isrc = self.isrc.clone();
         info
     }
     pub fn from_autoplay(&self) -> bool {
         self.from_autoplay
+    }
+    pub fn isrc(&self) -> &str {
+        &self.isrc
     }
     /// Copia con otro nivel de cola BitChord (ver `TrackInfo::from_autoplay`).
     pub fn with_from_autoplay(&self, from_autoplay: bool) -> Arc<Self> {
@@ -160,6 +172,7 @@ impl QueueRecord {
             // El nivel BitChord no viaja en el protobuf: dos colas que solo
             // difieren en `from_autoplay` no son la misma cola.
             track.from_autoplay().hash(&mut hasher);
+            track.isrc().hash(&mut hasher);
         }
         let hash = hasher.finish();
         let mut entries = cache.entries.lock();

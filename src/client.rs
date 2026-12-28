@@ -82,6 +82,11 @@ pub struct Client {
     /// Puente Mochy (l2g): mismo tratamiento que BitChord — frames JSON
     /// en el socket, no tramas Protobuf del núcleo.
     pub(crate) is_mochy: AtomicBool,
+    /// Espectador Mochy (spectate): recibe broadcasts sin asiento y sus
+    /// frames de control rebotan con error `spectator` (ronda 20).
+    pub(crate) is_mochy_spectator: AtomicBool,
+    /// Último `pos` Mochy aceptado (rate-limit de relay, ronda 20).
+    mochy_last_pos: Mutex<Option<Instant>>,
     /// Instante en que este cliente ocupó un asiento vía REST sin socket
     /// (BitChord). Si nunca abre el WebSocket (`framed` sigue en falso), el
     /// asiento expira tras `REST_SEAT_TTL` (ver lifecycle).
@@ -117,6 +122,8 @@ impl Client {
             last_ping_sent: AtomicI64::new(0),
             is_bitchord: AtomicBool::new(false),
             is_mochy: AtomicBool::new(false),
+            is_mochy_spectator: AtomicBool::new(false),
+            mochy_last_pos: Mutex::new(None),
             rest_seat_since: Mutex::new(None),
         })
     }
@@ -150,6 +157,77 @@ impl Client {
     }
     pub(crate) fn mark_mochy(&self) {
         self.is_mochy.store(true, Ordering::Relaxed);
+    }
+    pub fn is_mochy_spectator(&self) -> bool {
+        self.is_mochy_spectator.load(Ordering::Relaxed)
+    }
+    pub(crate) fn mark_mochy_spectator(&self, spectator: bool) {
+        self.is_mochy_spectator.store(spectator, Ordering::Relaxed);
+    }
+    /// Rate-limit del relay `pos` Mochy: un frame aceptado cada
+    /// `interval`; el resto se descarta en silencio (sin error, para no
+    /// amplificar la ráfaga con respuestas).
+    pub(crate) fn mochy_pos_allowed(&self, interval: std::time::Duration) -> bool {
+        let now = Instant::now();
+        let mut last = self.mochy_last_pos.lock();
+        if last.is_some_and(|at| now.duration_since(at) < interval) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+    /// Extrae los errores Protobuf del núcleo encolados para este
+    /// cliente (los adaptadores JSON los traducen a su frame `error`;
+    /// antes se perdían o `take_message` se comía los frames JSON que
+    /// hubiera delante). Conserva el resto de la cola intacta.
+    pub(crate) fn take_core_errors(&self) -> Vec<(String, String)> {
+        let mut queue = self.outbound.lock();
+        let mut errors = Vec::new();
+        let mut kept = VecDeque::new();
+        while let Some(frame) = queue.messages.pop_front() {
+            // Frame texto JSON (0x81) de un adaptador: se conserva.
+            if frame.first() == Some(&0x81) {
+                kept.push_back(frame);
+                continue;
+            }
+            let payload = if self.framed.load(Ordering::Relaxed) {
+                let header = crate::websocket::header_len(&frame);
+                frame.slice(header.min(frame.len())..)
+            } else {
+                frame.clone()
+            };
+            match wire::decode_request(payload) {
+                Ok(decoded) if decoded.msg_type == MSG_TYPE_ERROR => {
+                    if let Ok(e) = decoded.decode_payload::<pb::ErrorPayload>() {
+                        errors.push((e.code, e.message));
+                    }
+                    queue.queued_bytes = queue
+                        .queued_bytes
+                        .saturating_sub(frame.len().saturating_sub(2));
+                }
+                // Otro Protobuf para un socket JSON: indigerible, fuera.
+                _ if self.is_mochy() || self.is_bitchord() => {
+                    queue.queued_bytes = queue
+                        .queued_bytes
+                        .saturating_sub(frame.len().saturating_sub(2));
+                }
+                _ => kept.push_back(frame),
+            }
+        }
+        queue.messages = kept;
+        errors
+    }
+    /// Saca el siguiente frame de salida descontando sus bytes de la
+    /// contabilidad (los bucles JSON lo usan para que `queued_bytes`
+    /// no crezca sin bajar, ronda 20).
+    pub(crate) fn pop_outbound(&self) -> Option<Bytes> {
+        let mut queue = self.outbound.lock();
+        let frame = queue.messages.pop_front()?;
+        let header = crate::websocket::header_len(&frame);
+        queue.queued_bytes = queue
+            .queued_bytes
+            .saturating_sub(frame.len().saturating_sub(header));
+        Some(frame)
     }
     /// Marca/renueva el inicio del TTL de asiento REST sin socket.
     pub(crate) fn mark_rest_seat(&self) {

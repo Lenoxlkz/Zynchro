@@ -60,13 +60,8 @@ pub(crate) fn assign_host(inner: &mut RoomInner, host: Option<Arc<Client>>) -> H
             // hostKey con el que reclamar su asiento al reconectar.
             inner.mochy = Some(crate::mochy_api::MochyRoomExt {
                 size: 4,
-                room_based: false,
-                password: String::new(),
-                host_key: String::new(),
                 seats: vec![None; 4],
-                avatars: HashMap::new(),
-                pending_ready: HashMap::new(),
-                start_at: None,
+                ..crate::mochy_api::MochyRoomExt::default()
             });
         }
         inner.mochy.as_mut().map(|ext| {
@@ -111,6 +106,11 @@ pub(crate) fn deliver_host_change(
     }
 }
 pub(crate) fn remove_user_data(inner: &mut RoomInner, id: &str) {
+    // Limpieza Mochy en leave/kick/expiración (ronda 20): asiento,
+    // avatar/handle, posición y pendiente de barrera fuera.
+    if let Some(ext) = &mut inner.mochy {
+        ext.forget_member(id);
+    }
     inner.notices.remove(id);
     inner
         .suggestions
@@ -239,6 +239,18 @@ impl Server {
     }
     pub async fn remove_client(&self, client: &Arc<Client>) {
         client.close(0, "");
+        // Espectador Mochy: fuera de la lista de broadcasts (ronda 20).
+        if client.is_mochy_spectator() {
+            if let Some(room) = client.room() {
+                let mut inner = room.inner.write();
+                if let Some(ext) = &mut inner.mochy {
+                    ext.spectators
+                        .retain(|w| w.upgrade().is_some_and(|c| !Arc::ptr_eq(&c, client)));
+                }
+            }
+            client.mark_mochy_spectator(false);
+            client.identity.write().room = Weak::new();
+        }
         if client.room().is_none() {
             self.remove_pending_join(client).await;
         }
@@ -277,6 +289,13 @@ impl Server {
                 claimed: false,
             };
             inner.clients.remove(&id);
+            // Desconexión en plena barrera: su ready ya no bloquea el
+            // arranque del resto (ronda 20). Asiento/avatar quedan para
+            // el rejoin dentro de la gracia; la posición no.
+            if let Some(ext) = &mut inner.mochy {
+                ext.pending_ready.remove(&id);
+                ext.positions.remove(&id);
+            }
             inner.disconnected.insert(id.clone(), session.clone());
             for user in &mut inner.state.users {
                 if user.user_id == id {
@@ -563,13 +582,24 @@ impl Server {
             (members, pending)
         };
         for client in members {
-            client.send(
-                MSG_TYPE_KICKED,
-                &pb::KickedPayload {
-                    reason: reason.into(),
-                },
-                0,
-            );
+            // Bye traducido a cada cara (ronda 20): Mochy/BitChord no
+            // leen el kicked Protobuf.
+            if client.is_mochy() {
+                crate::mochy_api::mochy_enqueue_json(
+                    &client,
+                    &serde_json::json!({ "t": "bye", "reason": reason }),
+                );
+            } else if client.is_bitchord() {
+                crate::bitchord_api::bc_enqueue_bye(&client, reason, reason);
+            } else {
+                client.send(
+                    MSG_TYPE_KICKED,
+                    &pb::KickedPayload {
+                        reason: reason.into(),
+                    },
+                    0,
+                );
+            }
             client.identity.write().room = Weak::new();
         }
         for client in pending {

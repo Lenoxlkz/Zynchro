@@ -27,6 +27,7 @@ use crate::{
     config::*,
     model::*,
     server::{HostFace, Room, Server},
+    validation::{sanitize_string, valid_track_id},
     wire::{self, pb},
 };
 use bytes::Bytes;
@@ -34,8 +35,8 @@ use http::{Request, Response, StatusCode, header};
 use http_body_util::Full;
 use prost::Message;
 use std::{
-    collections::HashMap,
-    sync::{Arc, atomic::Ordering},
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Weak, atomic::Ordering},
     time::Duration,
 };
 
@@ -57,28 +58,125 @@ pub const MOCHY_BARRIER_MS: u64 = 6_000;
 pub const MOCHY_MAX_MESSAGE_BYTES: usize = 16_384;
 /// Ráfaga máxima por ventana de 5 s (`BurstLimit` de `LocalRoom`).
 pub const MOCHY_BURST_LIMIT: usize = 80;
+/// Ventana del límite de ráfaga.
+pub const MOCHY_BURST_WINDOW: Duration = Duration::from_secs(5);
+/// Plazo para el primer `hello` tras abrir el WS (ronda 20: antes un
+/// socket mudo ocupaba conexión hasta el idle de 15 min).
+pub const MOCHY_HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Intervalo mínimo entre frames `pos` retransmitidos por cliente.
+pub const MOCHY_POS_INTERVAL: Duration = Duration::from_millis(125);
 
-/// Extensión de sala para el protocolo Mochy l2g (viva solo cuando la sala
-/// nació por su REST, como el resto de extensiones de protocolo): tamaño
-/// pedido, modo roomBased, password de sala, hostKey rotatorio y asientos.
+/// Posición espacial de un miembro en la sala roomBased (`pos` l2g).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MochyPos {
+    pub x: f64,
+    pub z: f64,
+    pub yaw: f64,
+}
+
+/// Extensión de sala para el protocolo Mochy l2g: tamaño pedido, modo
+/// roomBased, password de sala, hostKey rotatorio, asientos, barrera de
+/// arranque con generación, velocidad, siguiente pista anunciada,
+/// posiciones y espectadores. Vive en memoria (como el resto de
+/// extensiones); se crea al nacer la sala por REST Mochy o, sin cupo,
+/// cuando el primer socket Mochy entra en una sala de otro protocolo.
 #[derive(Clone, Debug)]
 pub struct MochyRoomExt {
     pub size: i64,
+    /// ¿`size` es cupo duro de sala? Solo si la sala nació Mochy o su
+    /// anfitrión Mochy lo fijó con `settings{size}` (ronda 20): una sala
+    /// nacida en Metrolist/BitChord no se capa retroactivamente por el
+    /// size de presentación que ve la cara Mochy.
+    pub size_cap: bool,
     pub room_based: bool,
     pub password: String,
     pub host_key: String,
     pub seats: Vec<Option<String>>,
-    /// Metadatos de presentación (avatar/handle) por memberId, tal como los
-    /// trae el `hello` (Mochy solo los envía en salas locales; si llegan,
-    /// los members del `welcome`/`members` los muestran).
+    /// Metadatos de presentación (avatar/handle) por memberId, tal como
+    /// los trae el `hello` (Mochy solo los envía en salas locales; si
+    /// llegan, los members del `welcome`/`members` los muestran).
     pub avatars: HashMap<String, (String, String)>,
+    /// Posición espacial por memberId (`pos`), para members/welcome.
+    pub positions: HashMap<String, MochyPos>,
+    /// Espectadores sin asiento que reciben los broadcasts de la sala.
+    pub spectators: Vec<Weak<Client>>,
+    /// Siguiente pista anunciada (`next` limpio del anfitrión o cabeza
+    /// de la cola del núcleo), para welcome y precarga.
+    pub next_track: Option<serde_json::Value>,
+    /// ISRC por trackId visto en frames Mochy: el protobuf no lo
+    /// transporta y el primer broadcast del núcleo sale antes de que el
+    /// adaptador lo reinyecte en el registro (ronda 20).
+    pub isrc_by_track: HashMap<String, String>,
+    /// Velocidad de reproducción fijada por el anfitrión (`state.speed`).
+    pub speed: f64,
     /// Barrera de arranque: invitados que aún no han respondido `ready`
-    /// al `load` de la pista actual (memberId → instante del envío).
+    /// al `load` de la generación vigente (memberId → instante).
     pub pending_ready: HashMap<String, i64>,
-    /// Instantante de arranque común (`atServerMs`) de la pista actual, si
-    /// la barrera lo fijó — el `state` l2g lo lleva como `at` para que la
-    /// app calcule la posición con el reloj del servidor.
+    /// Generación de la barrera: cada play/resume/pausa/cambio la mueve;
+    /// un `ready` o un `start` de una generación vieja se ignora y nunca
+    /// resucita una pausa o una pista ya cambiada (ronda 20).
+    pub barrier_gen: u64,
+    /// Revisión del núcleo al abrir la barrera vigente.
+    pub barrier_rev: Option<u64>,
+    /// Pista y posición que la barrera vigente debe arrancar.
+    pub barrier_track_id: String,
+    pub barrier_position: i64,
+    /// ¿Hay una barrera esperando `ready`? (el `waiting` del state).
+    pub barrier_waiting: bool,
+    /// Instantante de arranque común (`atServerMs`) de la pista actual,
+    /// si la barrera lo fijó — el `state` l2g lo lleva como `at` mientras
+    /// es futuro para que la app calcule la posición exacta.
     pub start_at: Option<i64>,
+}
+
+impl Default for MochyRoomExt {
+    fn default() -> Self {
+        Self {
+            size: 4,
+            size_cap: false,
+            room_based: false,
+            password: String::new(),
+            host_key: String::new(),
+            seats: vec![None; 4],
+            avatars: HashMap::new(),
+            positions: HashMap::new(),
+            spectators: Vec::new(),
+            next_track: None,
+            isrc_by_track: HashMap::new(),
+            speed: 1.0,
+            pending_ready: HashMap::new(),
+            barrier_gen: 0,
+            barrier_rev: None,
+            barrier_track_id: String::new(),
+            barrier_position: 0,
+            barrier_waiting: false,
+            start_at: None,
+        }
+    }
+}
+
+impl MochyRoomExt {
+    /// Limpia todo rastro de un miembro (leave/kick/expiración): asiento,
+    /// avatar/handle, posición y pendiente de barrera.
+    pub fn forget_member(&mut self, id: &str) {
+        for seat in self.seats.iter_mut() {
+            if seat.as_deref() == Some(id) {
+                *seat = None;
+            }
+        }
+        self.avatars.remove(id);
+        self.positions.remove(id);
+        self.pending_ready.remove(id);
+    }
+    /// Cancela la barrera vigente moviendo la generación: la tarea que
+    /// la esperaba verá otra generación y no emitirá `start`.
+    pub fn cancel_barrier(&mut self) {
+        self.barrier_gen = self.barrier_gen.wrapping_add(1);
+        self.pending_ready.clear();
+        self.barrier_waiting = false;
+        self.barrier_rev = None;
+        self.start_at = None;
+    }
 }
 
 // ------------------------------ REST /l2g --------------------------------
@@ -233,13 +331,14 @@ impl Server {
             let mut inner = room.inner.write();
             inner.mochy = Some(MochyRoomExt {
                 size,
+                // Sala nacida Mochy: su size es cupo duro para todos los
+                // protocolos (ronda 20).
+                size_cap: true,
                 room_based,
                 password,
                 host_key: host_key.clone(),
                 seats: vec![None; size as usize],
-                avatars: HashMap::new(),
-                pending_ready: HashMap::new(),
-                start_at: None,
+                ..MochyRoomExt::default()
             });
         }
         self.remove_client(&client).await;
@@ -383,6 +482,11 @@ pub(crate) async fn run_mochy_socket(
     let mut fragmented = false;
     let mut deadline = tokio::time::Instant::now()
         + Duration::from_millis(crate::bitchord_api::BC_IDLE_TIMEOUT_MS);
+    // Ronda 20: plazo para el primer hello y límite de ráfaga
+    // (BurstLimit de LocalRoom), antes definidos pero no aplicados.
+    let hello_deadline = tokio::time::Instant::now() + MOCHY_HELLO_TIMEOUT;
+    let mut welcomed = false;
+    let mut burst: VecDeque<tokio::time::Instant> = VecDeque::new();
     let timer = tokio::time::sleep_until(crate::websocket::idle_timer_deadline(deadline));
     tokio::pin!(timer);
     loop {
@@ -391,11 +495,9 @@ pub(crate) async fn run_mochy_socket(
         }
         // Despachar la cola de salida: tramas WS ya construidas (texto JSON).
         loop {
-            let frame = {
-                let mut queue = client.outbound.lock();
-                queue.messages.pop_front()
+            let Some(frame) = client.pop_outbound() else {
+                break;
             };
-            let Some(frame) = frame else { break };
             if !matches!(frame.first(), Some(0x81)) {
                 continue;
             }
@@ -450,7 +552,23 @@ pub(crate) async fn run_mochy_socket(
                             payload.to_vec().into()
                         };
                         fragments.clear();
-                        handle_mochy_frame(&server, &client, data).await;
+                        // Límite de ráfaga: 80 frames / 5 s por socket.
+                        let now = tokio::time::Instant::now();
+                        while burst
+                            .front()
+                            .is_some_and(|at| now.duration_since(*at) >= MOCHY_BURST_WINDOW)
+                        {
+                            burst.pop_front();
+                        }
+                        burst.push_back(now);
+                        if burst.len() > MOCHY_BURST_LIMIT {
+                            mochy_error(&client, "burst_limit", None);
+                            client.close(4008, "burst_limit");
+                            // Sin break: la siguiente vuelta drena el
+                            // error y emite el close bien formado.
+                        } else if handle_mochy_frame(&server, &client, data).await {
+                            welcomed = true;
+                        }
                     }
                 }
                 8 => {
@@ -493,10 +611,25 @@ pub(crate) async fn run_mochy_socket(
         if now >= deadline {
             break;
         }
-        if timer.deadline() <= now {
+        if !welcomed && now >= hello_deadline {
+            mochy_error(&client, "hello_timeout", Some("hello"));
+            client.close(4008, "hello_timeout");
+            // Drenar el error antes de cerrar (siguiente vuelta lo escribe
+            // y el bloque is_closed emite el close).
+            if client.is_closed() {
+                continue;
+            }
+            break;
+        }
+        let wake = if welcomed {
+            deadline
+        } else {
+            deadline.min(hello_deadline)
+        };
+        if timer.deadline() <= now || timer.deadline() > wake {
             timer
                 .as_mut()
-                .reset(crate::websocket::idle_timer_deadline(deadline));
+                .reset(crate::websocket::idle_timer_deadline(wake));
         }
         if client.is_closed() {
             continue;
@@ -516,10 +649,22 @@ pub(crate) async fn run_mochy_socket(
 }
 
 /// Encola un frame JSON (trama texto) en la cola de salida del cliente.
+/// Con la cola llena (ronda 20) un frame crítico (`start`/`load`/`bye`/
+/// `welcome`) desaloja frames superseded (`pos`/`state`/`members`/
+/// `suggestions`/`next`) y, si ni así cabe, cierra el socket para que
+/// reconecte y resincronice — antes el `start` se perdía en silencio y
+/// la sala quedaba muda para ese invitado. Un `pos` con cola llena se
+/// descarta sin más (es efímero).
 pub(crate) fn mochy_enqueue_json(client: &Client, frame: &impl serde::Serialize) -> bool {
     let Ok(json) = serde_json::to_vec(frame) else {
         return false;
     };
+    // Tipo del frame para la política de desalojo (sin reparsear: se
+    // busca el discriminador en los primeros bytes).
+    let kind = serde_json::from_slice::<serde_json::Value>(&json)
+        .ok()
+        .and_then(|v| v["t"].as_str().map(str::to_owned))
+        .unwrap_or_default();
     let mut out = bytes::BytesMut::with_capacity(json.len() + 10);
     out.extend_from_slice(&[0x81, 0]);
     match json.len() {
@@ -541,29 +686,77 @@ pub(crate) fn mochy_enqueue_json(client: &Client, frame: &impl serde::Serialize)
     }
     let frame = out.freeze();
     let mut queue = client.outbound.lock();
-    if client.is_closed() || queue.messages.len() >= SEND_QUEUE_CAPACITY {
+    if client.is_closed() {
         return false;
     }
+    if queue.messages.len() >= SEND_QUEUE_CAPACITY {
+        let critical = matches!(
+            kind.as_str(),
+            "start" | "load" | "bye" | "welcome" | "error"
+        );
+        if !critical {
+            return false;
+        }
+        // Desalojar frames viejos superseded hasta hacer hueco.
+        let mut kept = VecDeque::new();
+        while let Some(old) = queue.messages.pop_front() {
+            let header = crate::websocket::header_len(&old);
+            let body = &old[header.min(old.len())..];
+            let old_kind = serde_json::from_slice::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| v["t"].as_str().map(str::to_owned))
+                .unwrap_or_default();
+            if matches!(
+                old_kind.as_str(),
+                "pos" | "state" | "members" | "suggestions" | "next" | "pong"
+            ) && queue.messages.len() + kept.len() >= SEND_QUEUE_CAPACITY - 1
+            {
+                queue.queued_bytes = queue.queued_bytes.saturating_sub(body.len());
+            } else {
+                kept.push_back(old);
+            }
+        }
+        queue.messages = kept;
+        if queue.messages.len() >= SEND_QUEUE_CAPACITY {
+            // Ni desalojando cabe: cerrar para resincronizar al
+            // reconectar, nunca perder un start en silencio.
+            drop(queue);
+            client.close(1013, "slow_consumer");
+            return false;
+        }
+    }
+    queue.queued_bytes = queue.queued_bytes.saturating_add(json.len());
     queue.messages.push_back(frame);
     drop(queue);
     client.notify.notify_one();
     true
 }
 
-/// Procesa una trama JSON completa del WS Mochy.
-pub(crate) async fn handle_mochy_frame(server: &Arc<Server>, client: &Arc<Client>, payload: Bytes) {
+/// Procesa una trama JSON completa del WS Mochy. Devuelve `true` si el
+/// frame fue un `hello` que dejó al socket dentro (miembro o
+/// espectador), para el plazo de hello del bucle.
+pub(crate) async fn handle_mochy_frame(
+    server: &Arc<Server>,
+    client: &Arc<Client>,
+    payload: Bytes,
+) -> bool {
     if payload.len() > MOCHY_MAX_MESSAGE_BYTES {
         mochy_error(client, "too_large", None);
-        return;
+        return false;
     }
     let message: serde_json::Value = match serde_json::from_slice(&payload) {
         Ok(message) => message,
         Err(_) => {
             mochy_error(client, "bad_message", None);
-            return;
+            return false;
         }
     };
     let kind = message["t"].as_str().unwrap_or_default().to_owned();
+    // Espectador: solo ping/hello/leave; el resto rebota visible.
+    if client.is_mochy_spectator() && !matches!(kind.as_str(), "ping" | "hello" | "leave") {
+        mochy_error(client, "spectator", Some(&kind));
+        return false;
+    }
     match kind.as_str() {
         "ping" => {
             let t0 = message["t0"].as_i64().unwrap_or(0);
@@ -575,15 +768,48 @@ pub(crate) async fn handle_mochy_frame(server: &Arc<Server>, client: &Arc<Client
                     "ts": server.now_ms(),
                 }),
             );
+            false
         }
-        "hello" => mochy_hello(server, client, &message).await,
-        "seat" => mochy_seat(server, client, &message).await,
-        "ready" => mochy_ready(server, client, &message).await,
-        "suggest" => mochy_suggest(server, client, &message).await,
-        "unsuggest" => mochy_unsuggest(server, client, &message).await,
-        "leave" => mochy_leave(server, client).await,
-        _ if is_host_control(&kind) => mochy_host_control(server, client, &message).await,
-        _ => mochy_error(client, "unknown", Some(&kind)),
+        "hello" => {
+            mochy_hello(server, client, &message).await;
+            client.room().is_some() || client.is_mochy_spectator()
+        }
+        "seat" => {
+            mochy_seat(server, client, &message).await;
+            false
+        }
+        "pos" => {
+            mochy_pos(server, client, &message);
+            false
+        }
+        "ready" => {
+            mochy_ready(server, client, &message).await;
+            false
+        }
+        "suggest" => {
+            mochy_suggest(server, client, &message).await;
+            false
+        }
+        "unsuggest" => {
+            mochy_unsuggest(server, client, &message).await;
+            false
+        }
+        "approve" => {
+            mochy_approve(server, client, &message).await;
+            false
+        }
+        "leave" => {
+            mochy_leave(server, client).await;
+            false
+        }
+        _ if is_host_control(&kind) => {
+            mochy_host_control(server, client, &message).await;
+            false
+        }
+        _ => {
+            mochy_error(client, "unknown", Some(&kind));
+            false
+        }
     }
 }
 
@@ -637,6 +863,238 @@ fn mochy_error(client: &Client, code: &str, about: Option<&str>) {
     mochy_enqueue_json(client, &frame);
 }
 
+/// `cleanTrack` de LocalRoom: valida y sanea un SharedTrack entrante.
+/// `None` si el `yt` es nulo/inválido o falta título — el llamador
+/// responde `bad_track` visible y NO toca el núcleo ni la barrera
+/// (antes un play inválido disparaba load/start de la pista vieja).
+/// `thumb` solo https (invariante 5); album/isrc se conservan.
+fn clean_track(track: &serde_json::Value) -> Option<serde_json::Value> {
+    let yt = track["yt"].as_str().unwrap_or_default().trim();
+    if !valid_track_id(yt) {
+        return None;
+    }
+    let title = sanitize_string(
+        track["title"].as_str().unwrap_or_default(),
+        MAX_TRACK_TITLE_LENGTH,
+    );
+    if title.is_empty() {
+        return None;
+    }
+    let artists: Vec<String> = track["artists"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str())
+                .map(|v| sanitize_string(v, MAX_TRACK_ARTIST_LENGTH))
+                .filter(|v| !v.is_empty())
+                .take(10)
+                .collect()
+        })
+        .unwrap_or_default();
+    let duration = track["durationMs"]
+        .as_i64()
+        .unwrap_or(0)
+        .clamp(0, MAX_TRACK_DURATION);
+    let mut obj = serde_json::json!({
+        "yt": yt,
+        "title": title,
+        "artists": artists,
+        "durationMs": duration,
+    });
+    let thumb = sanitize_string(
+        track["thumb"].as_str().unwrap_or_default(),
+        MAX_TRACK_URL_LENGTH,
+    );
+    if thumb.starts_with("https://") {
+        obj["thumb"] = serde_json::Value::String(thumb);
+    }
+    let album = sanitize_string(
+        track["album"].as_str().unwrap_or_default(),
+        MAX_TRACK_ARTIST_LENGTH,
+    );
+    if !album.is_empty() {
+        obj["album"] = serde_json::Value::String(album);
+    }
+    let isrc = sanitize_string(track["isrc"].as_str().unwrap_or_default(), 64)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect::<String>();
+    if !isrc.is_empty() {
+        obj["isrc"] = serde_json::Value::String(isrc);
+    }
+    Some(obj)
+}
+
+/// SharedTrack limpio → TrackInfo del núcleo (el isrc no cabe en el
+/// protobuf: lo reinyecta `preserve_isrc` tras la mutación).
+fn pb_track(clean: &serde_json::Value) -> pb::TrackInfo {
+    pb::TrackInfo {
+        id: clean["yt"].as_str().unwrap_or_default().to_owned(),
+        title: clean["title"].as_str().unwrap_or_default().to_owned(),
+        artist: clean["artists"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default(),
+        album: clean["album"].as_str().unwrap_or_default().to_owned(),
+        thumbnail: clean["thumb"].as_str().unwrap_or_default().to_owned(),
+        duration: clean["durationMs"].as_i64().unwrap_or(0),
+        ..Default::default()
+    }
+}
+
+/// Reinyecta el isrc en la pista actual, la cola o la sugerencia que
+/// acaba de entrar por el protobuf (que no lo transporta).
+fn preserve_isrc(room: &Arc<Room>, author_id: &str, clean: &serde_json::Value) {
+    let Some(isrc) = clean["isrc"].as_str().filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let track_id = clean["yt"].as_str().unwrap_or_default();
+    let mut inner = room.inner.write();
+    let fix = |record: &Arc<TrackRecord>| -> Arc<TrackRecord> {
+        let mut info = record.to_info();
+        info.isrc = isrc.to_owned();
+        TrackRecord::from_persisted(info)
+    };
+    if inner
+        .state
+        .current_track()
+        .is_some_and(|t| t.id() == track_id)
+    {
+        let fixed = fix(inner.state.current_track().unwrap());
+        inner.state.set_current_track(Some(fixed));
+    }
+    if inner
+        .state
+        .queue()
+        .iter()
+        .any(|t| t.id() == track_id && t.info().isrc.is_empty())
+    {
+        let queue: Vec<Arc<TrackRecord>> = inner
+            .state
+            .queue()
+            .tracks()
+            .iter()
+            .map(|t| {
+                if t.id() == track_id && t.info().isrc.is_empty() {
+                    fix(t)
+                } else {
+                    t.clone()
+                }
+            })
+            .collect();
+        inner.state.set_queue(QueueRecord::new(queue));
+    }
+    for suggestion in inner.suggestions.values_mut() {
+        if suggestion.from_user_id == author_id
+            && suggestion
+                .track
+                .as_ref()
+                .is_some_and(|t| t.id() == track_id)
+        {
+            suggestion.track = suggestion.track.as_ref().map(&fix);
+        }
+    }
+}
+
+/// Recuerda el isrc de un track limpio antes de pasar por el núcleo.
+fn remember_isrc(room: &Arc<Room>, clean: &serde_json::Value) {
+    if let (Some(id), Some(isrc)) = (clean["yt"].as_str(), clean["isrc"].as_str()) {
+        let mut inner = room.inner.write();
+        if let Some(ext) = &mut inner.mochy {
+            ext.isrc_by_track.insert(id.to_owned(), isrc.to_owned());
+        }
+    }
+}
+
+/// Inyecta el isrc recordado en un objeto track si le falta.
+fn with_isrc(inner: &crate::server::RoomInner, mut track: serde_json::Value) -> serde_json::Value {
+    if track.is_object()
+        && track.get("isrc").is_none()
+        && let Some(id) = track["yt"].as_str()
+        && let Some(isrc) = inner.mochy.as_ref().and_then(|e| e.isrc_by_track.get(id))
+    {
+        track["isrc"] = serde_json::Value::String(isrc.clone());
+    }
+    track
+}
+
+/// Traduce los errores Protobuf del núcleo encolados para este socket a
+/// frames `error` JSON visibles. Devuelve `true` si hubo error (la
+/// mutación no se aplicó: no disparar barrera ni broadcasts de éxito).
+fn drain_core_errors(client: &Arc<Client>, about: &str) -> bool {
+    let errors = client.take_core_errors();
+    for (code, message) in &errors {
+        let mut frame = serde_json::json!({
+            "t": "error",
+            "code": code,
+            "about": about,
+        });
+        if !message.is_empty() {
+            frame["message"] = serde_json::Value::String(message.clone());
+        }
+        mochy_enqueue_json(client, &frame);
+    }
+    !errors.is_empty()
+}
+
+/// Garantiza la extensión Mochy (sin cupo) para salas nacidas en otro
+/// protocolo: asientos/pos/espectadores/barrera necesitan dónde vivir,
+/// pero el size de presentación no capa la sala (ronda 20).
+fn ensure_mochy_ext(room: &Arc<Room>) {
+    let mut inner = room.inner.write();
+    if inner.mochy.is_none() {
+        let size = (inner.members() as i64).clamp(4, MOCHY_MAX_ROOM_SIZE);
+        inner.mochy = Some(MochyRoomExt {
+            size,
+            seats: vec![None; size as usize],
+            ..MochyRoomExt::default()
+        });
+    }
+}
+
+/// Sockets Mochy que reciben broadcasts: miembros + espectadores vivos.
+fn mochy_sockets(inner: &crate::server::RoomInner) -> Vec<Arc<Client>> {
+    let mut sockets: Vec<Arc<Client>> = inner
+        .clients()
+        .into_iter()
+        .filter(|c| c.is_mochy())
+        .collect();
+    if let Some(ext) = &inner.mochy {
+        for weak in &ext.spectators {
+            if let Some(client) = weak.upgrade()
+                && client.is_mochy()
+                && !client.is_closed()
+                && !sockets.iter().any(|c| Arc::ptr_eq(c, &client))
+            {
+                sockets.push(client);
+            }
+        }
+    }
+    sockets
+}
+
+/// Posición viva con la velocidad de la sala (el núcleo asume 1.0).
+fn mochy_live_position(inner: &crate::server::RoomInner, now: i64) -> i64 {
+    let state = &inner.state;
+    let mut position = state.position.max(0);
+    if state.is_playing && state.last_update > 0 {
+        let speed = inner.mochy.as_ref().map_or(1.0, |e| e.speed);
+        let elapsed = now.saturating_sub(state.last_update).max(0) as f64;
+        position = position.saturating_add((elapsed * speed) as i64);
+    }
+    if let Some(track) = state.current_track()
+        && track.info().duration > 0
+    {
+        position = position.min(track.info().duration);
+    }
+    position.min(MAX_TRACK_DURATION)
+}
+
 /// `hello` — registra al socket como anfitrión (hostKey), rejoin (memberId),
 /// invitado nuevo o espectador (`spectate:true`).
 async fn mochy_hello(server: &Arc<Server>, client: &Arc<Client>, message: &serde_json::Value) {
@@ -646,12 +1104,17 @@ async fn mochy_hello(server: &Arc<Server>, client: &Arc<Client>, message: &serde
         client.close(4003, "old_protocol");
         return;
     }
+    // Segundo hello en el mismo socket: visible y sin cerrar la sesión
+    // ya establecida (antes cerraba o re-entraba como otro miembro).
+    if client.room().is_some() || client.is_mochy_spectator() {
+        mochy_error(client, "already_hello", Some("hello"));
+        return;
+    }
     let spectate = message["spectate"].as_bool().unwrap_or(false);
-    let name = message["name"]
-        .as_str()
-        .unwrap_or("Guest")
-        .trim()
-        .to_owned();
+    let name = sanitize_string(
+        message["name"].as_str().unwrap_or("Guest"),
+        MAX_USERNAME_LENGTH,
+    );
     let name = if name.is_empty() {
         "Guest".to_owned()
     } else {
@@ -662,8 +1125,25 @@ async fn mochy_hello(server: &Arc<Server>, client: &Arc<Client>, message: &serde
     let password = message["password"].as_str().unwrap_or_default();
     // Metadatos de presentación (solo llegan en salas locales del propio
     // Mochy; en remotas el hello no los lleva — se guardan si aparecen).
-    let hello_avatar = message["avatar"].as_str().unwrap_or_default().to_owned();
-    let hello_handle = message["handle"].as_str().unwrap_or_default().to_owned();
+    // Avatar solo https y handle saneado (ronda 20): lo inválido se
+    // descarta por pieza, no se guarda ni se difunde.
+    let raw_avatar = sanitize_string(
+        message["avatar"].as_str().unwrap_or_default(),
+        MAX_TRACK_URL_LENGTH,
+    );
+    let hello_avatar = if raw_avatar.starts_with("https://") {
+        raw_avatar
+    } else {
+        String::new()
+    };
+    let hello_handle = sanitize_string(
+        message["handle"].as_str().unwrap_or_default(),
+        MAX_USERNAME_LENGTH,
+    )
+    .trim_start_matches('@')
+    .chars()
+    .filter(|c| !c.is_whitespace() && *c >= ' ')
+    .collect::<String>();
     let Some(room) = client.pending_room().or_else(|| client.room()) else {
         mochy_error(client, "no_such_room", Some("hello"));
         client.close(4003, "no_such_room");
@@ -702,7 +1182,25 @@ async fn mochy_hello(server: &Arc<Server>, client: &Arc<Client>, message: &serde
             return;
         }
     }
+    ensure_mochy_ext(&room);
+    // Meta antes del join: el broadcast de membresía del núcleo durante
+    // la aprobación ya debe llevar avatar/handle (ronda 20).
+    store_hello_meta(&room, &hello_meta, &client.identity.read().id.clone());
     if spectate {
+        // Espectador de verdad (ronda 20): sin asiento ni cupo, pero
+        // registrado para recibir members/state/load/start/suggestions;
+        // sus frames de control rebotan con error `spectator`.
+        client.mark_mochy_spectator(true);
+        client.identity.write().room = Arc::downgrade(&room);
+        client.identity.write().pending = std::sync::Weak::new();
+        {
+            let mut inner = room.inner.write();
+            if let Some(ext) = &mut inner.mochy {
+                ext.spectators
+                    .retain(|w| w.upgrade().is_some_and(|c| !c.is_closed()));
+                ext.spectators.push(Arc::downgrade(client));
+            }
+        }
         send_mochy_welcome(server, client, &room, MochyWelcome::Spectator);
         return;
     }
@@ -781,13 +1279,18 @@ async fn mochy_hello(server: &Arc<Server>, client: &Arc<Client>, message: &serde
     } else {
         // Anfitrión l2g/BitChord: aprobación automática del lado servidor,
         // también si el join_room quedó pendiente esperando ese APPROVE.
-        if client.pending_room().is_some() || client.room().is_none() {
+        if client.pending_room().is_some() {
             approve_mochy_join(server, client, &room).await;
         }
     }
     if client.room().is_none() {
-        // Llena o rechazada: el error ya está encolado por el núcleo.
-        let code = take_mochy_error_code(client).unwrap_or_else(|| "room_full".to_owned());
+        // Llena o rechazada: el error del núcleo se traduce a JSON
+        // visible (`room_full` con el cupo size, ronda 20).
+        let errors = client.take_core_errors();
+        let code = errors
+            .first()
+            .map(|(code, _)| code.clone())
+            .unwrap_or_else(|| "room_full".to_owned());
         mochy_error(client, code.as_str(), Some("hello"));
         let static_reason: &'static str = match code.as_str() {
             "room_full" => "room_full",
@@ -799,22 +1302,9 @@ async fn mochy_hello(server: &Arc<Server>, client: &Arc<Client>, message: &serde
         client.close(4003, static_reason);
         return;
     }
-    send_mochy_welcome(server, client, &room, MochyWelcome::Joined);
     store_hello_meta(&room, &hello_meta, &client.identity.read().id);
+    send_mochy_welcome(server, client, &room, MochyWelcome::Joined);
     broadcast_mochy_members(server, &room);
-}
-
-/// Lee el código del último error encolado del núcleo (si hay).
-fn take_mochy_error_code(client: &Client) -> Option<String> {
-    while let Some(msg) = client.take_message() {
-        if let Ok(decoded) = wire::decode_request(msg)
-            && decoded.msg_type == MSG_TYPE_ERROR
-            && let Ok(payload) = decoded.decode_payload::<pb::ErrorPayload>()
-        {
-            return Some(payload.code);
-        }
-    }
-    None
 }
 
 enum MochyWelcome {
@@ -964,6 +1454,76 @@ async fn claim_mochy_host(
     }
 }
 
+/// Objetos miembro l2g con asiento, avatar/handle y posición — la
+/// misma forma en `welcome` y en `members` (antes members perdía
+/// avatar/handle, ronda 20).
+fn mochy_member_objects(inner: &crate::server::RoomInner) -> Vec<serde_json::Value> {
+    inner
+        .state
+        .users
+        .iter()
+        .map(|u| {
+            let mut m = serde_json::json!({
+                "id": u.user_id,
+                "name": u.username,
+                "host": u.is_host,
+                "away": !u.is_connected,
+            });
+            if let Some(ext) = &inner.mochy {
+                if let Some(seat) = ext
+                    .seats
+                    .iter()
+                    .position(|s| s.as_deref() == Some(u.user_id.as_str()))
+                {
+                    m["seat"] = serde_json::Value::from(seat as i64);
+                }
+                if let Some((avatar, handle)) = ext.avatars.get(&u.user_id) {
+                    if !avatar.is_empty() {
+                        m["avatar"] = serde_json::Value::String(avatar.clone());
+                    }
+                    if !handle.is_empty() {
+                        m["handle"] = serde_json::Value::String(handle.clone());
+                    }
+                }
+                if let Some(pos) = ext.positions.get(&u.user_id) {
+                    m["pos"] = serde_json::json!({ "x": pos.x, "z": pos.z, "yaw": pos.yaw });
+                }
+            }
+            m
+        })
+        .collect()
+}
+
+fn mochy_seats_value(inner: &crate::server::RoomInner) -> Vec<serde_json::Value> {
+    inner
+        .mochy
+        .as_ref()
+        .map(|e| {
+            e.seats
+                .iter()
+                .map(|s| match s {
+                    Some(id) => serde_json::Value::String(id.clone()),
+                    None => serde_json::Value::Null,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Siguiente pista a precargar: la anunciada por el anfitrión Mochy si
+/// sigue vigente o la cabeza de la cola del núcleo (precarga cuando
+/// manda otro protocolo, ronda 20).
+fn mochy_next_value(inner: &crate::server::RoomInner) -> serde_json::Value {
+    if let Some(head) = inner.state.queue().first() {
+        return with_isrc(inner, mochy_track_object(Some(head)));
+    }
+    inner
+        .mochy
+        .as_ref()
+        .and_then(|e| e.next_track.clone())
+        .unwrap_or(serde_json::Value::Null)
+}
+
 /// Envía el frame `welcome` con la instantánea de la sala.
 fn send_mochy_welcome(
     server: &Arc<Server>,
@@ -977,52 +1537,10 @@ fn send_mochy_welcome(
         let ext = inner.mochy.as_ref();
         let size = ext.map_or(4, |e| e.size);
         let room_based = ext.is_some_and(|e| e.room_based);
-        let members: Vec<serde_json::Value> = inner
-            .state
-            .users
-            .iter()
-            .map(|u| {
-                let mut m = serde_json::json!({
-                    "id": u.user_id,
-                    "name": u.username,
-                    "host": u.is_host,
-                    "away": !u.is_connected,
-                });
-                if let Some(ext) = ext {
-                    // Asiento l2g del miembro (si lo tiene).
-                    let seat = ext
-                        .seats
-                        .iter()
-                        .position(|s| s.as_deref() == Some(u.user_id.as_str()));
-                    if let Some(seat) = seat {
-                        m["seat"] = serde_json::Value::from(seat as i64);
-                    }
-                    // Avatar/handle del hello (solo salas locales Mochy).
-                    if let Some((avatar, handle)) = ext.avatars.get(&u.user_id) {
-                        if !avatar.is_empty() {
-                            m["avatar"] = serde_json::Value::String(avatar.clone());
-                        }
-                        if !handle.is_empty() {
-                            m["handle"] = serde_json::Value::String(handle.clone());
-                        }
-                    }
-                }
-                m
-            })
-            .collect();
-        let seats: Vec<serde_json::Value> = ext
-            .map(|e| {
-                e.seats
-                    .iter()
-                    .map(|s| match s {
-                        Some(id) => serde_json::Value::String(id.clone()),
-                        None => serde_json::Value::Null,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let start_at = ext.and_then(|e| e.start_at);
-        let state = mochy_state_with_start(&inner.state, start_at);
+        let members = mochy_member_objects(&inner);
+        let seats = mochy_seats_value(&inner);
+        let state = mochy_state_value(&inner, now);
+        let next = mochy_next_value(&inner);
         let suggestions: Vec<serde_json::Value> = inner
             .suggestions
             .values()
@@ -1031,7 +1549,7 @@ fn send_mochy_welcome(
                     "id": s.id,
                     "by": s.from_user_id,
                     "byName": s.from_username,
-                    "track": mochy_track_object(s.track.as_deref()),
+                    "track": with_isrc(&inner, mochy_track_object(s.track.as_deref())),
                 })
             })
             .collect();
@@ -1044,24 +1562,18 @@ fn send_mochy_welcome(
             seats,
             state,
             suggestions,
+            next,
             inner.host_only_control(),
         )
     };
-    let (alias, size, room_based, members, seats, state, suggestions, host_only) = snapshot;
+    let (alias, size, room_based, members, seats, state, suggestions, next, host_only) = snapshot;
     let you = match kind {
         MochyWelcome::Spectator => serde_json::json!({
             "memberId": serde_json::Value::Null,
             "host": false,
             "spectator": true,
         }),
-        MochyWelcome::Host | MochyWelcome::Rejoined => {
-            let host = client.room().is_some_and(|_| {
-                let inner = room.inner.read();
-                inner.host.as_ref().is_some_and(|h| Arc::ptr_eq(h, client))
-            });
-            serde_json::json!({ "memberId": client.id(), "host": host })
-        }
-        MochyWelcome::Joined => {
+        MochyWelcome::Host | MochyWelcome::Rejoined | MochyWelcome::Joined => {
             let host = {
                 let inner = room.inner.read();
                 inner.host.as_ref().is_some_and(|h| Arc::ptr_eq(h, client))
@@ -1082,6 +1594,7 @@ fn send_mochy_welcome(
             "members": members,
             "seats": seats,
             "state": state,
+            "next": next,
             "suggestions": suggestions,
             "hostOnlyControl": host_only,
         },
@@ -1089,25 +1602,33 @@ fn send_mochy_welcome(
     mochy_enqueue_json(client, &frame);
 }
 
-/// `state` l2g con el instante de arranque de la barrera: cuando la
-/// extensión fijó un `start_at` y la pista está sonando, el `at` sale de
-/// ahí para que la app calcule la posición con su reloj del servidor.
-fn mochy_state_with_start(state: &RoomState, start_at: Option<i64>) -> serde_json::Value {
-    let track = state.current_track().map(|t| mochy_track_object(Some(t)));
-    let at = if state.is_playing {
-        start_at.or(Some(state.last_update))
-    } else {
-        Some(state.last_update)
-    }
-    .unwrap_or(state.last_update);
+/// `state` l2g real (ronda 20): rev del núcleo, speed de la sala,
+/// waiting de la barrera y posición viva re-anclada a `now` — el `at`
+/// obsoleto de otro protocolo hacía retroceder el playhead. Solo si la
+/// barrera fijó un arranque futuro el par (positionMs, at) es el del
+/// arranque común.
+fn mochy_state_value(inner: &crate::server::RoomInner, now: i64) -> serde_json::Value {
+    let state = &inner.state;
+    let ext = inner.mochy.as_ref();
+    let speed = ext.map_or(1.0, |e| e.speed);
+    let waiting = ext.is_some_and(|e| e.barrier_waiting);
+    let (position, at) = match ext.and_then(|e| e.start_at) {
+        Some(start_at) if state.is_playing && start_at > now => {
+            (ext.map_or(state.position, |e| e.barrier_position), start_at)
+        }
+        _ if state.is_playing => (mochy_live_position(inner, now), now),
+        _ => (state.position.max(0), state.last_update),
+    };
     serde_json::json!({
         "rev": state.revision as i64,
-        "track": track,
-        "positionMs": state.position,
+        "track": state
+            .current_track()
+            .map(|t| with_isrc(inner, mochy_track_object(Some(t)))),
+        "positionMs": position,
         "at": at,
         "playing": state.is_playing,
-        "speed": 1.0f64,
-        "waiting": false,
+        "speed": speed,
+        "waiting": waiting,
     })
 }
 
@@ -1129,11 +1650,14 @@ fn mochy_track_object(track: Option<&TrackRecord>) -> serde_json::Value {
             });
             // Carátula y álbum: el `thumb` del SharedTrack de Mochy es la
             // URL que su UI carga como imagen de la pista en reproducción.
-            if !info.thumbnail.is_empty() {
+            if info.thumbnail.starts_with("https://") {
                 obj["thumb"] = serde_json::Value::String(info.thumbnail.clone());
             }
             if !info.album.is_empty() {
                 obj["album"] = serde_json::Value::String(info.album.clone());
+            }
+            if !info.isrc.is_empty() {
+                obj["isrc"] = serde_json::Value::String(info.isrc.clone());
             }
             obj
         }
@@ -1141,111 +1665,158 @@ fn mochy_track_object(track: Option<&TrackRecord>) -> serde_json::Value {
     }
 }
 
-/// `ready` — el invitado cargó la pista del `load`; baja su entrada de la
-/// barrera de arranque (el `start` común sale cuando todos respondieron o
-/// al vencer el techo de `MOCHY_BARRIER_MS`).
-async fn mochy_ready(server: &Arc<Server>, client: &Arc<Client>, message: &serde_json::Value) {
-    let rev = message["rev"].as_i64().unwrap_or_default();
+/// `ready` — el invitado cargó la pista del `load`. Solo cuenta si su
+/// rev es el de la barrera vigente: un ready de una generación vieja no
+/// desbloquea la barrera nueva (ronda 20).
+async fn mochy_ready(_server: &Arc<Server>, client: &Arc<Client>, message: &serde_json::Value) {
     let Some(room) = client.room() else {
         return;
     };
+    let rev = message["rev"].as_i64();
     let id = client.identity.read().id.clone();
     let mut inner = room.inner.write();
-    let _ = server;
-    let _ = rev;
     if let Some(ext) = &mut inner.mochy {
-        ext.pending_ready.remove(&id);
+        let current = ext.barrier_rev.map(|r| r as i64);
+        if rev.is_none() || rev == current {
+            ext.pending_ready.remove(&id);
+        }
     }
 }
 
-/// `seat` — ocupa o libera un asiento de la sala roomBased.
+/// `seat` — ocupa o libera un asiento de la sala roomBased. Sentarse
+/// libera el asiento anterior; el propio asiento es ok (idempotente).
 async fn mochy_seat(server: &Arc<Server>, client: &Arc<Client>, message: &serde_json::Value) {
     let Some(room) = client.room() else {
         mochy_error(client, "not_in_room", Some("seat"));
         return;
     };
-    let index = match message["index"].as_i64() {
-        Some(index) => index,
+    ensure_mochy_ext(&room);
+    let id = client.id();
+    match message["index"].as_i64() {
         None => {
-            // null → soltar el asiento (fixture 01).
+            // null → soltar el asiento.
             let mut inner = room.inner.write();
             if let Some(ext) = &mut inner.mochy {
                 for seat in ext.seats.iter_mut() {
-                    if seat.as_deref() == Some(client.id().as_str()) {
+                    if seat.as_deref() == Some(id.as_str()) {
                         *seat = None;
                     }
                 }
             }
             drop(inner);
             broadcast_mochy_members(server, &room);
-            return;
         }
-    };
-    let mut inner = room.inner.write();
-    let Some(ext) = &mut inner.mochy else {
-        mochy_error(client, "not_room_based", Some("seat"));
-        return;
-    };
-    if !ext.room_based {
-        mochy_error(client, "not_room_based", Some("seat"));
-        return;
+        Some(index) => {
+            let mut inner = room.inner.write();
+            let Some(ext) = &mut inner.mochy else {
+                mochy_error(client, "not_room_based", Some("seat"));
+                return;
+            };
+            if !ext.room_based {
+                mochy_error(client, "not_room_based", Some("seat"));
+                return;
+            }
+            if index < 0 || index >= ext.seats.len() as i64 {
+                mochy_error(client, "bad_seat", Some("seat"));
+                return;
+            }
+            if ext.seats[index as usize]
+                .as_deref()
+                .is_some_and(|occupant| occupant != id)
+            {
+                let frame = serde_json::json!({
+                    "t": "error",
+                    "code": "seat_taken",
+                    "about": "seat",
+                    "index": index,
+                });
+                mochy_enqueue_json(client, &frame);
+                return;
+            }
+            for seat in ext.seats.iter_mut() {
+                if seat.as_deref() == Some(id.as_str()) {
+                    *seat = None;
+                }
+            }
+            ext.seats[index as usize] = Some(id);
+            drop(inner);
+            broadcast_mochy_members(server, &room);
+        }
     }
-    if index < 0 || index >= ext.size {
-        mochy_error(client, "bad_seat", Some("seat"));
-        return;
-    }
-    if ext.seats[index as usize].is_some() {
-        let frame = serde_json::json!({
-            "t": "error",
-            "code": "seat_taken",
-            "about": "seat",
-            "index": index,
-        });
-        mochy_enqueue_json(client, &frame);
-        return;
-    }
-    ext.seats[index as usize] = Some(client.id());
-    drop(inner);
-    broadcast_mochy_members(server, &room);
 }
 
-/// `suggest` — sugerencia de pista (nativa en el núcleo).
+/// `pos` — posición espacial: validada, con rate-limit por cliente y
+/// retransmitida al resto (espectadores incluidos); queda en
+/// members/welcome. Antes caía en error `unknown` en ráfaga.
+fn mochy_pos(server: &Arc<Server>, client: &Arc<Client>, message: &serde_json::Value) {
+    let Some(room) = client.room() else {
+        mochy_error(client, "not_in_room", Some("pos"));
+        return;
+    };
+    let source = if message["pos"].is_object() {
+        &message["pos"]
+    } else {
+        message
+    };
+    let (Some(x), Some(z)) = (source["x"].as_f64(), source["z"].as_f64()) else {
+        mochy_error(client, "bad_pos", Some("pos"));
+        return;
+    };
+    let yaw = source["yaw"].as_f64().unwrap_or(0.0);
+    if !x.is_finite()
+        || !z.is_finite()
+        || !yaw.is_finite()
+        || x.abs() > 10_000.0
+        || z.abs() > 10_000.0
+        || yaw.abs() > 1_000_000.0
+    {
+        mochy_error(client, "bad_pos", Some("pos"));
+        return;
+    }
+    if !client.mochy_pos_allowed(MOCHY_POS_INTERVAL) {
+        return;
+    }
+    ensure_mochy_ext(&room);
+    let id = client.id();
+    let sockets = {
+        let mut inner = room.inner.write();
+        if let Some(ext) = &mut inner.mochy {
+            ext.positions.insert(id.clone(), MochyPos { x, z, yaw });
+        }
+        mochy_sockets(&inner)
+    };
+    let _ = server;
+    let frame = serde_json::json!({
+        "t": "pos",
+        "id": id,
+        "memberId": id,
+        "x": x,
+        "z": z,
+        "yaw": yaw,
+    });
+    for socket in sockets {
+        if !Arc::ptr_eq(&socket, client) {
+            mochy_enqueue_json(&socket, &frame);
+        }
+    }
+}
+
+/// `suggest` — sugerencia de pista (nativa en el núcleo), con
+/// cleanTrack (album/thumb/isrc conservados) y error visible.
 async fn mochy_suggest(server: &Arc<Server>, client: &Arc<Client>, message: &serde_json::Value) {
     let Some(room) = client.room() else {
         mochy_error(client, "not_in_room", Some("suggest"));
         return;
     };
-    let track = &message["track"];
-    let title = track["title"]
-        .as_str()
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
-    if title.is_empty() {
+    let Some(clean) = clean_track(&message["track"]) else {
         mochy_error(client, "bad_track", Some("suggest"));
         return;
-    }
-    let artists = track["artists"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .unwrap_or_default();
+    };
+    remember_isrc(&room, &clean);
     let request = wire::encode_envelope(
         MSG_TYPE_SUGGEST_TRACK,
         pb::SuggestTrackPayload {
-            track_info: Some(pb::TrackInfo {
-                id: track["yt"].as_str().unwrap_or_default().to_owned(),
-                title,
-                artist: artists,
-                album: track["album"].as_str().unwrap_or_default().to_owned(),
-                thumbnail: track["thumb"].as_str().unwrap_or_default().to_owned(),
-                duration: track["durationMs"].as_i64().unwrap_or(0),
-                ..Default::default()
-            }),
+            track_info: Some(pb_track(&clean)),
         }
         .encode_to_vec(),
         0,
@@ -1254,52 +1825,104 @@ async fn mochy_suggest(server: &Arc<Server>, client: &Arc<Client>, message: &ser
     server
         .handle_message(client, request, server.now_ms())
         .await;
-    // La lista actualizada llega a todos como frame `suggestions`.
+    if drain_core_errors(client, "suggest") {
+        broadcast_mochy_suggestions(server, &room);
+        return;
+    }
+    preserve_isrc(&room, &client.id(), &clean);
     broadcast_mochy_suggestions(server, &room);
 }
 
-/// `unsuggest` — solo anfitrión (retira una sugerencia).
+/// `unsuggest` — solo anfitrión. Sin marca es rechazo/dismiss; con
+/// `approved:true` (o frame `approve`) es aprobación: la pista entra
+/// en la cola del núcleo y el autor recibe su aviso (ronda 20).
 async fn mochy_unsuggest(server: &Arc<Server>, client: &Arc<Client>, message: &serde_json::Value) {
+    if message["approved"].as_bool().unwrap_or(false) || message["queue"].as_bool().unwrap_or(false)
+    {
+        mochy_approve(server, client, message).await;
+        return;
+    }
+    mochy_resolve_suggestion(server, client, message, false).await;
+}
+
+async fn mochy_approve(server: &Arc<Server>, client: &Arc<Client>, message: &serde_json::Value) {
+    mochy_resolve_suggestion(server, client, message, true).await;
+}
+
+async fn mochy_resolve_suggestion(
+    server: &Arc<Server>,
+    client: &Arc<Client>,
+    message: &serde_json::Value,
+    approve: bool,
+) {
+    let about = if approve { "approve" } else { "unsuggest" };
     let Some(room) = client.room() else {
-        mochy_error(client, "not_in_room", Some("unsuggest"));
+        mochy_error(client, "not_in_room", Some(about));
         return;
     };
-    let is_host = {
-        let inner = room.inner.read();
-        inner.is_host(client)
-    };
-    if !is_host {
-        mochy_error(client, "not_host", Some("unsuggest"));
+    if !room.inner.read().is_host(client) {
+        mochy_error(client, "not_host", Some(about));
         return;
     }
     let id = message["id"].as_str().unwrap_or_default();
-    let request = wire::encode_envelope(
-        MSG_TYPE_REJECT_SUGGESTION,
-        pb::RejectSuggestionPayload {
-            suggestion_id: id.to_owned(),
-            ..Default::default()
-        }
-        .encode_to_vec(),
-        0,
-        false,
-    );
+    if id.is_empty() {
+        mochy_error(client, "missing_suggestion", Some(about));
+        return;
+    }
+    let request = if approve {
+        wire::encode_envelope(
+            MSG_TYPE_APPROVE_SUGGESTION,
+            pb::ApproveSuggestionPayload {
+                suggestion_id: id.to_owned(),
+            }
+            .encode_to_vec(),
+            0,
+            false,
+        )
+    } else {
+        wire::encode_envelope(
+            MSG_TYPE_REJECT_SUGGESTION,
+            pb::RejectSuggestionPayload {
+                suggestion_id: id.to_owned(),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            0,
+            false,
+        )
+    };
     server
         .handle_message(client, request, server.now_ms())
         .await;
+    drain_core_errors(client, about);
     broadcast_mochy_suggestions(server, &room);
+    broadcast_mochy_state(server, &room);
+    broadcast_mochy_next(server, &room);
 }
 
-/// `leave` — salida limpia del miembro.
+/// `leave` — salida limpia del miembro o del espectador.
 async fn mochy_leave(server: &Arc<Server>, client: &Arc<Client>) {
+    if client.is_mochy_spectator() {
+        if let Some(room) = client.room() {
+            let mut inner = room.inner.write();
+            if let Some(ext) = &mut inner.mochy {
+                ext.spectators
+                    .retain(|w| w.upgrade().is_some_and(|c| !Arc::ptr_eq(&c, client)));
+            }
+        }
+        client.mark_mochy_spectator(false);
+        client.identity.write().room = std::sync::Weak::new();
+        client.close(1000, "left");
+        return;
+    }
     let Some(room) = client.room() else { return };
-    // Higiene de la barrera: un invitado pendiente de `ready` que se va
-    // no debe bloquear el arranque del resto hasta agotar el techo.
+    // Higiene: asiento/avatar/pos y pendiente de barrera fuera — un
+    // invitado que se va no bloquea el arranque del resto.
     let id = client.identity.read().id.clone();
     {
         let mut inner = room.inner.write();
         if let Some(ext) = &mut inner.mochy {
-            ext.pending_ready.remove(&id);
-            ext.avatars.remove(&id);
+            ext.forget_member(&id);
         }
     }
     let request = wire::encode_envelope(
@@ -1311,6 +1934,7 @@ async fn mochy_leave(server: &Arc<Server>, client: &Arc<Client>) {
     server
         .handle_message(client, request, server.now_ms())
         .await;
+    drain_core_errors(client, "leave");
 }
 
 /// Controles l2g → mensajes nativos del núcleo, con la matriz de
@@ -1321,16 +1945,19 @@ async fn mochy_leave(server: &Arc<Server>, client: &Arc<Client>) {
 ///   democracia; en host-only el `play` se sugiere (banner/lista/rechazo
 ///   según la cara del anfitrión) y el `state` rebota `not_host`.
 /// - La barrera `load→ready→start` es solo de la cara Mochy con
-///   anfitrión Mochy: con anfitrión Metrolist/BitChord no hay barrera.
+///   anfitrión Mochy, corre en tarea aparte con generación y nunca
+///   bloquea el socket de quien disparó el play (ronda 20).
 async fn mochy_host_control(
     server: &Arc<Server>,
     client: &Arc<Client>,
     message: &serde_json::Value,
 ) {
+    let kind = message["t"].as_str().unwrap_or_default().to_owned();
     let Some(room) = client.room() else {
-        mochy_error(client, "not_in_room", Some("host"));
+        mochy_error(client, "not_in_room", Some(&kind));
         return;
     };
+    ensure_mochy_ext(&room);
     let (is_host, host_only, face) = {
         let inner = room.inner.read();
         (
@@ -1339,96 +1966,32 @@ async fn mochy_host_control(
             inner.host_face(),
         )
     };
-    let kind = message["t"].as_str().unwrap_or_default();
     if !is_host {
-        match kind {
+        match kind.as_str() {
             "play" if host_only => {
-                // Host-only: la pista pedida se sugiere por la vía nativa.
                 mochy_suggest(server, client, message).await;
                 return;
             }
             "play" | "state" if !host_only => {}
             _ => {
-                mochy_error(client, "not_host", Some(kind));
+                mochy_error(client, "not_host", Some(&kind));
                 return;
             }
         }
     }
-    let native = match kind {
-        "play" => {
-            let track = &message["track"];
-            let title = track["title"].as_str().unwrap_or_default().to_owned();
-            if title.is_empty() {
-                mochy_error(client, "bad_track", Some("play"));
-                return;
-            }
-            let position = message["positionMs"].as_i64().unwrap_or(0);
-            wire::encode_envelope(
-                MSG_TYPE_PLAYBACK_ACTION,
-                pb::PlaybackActionPayload {
-                    action: ACTION_CHANGE_TRACK.into(),
-                    track_info: Some(pb::TrackInfo {
-                        id: track["yt"].as_str().unwrap_or_default().to_owned(),
-                        title,
-                        artist: track["artists"]
-                            .as_array()
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(|v| v.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            })
-                            .unwrap_or_default(),
-                        album: track["album"].as_str().unwrap_or_default().to_owned(),
-                        // Carátula: el `thumb` del SharedTrack viaja en el
-                        // TrackInfo del núcleo para que los `welcome` de
-                        // invitados posteriores también la dibujen.
-                        thumbnail: track["thumb"].as_str().unwrap_or_default().to_owned(),
-                        duration: track["durationMs"].as_i64().unwrap_or(0),
-                        ..Default::default()
-                    }),
-                    position,
-                    host_sequence: 0,
-                    ..Default::default()
-                }
-                .encode_to_vec(),
-                0,
-                false,
-            )
-        }
-        "state" => {
-            let playing = message["playing"].as_bool().unwrap_or(false);
-            let position = message["positionMs"].as_i64().unwrap_or(0);
-            let action = if playing { ACTION_PLAY } else { ACTION_PAUSE };
-            wire::encode_envelope(
-                MSG_TYPE_PLAYBACK_ACTION,
-                pb::PlaybackActionPayload {
-                    action: action.into(),
-                    position,
-                    host_sequence: 0,
-                    ..Default::default()
-                }
-                .encode_to_vec(),
-                0,
-                false,
-            )
-        }
-        "kick" => {
-            let member_id = message["memberId"].as_str().unwrap_or_default();
-            wire::encode_envelope(
-                MSG_TYPE_KICK_USER,
-                pb::KickUserPayload {
-                    user_id: member_id.to_owned(),
-                    ..Default::default()
-                }
-                .encode_to_vec(),
-                0,
-                false,
-            )
-        }
+    match kind.as_str() {
+        "play" => mochy_play(server, client, &room, message, face).await,
+        "state" => mochy_state_control(server, client, &room, message, face).await,
+        "next" => mochy_next(server, client, &room, message).await,
+        "settings" => mochy_settings(server, client, &room, message).await,
+        "kick" => mochy_kick(server, client, &room, message).await,
         "transfer" => {
             let member_id = message["memberId"].as_str().unwrap_or_default();
-            wire::encode_envelope(
+            if member_id.is_empty() {
+                mochy_error(client, "missing_member", Some("transfer"));
+                return;
+            }
+            let request = wire::encode_envelope(
                 MSG_TYPE_TRANSFER_HOST,
                 pb::TransferHostPayload {
                     new_host_id: member_id.to_owned(),
@@ -1436,145 +1999,465 @@ async fn mochy_host_control(
                 .encode_to_vec(),
                 0,
                 false,
-            )
-        }
-        "end" => {
-            // Fin de sala para todos (bye "ended").
-            let _ = message;
-            let request = wire::encode_envelope(
-                MSG_TYPE_LEAVE_ROOM,
-                pb::LeaveRoomPayload {}.encode_to_vec(),
-                0,
-                false,
             );
             server
                 .handle_message(client, request, server.now_ms())
                 .await;
-            let sockets: Vec<Arc<Client>> = {
-                let inner = room.inner.read();
-                inner
-                    .clients()
-                    .into_iter()
-                    .filter(|c| c.is_mochy())
-                    .collect()
-            };
-            for socket in sockets {
-                mochy_enqueue_json(
-                    &socket,
-                    &serde_json::json!({ "t": "bye", "reason": "ended" }),
-                );
-                socket.close(1000, "ended");
-            }
-            return;
-        }
-        "next" => {
-            // `next` solo precalienta la siguiente pista (sendNextUp del
-            // anfitrión): se retransmite a los invitados para que su
-            // preloader la cargue y el salto no espere a la red.
-            let next_frame = serde_json::json!({
-                "t": "next",
-                "track": message["track"],
-            });
-            let sockets: Vec<Arc<Client>> = {
-                let inner = room.inner.read();
-                inner
-                    .clients()
-                    .into_iter()
-                    .filter(|c| c.is_mochy() && !Arc::ptr_eq(c, client))
-                    .collect()
-            };
-            for socket in sockets {
-                mochy_enqueue_json(&socket, &next_frame);
-            }
-            return;
-        }
-        "settings" => {
-            // Ajustes de sala. La app Mochy no tiene toggle nativo de
-            // «solo yo controlo» conocido; como extensión Zynchro el
-            // anfitrión puede fijar el flag generalizado con
-            // `hostOnlyControl` (o `hostOnly`) en este frame y se respeta
-            // cross-protocolo (ronda 19). El resto se asiente sin error.
-            if let Some(enabled) = message["hostOnlyControl"]
-                .as_bool()
-                .or_else(|| message["hostOnly"].as_bool())
-            {
-                room.inner.write().bc.host_only_control = enabled;
+            if !drain_core_errors(client, "transfer") {
                 broadcast_mochy_members(server, &room);
             }
+        }
+        "end" => mochy_end(server, client, &room).await,
+        _ => mochy_error(client, "unknown", Some(&kind)),
+    }
+}
+
+/// `play` — cambio de pista con posición conservada. Track inválido:
+/// error JSON visible y ni núcleo ni barrera se tocan.
+async fn mochy_play(
+    server: &Arc<Server>,
+    client: &Arc<Client>,
+    room: &Arc<Room>,
+    message: &serde_json::Value,
+    face: HostFace,
+) {
+    let Some(clean) = clean_track(&message["track"]) else {
+        mochy_error(client, "bad_track", Some("play"));
+        return;
+    };
+    let position = message["positionMs"].as_i64().unwrap_or(0);
+    if position < 0 {
+        mochy_error(client, "bad_position", Some("play"));
+        return;
+    }
+    remember_isrc(room, &clean);
+    let request = wire::encode_envelope(
+        MSG_TYPE_PLAYBACK_ACTION,
+        pb::PlaybackActionPayload {
+            action: ACTION_CHANGE_TRACK.into(),
+            track_info: Some(pb_track(&clean)),
+            position,
+            host_sequence: 0,
+            ..Default::default()
+        }
+        .encode_to_vec(),
+        0,
+        false,
+    );
+    server
+        .handle_message(client, request, server.now_ms())
+        .await;
+    if drain_core_errors(client, "play") {
+        return;
+    }
+    preserve_isrc(room, &client.id(), &clean);
+    // Si la pista que suena era una sugerencia pendiente, queda aprobada
+    // (el anfitrión la encoló local y la publica: no duplicar en cola).
+    resolve_suggestion_for_track(server, room, clean["yt"].as_str().unwrap_or_default());
+    // La siguiente anunciada ya no es esta pista.
+    {
+        let mut inner = room.inner.write();
+        if let Some(ext) = &mut inner.mochy
+            && ext
+                .next_track
+                .as_ref()
+                .is_some_and(|n| n["yt"] == clean["yt"])
+        {
+            ext.next_track = None;
+        }
+    }
+    broadcast_mochy_state(server, room);
+    crate::bitchord_api::notify_bc_state_and_queue(room, server.now_ms()).await;
+    broadcast_mochy_next(server, room);
+    if face == HostFace::Mochy {
+        mochy_start_barrier(server, room, true, client);
+    } else {
+        // Sin barrera (anfitrión de otro protocolo): a sonar ya.
+        mochy_resume_core(server, client, room, position).await;
+    }
+}
+
+/// PLAY del núcleo tras un cambio sin barrera o un resume directo.
+async fn mochy_resume_core(
+    server: &Arc<Server>,
+    client: &Arc<Client>,
+    room: &Arc<Room>,
+    position: i64,
+) {
+    let request = wire::encode_envelope(
+        MSG_TYPE_PLAYBACK_ACTION,
+        pb::PlaybackActionPayload {
+            action: ACTION_PLAY.into(),
+            position,
+            host_sequence: 0,
+            ..Default::default()
+        }
+        .encode_to_vec(),
+        0,
+        false,
+    );
+    server
+        .handle_message(client, request, server.now_ms())
+        .await;
+    if !drain_core_errors(client, "state") {
+        broadcast_mochy_state(server, room);
+        crate::bitchord_api::notify_bc_state_and_queue(room, server.now_ms()).await;
+    }
+}
+
+/// `state` — play/pause/seek + velocidad. El heartbeat periódico del
+/// anfitrión (playing, misma pista, posición coherente con la viva) NO
+/// se convierte en start ni mueve el rev: solo re-ancla en silencio.
+async fn mochy_state_control(
+    server: &Arc<Server>,
+    client: &Arc<Client>,
+    room: &Arc<Room>,
+    message: &serde_json::Value,
+    face: HostFace,
+) {
+    let playing = message["playing"].as_bool().unwrap_or(false);
+    let position = message["positionMs"].as_i64();
+    if position.is_some_and(|p| p < 0) {
+        mochy_error(client, "bad_position", Some("state"));
+        return;
+    }
+    // Velocidad: validada; al cambiar, re-anclar la posición viva con la
+    // velocidad vieja antes de aplicar la nueva.
+    let mut speed_changed = false;
+    if let Some(speed) = message["speed"].as_f64() {
+        if !speed.is_finite() || !(0.25..=4.0).contains(&speed) {
+            mochy_error(client, "bad_speed", Some("state"));
             return;
         }
-        _ => {
-            mochy_error(client, "unknown", Some(kind));
+        let now = server.now_ms();
+        let mut inner = room.inner.write();
+        let old = inner.mochy.as_ref().map_or(1.0, |e| e.speed);
+        if (old - speed).abs() > f64::EPSILON {
+            let live = mochy_live_position(&inner, now);
+            inner.state.position = live;
+            inner.state.last_update = now;
+            if let Some(ext) = &mut inner.mochy {
+                ext.speed = speed;
+            }
+            inner.state.revision = inner.state.revision.wrapping_add(1);
+            speed_changed = true;
+        }
+    }
+    let now = server.now_ms();
+    let (was_playing, live, has_track, rev) = {
+        let inner = room.inner.read();
+        (
+            inner.state.is_playing,
+            mochy_live_position(&inner, now),
+            inner.state.current_track().is_some(),
+            inner.state.revision,
+        )
+    };
+    if playing && !has_track {
+        mochy_error(client, "no_track", Some("state"));
+        return;
+    }
+    let position = position.unwrap_or(live);
+    // Heartbeat: ya sonaba, sigue sonando y la posición es la esperada
+    // (o el rev que trae ya es el vigente): nada que aplicar.
+    let msg_rev = message["rev"].as_i64();
+    if playing && was_playing && ((position - live).abs() <= 2_500 || msg_rev == Some(rev as i64)) {
+        if speed_changed {
+            broadcast_mochy_state(server, room);
+            crate::bitchord_api::notify_bc_state_and_queue(room, server.now_ms()).await;
+        }
+        return;
+    }
+    let action = if playing { ACTION_PLAY } else { ACTION_PAUSE };
+    let request = wire::encode_envelope(
+        MSG_TYPE_PLAYBACK_ACTION,
+        pb::PlaybackActionPayload {
+            action: action.into(),
+            position,
+            host_sequence: 0,
+            ..Default::default()
+        }
+        .encode_to_vec(),
+        0,
+        false,
+    );
+    server
+        .handle_message(client, request, server.now_ms())
+        .await;
+    if drain_core_errors(client, "state") {
+        return;
+    }
+    if !playing {
+        // Pausa: la barrera en curso muere (generación nueva).
+        mochy_cancel_barrier(room);
+    }
+    broadcast_mochy_state(server, room);
+    crate::bitchord_api::notify_bc_state_and_queue(room, server.now_ms()).await;
+    if playing && face == HostFace::Mochy {
+        // Resume con anfitrión Mochy: start directo sin load (la pista
+        // ya está cargada en todos), en tarea aparte.
+        mochy_start_barrier(server, room, false, client);
+    }
+}
+
+/// `next` — anuncio de precarga del anfitrión: cleanTrack, guardado,
+/// retransmitido y reflejado en la cola del núcleo sin duplicar (si ya
+/// es la cabeza de la cola o la actual, no se re-encola; si era una
+/// sugerencia pendiente, queda aprobada al entrar en cola).
+async fn mochy_next(
+    server: &Arc<Server>,
+    client: &Arc<Client>,
+    room: &Arc<Room>,
+    message: &serde_json::Value,
+) {
+    if message["track"].is_null() {
+        let mut inner = room.inner.write();
+        if let Some(ext) = &mut inner.mochy {
+            ext.next_track = None;
+        }
+        drop(inner);
+        broadcast_mochy_next(server, room);
+        return;
+    }
+    let Some(clean) = clean_track(&message["track"]) else {
+        mochy_error(client, "bad_track", Some("next"));
+        return;
+    };
+    let track_id = clean["yt"].as_str().unwrap_or_default().to_owned();
+    let (is_current, queue_head) = {
+        let inner = room.inner.read();
+        (
+            inner
+                .state
+                .current_track()
+                .is_some_and(|t| t.id() == track_id),
+            inner.state.queue().first().map(|t| t.id().to_owned()),
+        )
+    };
+    remember_isrc(room, &clean);
+    {
+        let mut inner = room.inner.write();
+        if let Some(ext) = &mut inner.mochy {
+            ext.next_track = Some(clean.clone());
+        }
+    }
+    if !is_current && queue_head.as_deref() != Some(track_id.as_str()) {
+        // Cola del anfitrión Mochy también en el núcleo (ronda 20).
+        let request = wire::encode_envelope(
+            MSG_TYPE_PLAYBACK_ACTION,
+            pb::PlaybackActionPayload {
+                action: ACTION_QUEUE_ADD.into(),
+                track_info: Some(pb_track(&clean)),
+                insert_next: true,
+                host_sequence: 0,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            0,
+            false,
+        );
+        server
+            .handle_message(client, request, server.now_ms())
+            .await;
+        if drain_core_errors(client, "next") {
             return;
+        }
+        preserve_isrc(room, &client.id(), &clean);
+        resolve_suggestion_for_track(server, room, &track_id);
+        crate::bitchord_api::notify_bc_state_and_queue(room, server.now_ms()).await;
+    }
+    broadcast_mochy_next(server, room);
+}
+
+/// Una sugerencia pendiente de esta pista queda aprobada (entró en cola
+/// o suena): se retira de la lista y el autor recibe su aviso.
+fn resolve_suggestion_for_track(server: &Arc<Server>, room: &Arc<Room>, track_id: &str) {
+    let found = {
+        let mut inner = room.inner.write();
+        let id = inner
+            .suggestions
+            .values()
+            .find(|s| s.track.as_ref().is_some_and(|t| t.id() == track_id))
+            .map(|s| s.id.clone());
+        id.and_then(|id| inner.suggestions.remove(&id))
+    };
+    if let Some(suggestion) = found {
+        server.deliver_notice(
+            room,
+            &suggestion.from_user_id,
+            PendingNotice::Approved {
+                suggestion_id: suggestion.id,
+                track: suggestion.track,
+            },
+        );
+        broadcast_mochy_suggestions(server, room);
+    }
+}
+
+/// `settings` — size/roomBased/hostOnlyControl/password del anfitrión,
+/// aplicados y difundidos con frame `settings` (+ members).
+async fn mochy_settings(
+    server: &Arc<Server>,
+    client: &Arc<Client>,
+    room: &Arc<Room>,
+    message: &serde_json::Value,
+) {
+    if let Some(size) = message["size"].as_i64()
+        && !(2..=MOCHY_MAX_ROOM_SIZE).contains(&size)
+    {
+        mochy_error(client, "bad_settings", Some("settings"));
+        return;
+    }
+    let (size, room_based, host_only) = {
+        let mut inner = room.inner.write();
+        if let Some(enabled) = message["hostOnlyControl"]
+            .as_bool()
+            .or_else(|| message["hostOnly"].as_bool())
+        {
+            inner.bc.host_only_control = enabled;
+        }
+        if let Some(ext) = &mut inner.mochy {
+            if let Some(size) = message["size"].as_i64() {
+                ext.size = size;
+                // Fijar size por settings lo vuelve cupo duro también en
+                // salas nacidas en otro protocolo (ronda 20). Reducir
+                // por debajo de los miembros no expulsa a nadie: solo
+                // bloquea joins hasta bajar del cupo.
+                ext.size_cap = true;
+                ext.seats.resize(size as usize, None);
+            }
+            if let Some(room_based) = message["roomBased"].as_bool() {
+                ext.room_based = room_based;
+            }
+            if let Some(password) = message["password"].as_str() {
+                ext.password = sanitize_string(password, 128);
+            }
+            (ext.size, ext.room_based, inner.host_only_control())
+        } else {
+            (4, false, inner.host_only_control())
         }
     };
-    let was_change_track = kind == "play";
-    let was_resume = kind == "state" && message["playing"].as_bool().unwrap_or(false);
-    let was_pause = kind == "state" && !message["playing"].as_bool().unwrap_or(false);
-    server.handle_message(client, native, server.now_ms()).await;
-    // El estado resultante se refleja en el broadcast del núcleo; los
-    // sockets Mochy reciben el frame `state` l2g con el rev nuevo.
-    broadcast_mochy_state(server, &room);
-    // Los sockets BitChord de la sala tampoco reciben el broadcast Protobuf
-    // del núcleo: se les emite un frame `state`+`queue` fresco en el acto
-    // (antes solo llegaba el heartbeat de 5 s: un invitado BitChord seguía
-    // oyendo la pista vieja hasta 5 s tras cada cambio, y con `setTrack`
-    // rebotaba el playhead — ronda 12).
-    crate::bitchord_api::notify_bc_state_and_queue(&room, server.now_ms()).await;
-    // Barrera l2g de arranque: la app espera `load` (invitados cargan y
-    // responden `ready`) y después `start` con el instante común — sin
-    // `start` nadie hace autoplay, solo el host tocando solo.
-    if face == HostFace::Mochy && was_pause {
-        // Pausa con anfitrión Mochy: la barrera en curso (si la había)
-        // muere — un `start` posterior dejaría sonando a quien ya cargó.
-        mochy_cancel_barrier(&room);
+    // Con host-only nuevo, sugerencias pendientes de otra era se
+    // resuelven según la cara del anfitrión (ronda 19).
+    server.resolve_suggestions_for_bc_host(room);
+    let frame = serde_json::json!({
+        "t": "settings",
+        "size": size,
+        "roomBased": room_based,
+        "hostOnlyControl": host_only,
+    });
+    let sockets = mochy_sockets(&room.inner.read());
+    for socket in sockets {
+        mochy_enqueue_json(&socket, &frame);
     }
-    if face == HostFace::Mochy && (was_change_track || was_resume) {
-        mochy_start_barrier(server, &room, was_change_track, client).await;
+    broadcast_mochy_members(server, room);
+    crate::bitchord_api::notify_bc_state_and_queue(room, server.now_ms()).await;
+}
+
+/// `kick` — expulsión con bye+cierre al expulsado Mochy y limpieza de
+/// su asiento/avatar/pos; errores del núcleo visibles.
+async fn mochy_kick(
+    server: &Arc<Server>,
+    client: &Arc<Client>,
+    room: &Arc<Room>,
+    message: &serde_json::Value,
+) {
+    let member_id = message["memberId"].as_str().unwrap_or_default().to_owned();
+    if member_id.is_empty() {
+        mochy_error(client, "missing_member", Some("kick"));
+        return;
+    }
+    // El bye+cierre al expulsado Mochy lo emite el núcleo (kick_user).
+    let request = wire::encode_envelope(
+        MSG_TYPE_KICK_USER,
+        pb::KickUserPayload {
+            user_id: member_id.clone(),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+        0,
+        false,
+    );
+    server
+        .handle_message(client, request, server.now_ms())
+        .await;
+    if drain_core_errors(client, "kick") {
+        return;
+    }
+    broadcast_mochy_members(server, room);
+}
+
+/// `end` — termina la sala para TODOS los protocolos (ronda 20): bye
+/// traducido a cada cara (Mochy/BitChord JSON, Metrolist kicked),
+/// espectadores incluidos, y la sala se borra del registro.
+async fn mochy_end(server: &Arc<Server>, _client: &Arc<Client>, room: &Arc<Room>) {
+    let (members, spectators, pending) = {
+        let inner = room.inner.read();
+        let spectators: Vec<Arc<Client>> = inner
+            .mochy
+            .as_ref()
+            .map(|ext| ext.spectators.iter().filter_map(|w| w.upgrade()).collect())
+            .unwrap_or_default();
+        (
+            inner.clients(),
+            spectators,
+            inner.pending_joins.values().cloned().collect::<Vec<_>>(),
+        )
+    };
+    for socket in members
+        .iter()
+        .chain(spectators.iter())
+        .chain(pending.iter())
+    {
+        if socket.is_mochy() {
+            mochy_enqueue_json(
+                socket,
+                &serde_json::json!({ "t": "bye", "reason": "ended" }),
+            );
+        } else if socket.is_bitchord() {
+            crate::bitchord_api::bc_enqueue_bye(socket, "ended", "The host ended the party.");
+        }
+        // Metrolist recibe el kicked del close_room del núcleo.
+    }
+    server.close_room(room, "ended");
+    for socket in members
+        .iter()
+        .chain(spectators.iter())
+        .chain(pending.iter())
+    {
+        socket.close(1000, "ended");
     }
 }
 
-/// Anula una barrera en curso (pausa del anfitrión, pista nueva).
-fn mochy_cancel_barrier(room: &Arc<Room>) {
+/// Anula una barrera en curso (pausa, cambio cross-protocolo).
+pub(crate) fn mochy_cancel_barrier(room: &Arc<Room>) {
     let mut inner = room.inner.write();
     if let Some(ext) = &mut inner.mochy {
-        ext.pending_ready.clear();
-        ext.start_at = None;
+        ext.cancel_barrier();
     }
 }
 
-/// Ejecuta la barrera de arranque l2g: `load` a los invitados → `ready` de
-/// todos (techo `MOCHY_BARRIER_MS`) → `start` común con `atServerMs` para
-/// el autoplay sincronizado de la sala. Con `fresh_load = false` (reanudar
-/// tras pausa, pista ya cargada en todos) el `load` se omite y el `start`
-/// sale enseguida: es el `resume` de LocalRoom.
-async fn mochy_start_barrier(
+/// Abre la barrera de arranque l2g en una tarea aparte (ronda 20): el
+/// socket de quien disparó el play sigue procesando pausa/ping durante
+/// la espera. `load` a invitados+espectadores → `ready` de los
+/// presentes (techo `MOCHY_BARRIER_MS`; una desconexión recalcula sin
+/// esperar al techo) → `start` común. Con `fresh_load = false`
+/// (resume) no hay load y el start sale enseguida.
+fn mochy_start_barrier(
     server: &Arc<Server>,
     room: &Arc<Room>,
     fresh_load: bool,
     trigger: &Arc<Client>,
 ) {
-    let (track, position, revision) = {
-        let inner = room.inner.read();
-        let Some(track) = inner.state.current_track() else {
+    let now = server.now_ms();
+    let (generation, load_frame, guests, sockets) = {
+        let mut inner = room.inner.write();
+        let Some(track) = inner.state.current_track().cloned() else {
             return;
         };
-        (
-            mochy_track_object(Some(track)),
-            inner.state.position,
-            inner.state.revision,
-        )
-    };
-    if track.is_null() {
-        return;
-    }
-    // Invitados Mochy de la sala (conectados y con asiento), salvo quien
-    // disparó el play: ya tiene la pista cargada y su runner está dentro
-    // de esta barrera — esperar su `ready` sería esperar a sí mismo
-    // hasta el techo de 6 s (invitado en democracia, ronda 19).
-    let guests: Vec<Arc<Client>> = {
-        let inner = room.inner.read();
-        inner
+        let position = inner.state.position;
+        let revision = inner.state.revision;
+        let guests: Vec<Arc<Client>> = inner
             .clients()
             .into_iter()
             .filter(|c| c.is_mochy() && !inner.is_host(c) && !Arc::ptr_eq(c, trigger))
@@ -1585,163 +2468,183 @@ async fn mochy_start_barrier(
                     .iter()
                     .any(|u| u.user_id == c.identity.read().id && u.is_connected)
             })
-            .collect()
-    };
-    if !guests.is_empty() && fresh_load {
-        let load = serde_json::json!({
-            "t": "load",
-            "rev": revision,
-            "track": track,
-            "positionMs": position,
-        });
-        // Se marcan los pendientes de la barrera y se envía el `load`.
-        {
-            let mut inner = room.inner.write();
-            if let Some(ext) = &mut inner.mochy {
-                ext.pending_ready.clear();
-                ext.start_at = None;
-                for guest in &guests {
-                    ext.pending_ready
-                        .insert(guest.identity.read().id.clone(), server.now_ms());
-                }
+            .collect();
+        let sockets = mochy_sockets(&inner);
+        let Some(ext) = &mut inner.mochy else {
+            return;
+        };
+        ext.barrier_gen = ext.barrier_gen.wrapping_add(1);
+        let generation = ext.barrier_gen;
+        ext.barrier_rev = Some(revision);
+        ext.barrier_track_id = track.id().to_owned();
+        ext.barrier_position = position;
+        ext.start_at = None;
+        ext.pending_ready.clear();
+        if fresh_load {
+            for guest in &guests {
+                ext.pending_ready
+                    .insert(guest.identity.read().id.clone(), now);
             }
         }
-        for guest in &guests {
-            mochy_enqueue_json(guest, &load);
+        ext.barrier_waiting = fresh_load && !guests.is_empty();
+        let load_frame = fresh_load.then(|| {
+            serde_json::json!({
+                "t": "load",
+                "rev": revision as i64,
+                "track": mochy_track_object(Some(&track)),
+                "positionMs": position,
+            })
+        });
+        (generation, load_frame, guests, sockets)
+    };
+    if let Some(load) = &load_frame {
+        // Invitados con asiento y espectadores precargan; el anfitrión
+        // y quien disparó ya tienen la pista.
+        for socket in &sockets {
+            if guests.iter().any(|g| Arc::ptr_eq(g, socket)) || socket.is_mochy_spectator() {
+                mochy_enqueue_json(socket, load);
+            }
         }
-        // Espera de los `ready` (techo de la barrera; sondeo fino para que
-        // el arranque salga en cuanto responde el último, no al tick).
+        // State con waiting:true mientras la barrera espera ready.
+        broadcast_mochy_state(server, room);
+    }
+    let server = server.clone();
+    let room = room.clone();
+    tokio::spawn(async move {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(MOCHY_BARRIER_MS);
-        while tokio::time::Instant::now() < deadline {
-            let remaining = {
+        loop {
+            let (current, waiting) = {
                 let inner = room.inner.read();
-                inner.mochy.as_ref().map_or(0, |e| e.pending_ready.len())
+                match &inner.mochy {
+                    Some(ext) if ext.barrier_gen == generation => {
+                        // Recalcular presentes: quien se desconectó en
+                        // plena barrera no bloquea hasta el techo.
+                        let pending = ext
+                            .pending_ready
+                            .keys()
+                            .filter(|id| inner.clients.contains_key(*id))
+                            .count();
+                        (true, pending > 0)
+                    }
+                    _ => (false, false),
+                }
             };
-            if remaining == 0 {
+            if !current {
+                return; // generación vieja: pausa/cambio ya mandó
+            }
+            if !waiting || tokio::time::Instant::now() >= deadline {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-    }
-    // `start` común a toda la sala (anfitrión incluido): el instante de
-    // arranque sale del reloj del servidor y del anticipo de `LocalRoom`.
-    // Sin invitados (o reanudando sin `load`) no hay a quién esperar: el
-    // anticipo es 0 para que el anfitrión solo no note retraso alguno.
-    // Antes de emitirlo, el núcleo pasa a «playing» en el instante del
-    // arranque — así el `state` l2g que sigue al start (y cualquier
-    // welcome posterior) es coherente: playing:true con `at` = arranque.
-    let solo = guests.is_empty() || !fresh_load;
-    let at_server_ms = server.now_ms() + if solo { 0 } else { MOCHY_START_LEAD_MS };
-    let position = {
-        let inner = room.inner.read();
-        inner.state.position
-    };
-    {
-        let mut inner = room.inner.write();
-        if inner.state.current_track().is_some() {
-            inner.state.is_playing = true;
-            inner.state.last_update = at_server_ms;
-            inner.state.revision += 1;
-        }
-        if let Some(ext) = &mut inner.mochy {
-            ext.start_at = Some(at_server_ms);
-        }
-    }
-    let revision = {
-        let inner = room.inner.read();
-        inner.state.revision as i64
-    };
-    let sockets: Vec<Arc<Client>> = {
+        finish_barrier(&server, &room, generation).await;
+    });
+}
+
+/// Cierra la barrera de una generación: si sigue vigente y la pista es
+/// la misma, fija el arranque común y difunde `start` + state a Mochy,
+/// PLAY a Metrolist y state+queue a BitChord. Si una pausa o un cambio
+/// cross-protocolo movió la generación, no resucita nada.
+async fn finish_barrier(server: &Arc<Server>, room: &Arc<Room>, generation: u64) {
+    let solo = {
         let inner = room.inner.read();
         inner
             .clients()
-            .into_iter()
-            .filter(|c| c.is_mochy())
-            .collect()
+            .iter()
+            .filter(|c| c.is_mochy() && !inner.is_host(c))
+            .count()
+            == 0
     };
+    let at_server_ms = server.now_ms() + if solo { 0 } else { MOCHY_START_LEAD_MS };
+    let outcome = {
+        let mut inner = room.inner.write();
+        let Some(ext) = &mut inner.mochy else {
+            return;
+        };
+        if ext.barrier_gen != generation {
+            return;
+        }
+        let track_id = ext.barrier_track_id.clone();
+        let position = ext.barrier_position;
+        let track_matches = inner
+            .state
+            .current_track()
+            .is_some_and(|t| t.id() == track_id);
+        if !track_matches {
+            if let Some(ext) = &mut inner.mochy {
+                ext.cancel_barrier();
+            }
+            return;
+        }
+        let ext = inner.mochy.as_mut().unwrap();
+        ext.pending_ready.clear();
+        ext.barrier_waiting = false;
+        ext.start_at = Some(at_server_ms);
+        inner.state.is_playing = true;
+        inner.state.position = position;
+        inner.state.last_update = at_server_ms;
+        inner.state.revision = inner.state.revision.wrapping_add(1);
+        let revision = inner.state.revision;
+        let clients = inner.clients();
+        let sockets = mochy_sockets(&inner);
+        (position, revision, track_id, clients, sockets)
+    };
+    let (position, revision, track_id, clients, sockets) = outcome;
     let start = serde_json::json!({
         "t": "start",
-        "rev": revision,
+        "rev": revision as i64,
         "atServerMs": at_server_ms,
         "positionMs": position,
     });
-    for socket in sockets {
-        mochy_enqueue_json(&socket, &start);
+    for socket in &sockets {
+        mochy_enqueue_json(socket, &start);
     }
-    // Refrescar el `state` l2g tras el arranque.
+    // Metrolist: PLAY sincronizado con el mismo ancla.
+    crate::playback::broadcast_playback(
+        &clients,
+        &wire::PlaybackAction {
+            action: ACTION_PLAY.into(),
+            track_id,
+            position,
+            server_time: at_server_ms,
+            revision,
+            ..wire::PlaybackAction::default()
+        },
+    );
     broadcast_mochy_state(server, room);
+    crate::bitchord_api::notify_bc_state_and_queue(room, server.now_ms()).await;
 }
 
-/// Difunde el frame `members` a los sockets Mochy de la sala.
+/// Difunde el frame `members` a los sockets Mochy (miembros +
+/// espectadores) de la sala.
 pub(crate) fn broadcast_mochy_members(server: &Arc<Server>, room: &Arc<Room>) {
     broadcast_mochy_members_at(room, server.now_ms());
 }
 
-/// Igual que [broadcast_mochy_members] sin `Arc<Server>` a mano (rutas del
-/// núcleo como el broadcast de membresía). El `server_ms` del frame usa el
-/// reloj de pared — solo etiqueta el frame, no alimenta cálculo de posición.
+/// Igual que [broadcast_mochy_members] sin `Arc<Server>` a mano (rutas
+/// del núcleo como el broadcast de membresía).
 pub(crate) fn broadcast_mochy_members_from_server_time(room: &Arc<Room>) {
     broadcast_mochy_members_at(room, crate::server::wall_ms());
 }
 
 fn broadcast_mochy_members_at(room: &Arc<Room>, server_ms: i64) {
-    let sockets: Vec<Arc<Client>> = {
+    let (sockets, frame) = {
         let inner = room.inner.read();
-        inner
-            .clients()
-            .into_iter()
-            .filter(|c| c.is_mochy())
-            .collect()
+        let sockets = mochy_sockets(&inner);
+        if sockets.is_empty() {
+            return;
+        }
+        let frame = serde_json::json!({
+            "t": "members",
+            "members": mochy_member_objects(&inner),
+            "seats": mochy_seats_value(&inner),
+            "size": inner.mochy.as_ref().map_or(4, |e| e.size),
+            "roomBased": inner.mochy.as_ref().is_some_and(|e| e.room_based),
+            "hostOnlyControl": inner.host_only_control(),
+            "server_ms": server_ms,
+        });
+        (sockets, frame)
     };
-    if sockets.is_empty() {
-        return;
-    }
-    let inner = room.inner.read();
-    let members: Vec<serde_json::Value> = inner
-        .state
-        .users
-        .iter()
-        .map(|u| {
-            let mut m = serde_json::json!({
-                "id": u.user_id,
-                "name": u.username,
-                "host": u.is_host,
-                "away": !u.is_connected,
-            });
-            if let Some(ext) = &inner.mochy {
-                let seat = ext
-                    .seats
-                    .iter()
-                    .position(|s| s.as_deref() == Some(u.user_id.as_str()));
-                if let Some(seat) = seat {
-                    m["seat"] = serde_json::Value::from(seat as i64);
-                }
-            }
-            m
-        })
-        .collect();
-    let seats: Vec<serde_json::Value> = inner
-        .mochy
-        .as_ref()
-        .map(|e| {
-            e.seats
-                .iter()
-                .map(|s| match s {
-                    Some(id) => serde_json::Value::String(id.clone()),
-                    None => serde_json::Value::Null,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    drop(inner);
-    let host_only = room.inner.read().host_only_control();
-    let frame = serde_json::json!({
-        "t": "members",
-        "members": members,
-        "seats": seats,
-        "hostOnlyControl": host_only,
-        "server_ms": server_ms,
-    });
     for socket in sockets {
         mochy_enqueue_json(&socket, &frame);
     }
@@ -1752,77 +2655,136 @@ pub(crate) fn broadcast_mochy_suggestions(server: &Arc<Server>, room: &Arc<Room>
     broadcast_mochy_suggestions_from(server.as_ref(), room);
 }
 
-/// Variante por referencia plana para llamadores con `&Server` (rutas del
-/// núcleo como la aprobación idempotente de sugerencias).
+/// Variante por referencia plana para llamadores con `&Server`.
 pub(crate) fn broadcast_mochy_suggestions_from(server: &Server, room: &Arc<Room>) {
-    let sockets: Vec<Arc<Client>> = {
+    let (sockets, frame) = {
         let inner = room.inner.read();
-        inner
-            .clients()
-            .into_iter()
-            .filter(|c| c.is_mochy())
-            .collect()
-    };
-    if sockets.is_empty() {
-        return;
-    }
-    let inner = room.inner.read();
-    let items: Vec<serde_json::Value> = inner
-        .suggestions
-        .values()
-        .map(|s| {
-            serde_json::json!({
-                "id": s.id,
-                "by": s.from_user_id,
-                "byName": s.from_username,
-                "track": mochy_track_object(s.track.as_deref()),
+        let sockets = mochy_sockets(&inner);
+        if sockets.is_empty() {
+            return;
+        }
+        let items: Vec<serde_json::Value> = inner
+            .suggestions
+            .values()
+            .map(|s| {
+                serde_json::json!({
+                    "id": s.id,
+                    "by": s.from_user_id,
+                    "byName": s.from_username,
+                    "track": with_isrc(&inner, mochy_track_object(s.track.as_deref())),
+                })
             })
-        })
-        .collect();
-    drop(inner);
-    let frame = serde_json::json!({
-        "t": "suggestions",
-        "items": items,
-        "server_ms": server.now_ms(),
-    });
+            .collect();
+        (
+            sockets,
+            serde_json::json!({
+                "t": "suggestions",
+                "items": items,
+                "server_ms": server.now_ms(),
+            }),
+        )
+    };
     for socket in sockets {
         mochy_enqueue_json(&socket, &frame);
     }
 }
 
-/// Difunde el frame `state` l2g (rev/position/playing) a los sockets Mochy.
+/// Difunde el frame `state` l2g a los sockets Mochy.
 pub(crate) fn broadcast_mochy_state(server: &Arc<Server>, room: &Arc<Room>) {
     broadcast_mochy_state_from(server.as_ref(), room);
 }
 
-/// Variante por referencia plana para llamadores con `&Server` (rutas del
-/// núcleo como el notify de playback a invitados Mochy).
+/// Variante por referencia plana para llamadores con `&Server` (rutas
+/// del núcleo como el notify de playback a invitados Mochy).
 pub(crate) fn broadcast_mochy_state_from(server: &Server, room: &Arc<Room>) {
-    let sockets: Vec<Arc<Client>> = {
+    let now = server.now_ms();
+    let (sockets, frame) = {
         let inner = room.inner.read();
-        inner
-            .clients()
-            .into_iter()
-            .filter(|c| c.is_mochy())
-            .collect()
+        let sockets = mochy_sockets(&inner);
+        if sockets.is_empty() {
+            return;
+        }
+        (
+            sockets,
+            serde_json::json!({
+                "t": "state",
+                "state": mochy_state_value(&inner, now),
+                "server_ms": now,
+            }),
+        )
     };
-    if sockets.is_empty() {
-        return;
-    }
-    let state = {
-        let inner = room.inner.read();
-        let start_at = inner.mochy.as_ref().and_then(|e| e.start_at);
-        mochy_state_with_start(&inner.state, start_at)
-    };
-    let frame = serde_json::json!({
-        "t": "state",
-        "state": state,
-        "server_ms": server.now_ms(),
-    });
     for socket in sockets {
         mochy_enqueue_json(&socket, &frame);
     }
 }
 
-// Nota: el bucle del socket (`run_mochy_socket`) y el upgrade HTTP viven en
-// `http.rs` junto al resto de upgrades WebSocket del servidor.
+/// Difunde el frame `next` (precarga) a los sockets Mochy: la cabeza
+/// de la cola del núcleo o la anunciada por el anfitrión.
+pub(crate) fn broadcast_mochy_next(server: &Arc<Server>, room: &Arc<Room>) {
+    broadcast_mochy_next_from(server.as_ref(), room);
+}
+
+pub(crate) fn broadcast_mochy_next_from(_server: &Server, room: &Arc<Room>) {
+    let (sockets, frame) = {
+        let inner = room.inner.read();
+        let sockets = mochy_sockets(&inner);
+        if sockets.is_empty() {
+            return;
+        }
+        (
+            sockets,
+            serde_json::json!({
+                "t": "next",
+                "track": mochy_next_value(&inner),
+            }),
+        )
+    };
+    for socket in sockets {
+        mochy_enqueue_json(&socket, &frame);
+    }
+}
+
+// Nota: el bucle del socket (`run_mochy_socket`) y el upgrade HTTP viven
+// en `http.rs` junto al resto de upgrades WebSocket del servidor.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::{UaPolicy, UaTier};
+
+    #[test]
+    fn start_no_se_pierde_con_la_cola_llena() {
+        let client = Client::new(
+            1,
+            "user".into(),
+            String::new(),
+            Arc::new(UaPolicy::default()),
+            UaTier::Allow,
+        );
+        client.framed.store(true, Ordering::Relaxed);
+        client.mark_mochy();
+        for i in 0..SEND_QUEUE_CAPACITY {
+            assert!(mochy_enqueue_json(
+                &client,
+                &serde_json::json!({ "t": "pos", "x": i }),
+            ));
+        }
+        // Un pos más se descarta; un start desaloja superseded y entra.
+        assert!(!mochy_enqueue_json(
+            &client,
+            &serde_json::json!({ "t": "pos", "x": 999 }),
+        ));
+        assert!(mochy_enqueue_json(
+            &client,
+            &serde_json::json!({ "t": "start", "rev": 7 }),
+        ));
+        let queue = client.outbound.lock();
+        assert!(queue.messages.len() <= SEND_QUEUE_CAPACITY);
+        assert!(
+            queue
+                .messages
+                .iter()
+                .any(|frame| { String::from_utf8_lossy(frame).contains("\"start\"") })
+        );
+    }
+}

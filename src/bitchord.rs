@@ -199,6 +199,7 @@ impl IncomingTrack {
             thumbnail: self.thumbnail_url,
             suggested_by: String::new(),
             from_autoplay: self.from_autoplay,
+            isrc: String::new(),
         };
         validation::sanitize_track_info(&mut info).then(|| TrackRecord::from_persisted(info))
     }
