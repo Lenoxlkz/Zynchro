@@ -553,9 +553,22 @@ pub(crate) async fn run_mochy_socket(
         crate::client::SlidingRateLimiter::new(MOCHY_CONTROL_RATE_LIMIT, Duration::from_secs(1));
     let timer = tokio::time::sleep_until(crate::websocket::idle_timer_deadline(deadline));
     tokio::pin!(timer);
+    let mut next_ping = tokio::time::Instant::now() + PING_INTERVAL;
     'socket: loop {
         if client.aborted.load(Ordering::Acquire) {
             break;
+        }
+        if tokio::time::Instant::now() >= next_ping {
+            next_ping = tokio::time::Instant::now() + PING_INTERVAL;
+            client
+                .last_ping_sent
+                .store(server.now_ms(), Ordering::Relaxed);
+            if crate::websocket::write_bytes(&stream, &[0x89, 0])
+                .await
+                .is_err()
+            {
+                break;
+            }
         }
         // Despachar la cola con un solo deadline para el lote (ronda 21).
         let drain_deadline = tokio::time::Instant::now() + WRITE_TIMEOUT;
@@ -696,12 +709,17 @@ pub(crate) async fn run_mochy_socket(
                         + Duration::from_millis(crate::bitchord_api::BC_IDLE_TIMEOUT_MS);
                 }
                 10 => {
+                    let sent = client.last_ping_sent.load(Ordering::Relaxed);
+                    if sent > 0 {
+                        client
+                            .rtt_ms
+                            .store(received_at.saturating_sub(sent).max(1), Ordering::Relaxed);
+                    }
                     deadline = tokio::time::Instant::now()
                         + Duration::from_millis(crate::bitchord_api::BC_IDLE_TIMEOUT_MS);
                 }
                 _ => unreachable!(),
             }
-            let _ = received_at;
             input.advance(h.size + h.len);
             continue;
         }
@@ -720,9 +738,9 @@ pub(crate) async fn run_mochy_socket(
             break;
         }
         let wake = if welcomed {
-            deadline
+            deadline.min(next_ping)
         } else {
-            deadline.min(hello_deadline)
+            deadline.min(hello_deadline).min(next_ping)
         };
         if timer.deadline() <= now || timer.deadline() > wake {
             timer
@@ -908,6 +926,10 @@ pub(crate) fn mochy_send_suggestion_notice(
 }
 
 /// Envía un frame `error` (código + about) a un cliente Mochy.
+pub(crate) fn mochy_enqueue_error(client: &Client, code: &str, about: Option<&str>) {
+    mochy_error(client, code, about);
+}
+
 fn mochy_error(client: &Client, code: &str, about: Option<&str>) {
     let mut frame = serde_json::json!({ "t": "error", "code": code });
     if let Some(about) = about {
@@ -2869,8 +2891,10 @@ pub(crate) fn broadcast_mochy_members_from_server_time(room: &Arc<Room>) {
 }
 
 fn broadcast_mochy_members_at(room: &Arc<Room>, server_ms: i64) {
+    // Snapshot+encolado bajo el read (ronda 26): una mutación no puede
+    // colar un estado nuevo entre ambos y dejar este viejo detrás.
+    let inner = room.inner.read();
     let (sockets, frame) = {
-        let inner = room.inner.read();
         let sockets = mochy_sockets(&inner);
         if sockets.is_empty() {
             return;
@@ -2898,8 +2922,8 @@ pub(crate) fn broadcast_mochy_suggestions(server: &Arc<Server>, room: &Arc<Room>
 
 /// Variante por referencia plana para llamadores con `&Server`.
 pub(crate) fn broadcast_mochy_suggestions_from(server: &Server, room: &Arc<Room>) {
+    let inner = room.inner.read();
     let (sockets, frame) = {
-        let inner = room.inner.read();
         let sockets = mochy_sockets(&inner);
         if sockets.is_empty() {
             return;
@@ -2939,8 +2963,8 @@ pub(crate) fn broadcast_mochy_state(server: &Arc<Server>, room: &Arc<Room>) {
 /// del núcleo como el notify de playback a invitados Mochy).
 pub(crate) fn broadcast_mochy_state_from(server: &Server, room: &Arc<Room>) {
     let now = server.now_ms();
+    let inner = room.inner.read();
     let (sockets, frame) = {
-        let inner = room.inner.read();
         let sockets = mochy_sockets(&inner);
         if sockets.is_empty() {
             return;
@@ -2966,8 +2990,8 @@ pub(crate) fn broadcast_mochy_next(server: &Arc<Server>, room: &Arc<Room>) {
 }
 
 pub(crate) fn broadcast_mochy_next_from(_server: &Server, room: &Arc<Room>) {
+    let inner = room.inner.read();
     let (sockets, frame) = {
-        let inner = room.inner.read();
         let sockets = mochy_sockets(&inner);
         if sockets.is_empty() {
             return;

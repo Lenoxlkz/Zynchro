@@ -834,6 +834,60 @@ impl Server {
             }
         }
     }
+    /// Expira joins pendientes viejos (ronda 26): rechazo visible en
+    /// la cara del solicitante, token revocado y hueco liberado.
+    pub async fn expire_pending_joins_once(&self, now: std::time::Instant) {
+        let rooms = self
+            .registry
+            .read()
+            .rooms
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for room in rooms {
+            let expired: Vec<(String, Arc<Client>)> = {
+                let mut inner = room.inner.write();
+                // Prune de marcas sin pendiente (aprobados/rechazados).
+                let live: std::collections::HashSet<String> =
+                    inner.pending_joins.keys().cloned().collect();
+                inner.pending_since.retain(|id, _| live.contains(id));
+                let ids: Vec<String> = inner
+                    .pending_since
+                    .iter()
+                    .filter(|(_, since)| now.duration_since(**since) >= PENDING_JOIN_TTL)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                ids.into_iter()
+                    .filter_map(|id| {
+                        inner.pending_since.remove(&id);
+                        inner.pending_joins.remove(&id).map(|c| (id, c))
+                    })
+                    .collect()
+            };
+            for (id, client) in expired {
+                client.send(
+                    MSG_TYPE_JOIN_REJECTED,
+                    &pb::JoinRejectedPayload {
+                        reason: "Join request expired".into(),
+                    },
+                    0,
+                );
+                if client.is_bitchord() {
+                    crate::bitchord_api::bc_enqueue_bye(
+                        &client,
+                        "join_rejected",
+                        "Join request expired.",
+                    );
+                }
+                if client.is_mochy() {
+                    crate::mochy_api::mochy_enqueue_error(&client, "join_rejected", Some("hello"));
+                }
+                client.identity.write().pending = Weak::new();
+                client.close(4003, "join_rejected");
+                self.registry.write().revoke_user(&room.code, &id);
+            }
+        }
+    }
     pub fn spawn_background(self: &Arc<Self>) -> Vec<tokio::task::JoinHandle<()>> {
         [0u8, 1, 2, 3, 4]
             .into_iter()
@@ -875,6 +929,9 @@ impl Server {
                                     .cleanup_rest_seats_once(std::time::Instant::now())
                                     .await;
                                 server.failover_hosts_once(GoTime::now()).await;
+                                server
+                                    .expire_pending_joins_once(std::time::Instant::now())
+                                    .await;
                             }
                             2 => server.cleanup_expired_sessions_once(GoTime::now()).await,
                             3 => server.cleanup_empty_rooms_once(GoTime::now()).await,
