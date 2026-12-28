@@ -1,7 +1,7 @@
 # Zynchro
 
 [![CI](https://github.com/Lenoxlkz/Zynchro/actions/workflows/ci.yml/badge.svg)](https://github.com/Lenoxlkz/Zynchro/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/tests-285%20passed-brightgreen)](./AGENTS.md)
+[![Tests](https://img.shields.io/badge/tests-286%20passed-brightgreen)](./AGENTS.md)
 [![Rust](https://img.shields.io/badge/rust-1.100-orange)](./rust-toolchain.toml)
 [![Deploy](https://img.shields.io/badge/deploy-Docker%20%7C%20Render%20%7C%20Railway%20%7C%20VPS-informational)](#deployment)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](./LICENSE)
@@ -157,7 +157,10 @@ room. One code family, three front doors.
 
 Also by design (not a bug): Mochy's app never sends the profile photo or handle to
 remote servers — only the name — so avatars cannot appear on Zynchro or on Mochy's
-own official server; Mochy's covers must be `https://` URLs.
+own official server; Mochy's covers must be `https://` URLs. Playback speed set
+by a Mochy host is tracked by the room and every sync/heartbeat carries the
+correct position, but Metrolist/BitChord have no speed field and play at 1×
+between corrections, so in mixed rooms they drift until the next sync.
 
 ## Documentation in Spanish
 
@@ -308,7 +311,10 @@ misma sala. Una familia de códigos, tres puertas.
 También por diseño (no es un bug): la app de Mochy nunca envía la foto de perfil ni el
 handle a servidores remotos — solo el nombre — así que los avatares no pueden aparecer
 en Zynchro ni en el servidor oficial de Mochy; las carátulas de Mochy deben ser URLs
-`https://`.
+`https://`. La velocidad que fija un anfitrión Mochy la sigue la sala y cada
+sync/heartbeat lleva la posición correcta, pero Metrolist/BitChord no tienen
+campo de velocidad y reproducen a 1× entre correcciones: en salas mixtas
+derivan hasta el siguiente sync.
 
 ## License
 

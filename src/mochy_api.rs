@@ -112,6 +112,13 @@ pub struct MochyRoomExt {
     /// transporta y el primer broadcast del núcleo sale antes de que el
     /// adaptador lo reinyecte en el registro (ronda 20).
     pub isrc_by_track: HashMap<String, String>,
+    /// Artistas originales por trackId (ronda 23): sidecar sin pérdida
+    /// frente al join ", " del núcleo; solo se usa si el join guardado
+    /// coincide con el artista actual (nadie lo editó por otra cara).
+    pub artists_by_track: HashMap<String, Vec<String>>,
+    /// ¿`next_track` es anuncio del anfitrión aún no en cola? Si entró
+    /// en cola, la cabeza manda y un vaciado ajeno no lo resucita.
+    pub next_from_host: bool,
     /// Velocidad de reproducción fijada por el anfitrión (`state.speed`).
     pub speed: f64,
     /// Barrera de arranque: invitados que aún no han respondido `ready`
@@ -148,6 +155,8 @@ impl Default for MochyRoomExt {
             spectators: Vec::new(),
             next_track: None,
             isrc_by_track: HashMap::new(),
+            artists_by_track: HashMap::new(),
+            next_from_host: false,
             speed: 1.0,
             pending_ready: HashMap::new(),
             barrier_gen: 0,
@@ -273,8 +282,14 @@ impl Server {
             .unwrap_or(4)
             .clamp(2, MOCHY_MAX_ROOM_SIZE);
         let room_based = parsed["roomBased"].as_bool().unwrap_or(false);
-        let password = parsed["password"].as_str().unwrap_or_default().to_owned();
-        let host_name = parsed["name"].as_str().unwrap_or("Host").to_owned();
+        let password = sanitize_mochy_password(parsed["password"].as_str().unwrap_or_default());
+        // Nombre vacío/no-string ya no se traduce a un 503 engañoso.
+        let host_name = sanitize_string(parsed["name"].as_str().unwrap_or_default(), 32);
+        let host_name = if host_name.is_empty() {
+            "Host".to_owned()
+        } else {
+            host_name
+        };
         let client = match self.mochy_client_for_rest(&source) {
             Some(client) => client,
             None => {
@@ -391,6 +406,29 @@ impl Server {
                 "rate_limited",
                 "Too many failed join attempts; try again in a few minutes.",
             );
+        }
+        // X-Room-Password (ronda 23): si el cliente la manda y no
+        // coincide, 401 visible; ausente se responde la info como
+        // siempre (el flujo real primero lee needsPassword y la
+        // password se exige en el hello).
+        if let Some(given) = request
+            .headers()
+            .get("x-room-password")
+            .and_then(|h| h.to_str().ok())
+        {
+            let expected = room
+                .inner
+                .read()
+                .mochy
+                .as_ref()
+                .map_or_else(String::new, |e| e.password.clone());
+            if sanitize_mochy_password(given) != expected {
+                return json_error(
+                    StatusCode::UNAUTHORIZED,
+                    "bad_password",
+                    "Wrong room password.",
+                );
+            }
         }
         self.alias_join_succeeded(source, &normalized);
         let inner = room.inner.read();
@@ -878,11 +916,53 @@ fn mochy_error(client: &Client, code: &str, about: Option<&str>) {
     mochy_enqueue_json(client, &frame);
 }
 
+/// Password de sala saneado igual en create/settings/hello/restore
+/// (ronda 23): antes create guardaba crudo y una password larga o con
+/// controles funcionaba al crear y fallaba tras reinicio/settings.
+pub(crate) fn sanitize_mochy_password(raw: &str) -> String {
+    sanitize_string(raw, 128)
+}
+
+/// URL https con host de verdad (ronda 23): `https://` a secas o con
+/// espacios/controles no es carátula ni avatar válido.
+pub(crate) fn valid_https_url(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    !host.is_empty() && host.contains('.') && !raw.chars().any(|c| c.is_whitespace() || c < ' ')
+}
+
+/// ISRC normalizado (ronda 23): 12 alfanuméricos sin guiones en
+/// mayúsculas; cualquier otra cosa se descarta en vez de viajar.
+pub(crate) fn normalize_isrc(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| *c != '-' && !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_uppercase();
+    (cleaned.len() == 12 && cleaned.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(cleaned)
+}
+
+/// Cota de sidecars por pista (isrc/artistas): desaloja una entrada
+/// ajena al superar el tope, como el restore ya hacía con 128.
+fn cap_sidecar<V>(map: &mut HashMap<String, V>, keep: &str) {
+    while map.len() > 128 {
+        let Some(victim) = map.keys().find(|k| k.as_str() != keep).cloned() else {
+            break;
+        };
+        map.remove(&victim);
+    }
+}
+
 /// `cleanTrack` de LocalRoom: valida y sanea un SharedTrack entrante.
 /// `None` si el `yt` es nulo/inválido o falta título — el llamador
 /// responde `bad_track` visible y NO toca el núcleo ni la barrera
 /// (antes un play inválido disparaba load/start de la pista vieja).
 /// `thumb` solo https (invariante 5); album/isrc se conservan.
+pub(crate) fn clean_track_pub(track: &serde_json::Value) -> Option<serde_json::Value> {
+    clean_track(track)
+}
 fn clean_track(track: &serde_json::Value) -> Option<serde_json::Value> {
     let yt = track["yt"].as_str().unwrap_or_default().trim();
     if !valid_track_id(yt) {
@@ -914,13 +994,17 @@ fn clean_track(track: &serde_json::Value) -> Option<serde_json::Value> {
         "yt": yt,
         "title": title,
         "artists": artists,
-        "durationMs": duration,
     });
+    // durationMs ausente si se desconoce (ronda 23, paridad BitChord):
+    // un 0 podía leerse como «ya terminó».
+    if duration > 0 {
+        obj["durationMs"] = serde_json::Value::from(duration);
+    }
     let thumb = sanitize_string(
         track["thumb"].as_str().unwrap_or_default(),
         MAX_TRACK_URL_LENGTH,
     );
-    if thumb.starts_with("https://") {
+    if valid_https_url(&thumb) {
         obj["thumb"] = serde_json::Value::String(thumb);
     }
     let album = sanitize_string(
@@ -930,11 +1014,7 @@ fn clean_track(track: &serde_json::Value) -> Option<serde_json::Value> {
     if !album.is_empty() {
         obj["album"] = serde_json::Value::String(album);
     }
-    let isrc = sanitize_string(track["isrc"].as_str().unwrap_or_default(), 64)
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-        .collect::<String>();
-    if !isrc.is_empty() {
+    if let Some(isrc) = normalize_isrc(track["isrc"].as_str().unwrap_or_default()) {
         obj["isrc"] = serde_json::Value::String(isrc);
     }
     Some(obj)
@@ -1016,12 +1096,29 @@ fn preserve_isrc(room: &Arc<Room>, author_id: &str, clean: &serde_json::Value) {
     }
 }
 
-/// Recuerda el isrc de un track limpio antes de pasar por el núcleo.
+/// Recuerda isrc y artistas originales de un track limpio antes de
+/// pasar por el núcleo (sidecars acotados, ronda 23).
 fn remember_isrc(room: &Arc<Room>, clean: &serde_json::Value) {
-    if let (Some(id), Some(isrc)) = (clean["yt"].as_str(), clean["isrc"].as_str()) {
-        let mut inner = room.inner.write();
-        if let Some(ext) = &mut inner.mochy {
+    let Some(id) = clean["yt"].as_str() else {
+        return;
+    };
+    let artists: Vec<String> = clean["artists"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut inner = room.inner.write();
+    if let Some(ext) = &mut inner.mochy {
+        if let Some(isrc) = clean["isrc"].as_str() {
             ext.isrc_by_track.insert(id.to_owned(), isrc.to_owned());
+            cap_sidecar(&mut ext.isrc_by_track, id);
+        }
+        if !artists.is_empty() {
+            ext.artists_by_track.insert(id.to_owned(), artists);
+            cap_sidecar(&mut ext.artists_by_track, id);
         }
     }
 }
@@ -1093,22 +1190,11 @@ fn mochy_sockets(inner: &crate::server::RoomInner) -> Vec<Arc<Client>> {
     sockets
 }
 
-/// Posición viva con la velocidad de la sala (el núcleo asume 1.0).
+/// Posición viva de la sala: la del núcleo, que desde la ronda 23
+/// extrapola con la speed fijada por el anfitrión Mochy — la misma
+/// línea de tiempo para las tres caras.
 fn mochy_live_position(inner: &crate::server::RoomInner, now: i64) -> i64 {
-    let state = &inner.state;
-    let mut position = state.position.max(0);
-    if state.is_playing && state.last_update > 0 {
-        let speed = inner.mochy.as_ref().map_or(1.0, |e| e.speed);
-        // Delta con signo: ancla futura (lead/barrera) resta lo que falta.
-        let elapsed = now.saturating_sub(state.last_update) as f64;
-        position = position.saturating_add((elapsed * speed) as i64);
-    }
-    if let Some(track) = state.current_track()
-        && track.info().duration > 0
-    {
-        position = position.min(track.info().duration);
-    }
-    position.min(MAX_TRACK_DURATION)
+    crate::validation::live_playback_position(&inner.state, now)
 }
 
 /// `hello` — registra al socket como anfitrión (hostKey), rejoin (memberId),
@@ -1127,10 +1213,8 @@ async fn mochy_hello(server: &Arc<Server>, client: &Arc<Client>, message: &serde
         return;
     }
     let spectate = message["spectate"].as_bool().unwrap_or(false);
-    let name = sanitize_string(
-        message["name"].as_str().unwrap_or("Guest"),
-        MAX_USERNAME_LENGTH,
-    );
+    // Nombre l2g recortado a 32 como la UI de Mochy (ronda 23).
+    let name = sanitize_string(message["name"].as_str().unwrap_or("Guest"), 32);
     let name = if name.is_empty() {
         "Guest".to_owned()
     } else {
@@ -1138,7 +1222,7 @@ async fn mochy_hello(server: &Arc<Server>, client: &Arc<Client>, message: &serde
     };
     let host_key = message["hostKey"].as_str().unwrap_or_default();
     let member_id = message["memberId"].as_str().unwrap_or_default();
-    let password = message["password"].as_str().unwrap_or_default();
+    let password = sanitize_mochy_password(message["password"].as_str().unwrap_or_default());
     // Metadatos de presentación (solo llegan en salas locales del propio
     // Mochy; en remotas el hello no los lleva — se guardan si aparecen).
     // Avatar solo https y handle saneado (ronda 20): lo inválido se
@@ -1147,7 +1231,7 @@ async fn mochy_hello(server: &Arc<Server>, client: &Arc<Client>, message: &serde
         message["avatar"].as_str().unwrap_or_default(),
         MAX_TRACK_URL_LENGTH,
     );
-    let hello_avatar = if raw_avatar.starts_with("https://") {
+    let hello_avatar = if valid_https_url(&raw_avatar) {
         raw_avatar
     } else {
         String::new()
@@ -1216,7 +1300,7 @@ async fn mochy_hello(server: &Arc<Server>, client: &Arc<Client>, message: &serde
         let inner = room.inner.read();
         if let Some(ext) = &inner.mochy
             && !ext.password.is_empty()
-            && ext.password != password
+            && ext.password != password.as_str()
         {
             drop(inner);
             server.alias_credential_failed(&client.source);
@@ -1266,6 +1350,13 @@ async fn mochy_hello(server: &Arc<Server>, client: &Arc<Client>, message: &serde
         };
         if host_ok {
             claim_mochy_host(server, client, &room, &name).await;
+            if client.room().is_none() {
+                // Claim fallido: error visible, no un welcome Host falso
+                // con el socket fuera de la sala (ronda 23).
+                mochy_error(client, "join_rejected", Some("hello"));
+                client.close(4003, "join_rejected");
+                return;
+            }
             store_hello_meta(&room, &hello_meta, &client.identity.read().id);
             send_mochy_welcome(server, client, &room, MochyWelcome::Host);
             broadcast_mochy_members(server, &room);
@@ -1515,10 +1606,11 @@ fn mochy_member_objects(inner: &crate::server::RoomInner) -> Vec<serde_json::Val
                 "away": !u.is_connected,
             });
             if let Some(ext) = &inner.mochy {
-                if let Some(seat) = ext
-                    .seats
-                    .iter()
-                    .position(|s| s.as_deref() == Some(u.user_id.as_str()))
+                if ext.room_based
+                    && let Some(seat) = ext
+                        .seats
+                        .iter()
+                        .position(|s| s.as_deref() == Some(u.user_id.as_str()))
                 {
                     m["seat"] = serde_json::Value::from(seat as i64);
                 }
@@ -1530,7 +1622,9 @@ fn mochy_member_objects(inner: &crate::server::RoomInner) -> Vec<serde_json::Val
                         m["handle"] = serde_json::Value::String(handle.clone());
                     }
                 }
-                if let Some(pos) = ext.positions.get(&u.user_id) {
+                if ext.room_based
+                    && let Some(pos) = ext.positions.get(&u.user_id)
+                {
                     m["pos"] = serde_json::json!({ "x": pos.x, "z": pos.z, "yaw": pos.yaw });
                 }
             }
@@ -1540,9 +1634,11 @@ fn mochy_member_objects(inner: &crate::server::RoomInner) -> Vec<serde_json::Val
 }
 
 fn mochy_seats_value(inner: &crate::server::RoomInner) -> Vec<serde_json::Value> {
+    // Sin roomBased no hay asientos que anunciar (ronda 23).
     inner
         .mochy
         .as_ref()
+        .filter(|e| e.room_based)
         .map(|e| {
             e.seats
                 .iter()
@@ -1560,12 +1656,18 @@ fn mochy_seats_value(inner: &crate::server::RoomInner) -> Vec<serde_json::Value>
 /// manda otro protocolo, ronda 20).
 fn mochy_next_value(inner: &crate::server::RoomInner) -> serde_json::Value {
     if let Some(head) = inner.state.queue().first() {
-        return with_isrc(inner, mochy_track_object(Some(head)));
+        return with_isrc(inner, mochy_track_object(inner, Some(head)));
     }
+    // Sin cola solo vale el anuncio del anfitrión aún no encolado y
+    // que no sea ya la pista actual (ronda 23): antes un vaciado o
+    // cambio por otra cara resucitaba un next rancio en welcome.
+    let current = inner.state.current_track().map(|t| t.id().to_owned());
     inner
         .mochy
         .as_ref()
+        .filter(|e| e.next_from_host)
         .and_then(|e| e.next_track.clone())
+        .filter(|next| next["yt"].as_str() != current.as_deref())
         .unwrap_or(serde_json::Value::Null)
 }
 
@@ -1594,7 +1696,7 @@ fn send_mochy_welcome(
                     "id": s.id,
                     "by": s.from_user_id,
                     "byName": s.from_username,
-                    "track": with_isrc(&inner, mochy_track_object(s.track.as_deref())),
+                    "track": with_isrc(&inner, mochy_track_object(&inner, s.track.as_deref())),
                 })
             })
             .collect();
@@ -1655,7 +1757,7 @@ fn send_mochy_welcome(
 fn mochy_state_value(inner: &crate::server::RoomInner, now: i64) -> serde_json::Value {
     let state = &inner.state;
     let ext = inner.mochy.as_ref();
-    let speed = ext.map_or(1.0, |e| e.speed);
+    let speed = state.speed;
     let waiting = ext.is_some_and(|e| e.barrier_waiting);
     let (position, at) = match ext.and_then(|e| e.start_at) {
         Some(start_at) if state.is_playing && start_at > now => {
@@ -1673,7 +1775,7 @@ fn mochy_state_value(inner: &crate::server::RoomInner, now: i64) -> serde_json::
         "rev": state.revision as i64,
         "track": state
             .current_track()
-            .map(|t| with_isrc(inner, mochy_track_object(Some(t)))),
+            .map(|t| with_isrc(inner, mochy_track_object(inner, Some(t)))),
         "positionMs": position,
         "at": at,
         "playing": state.is_playing,
@@ -1683,24 +1785,42 @@ fn mochy_state_value(inner: &crate::server::RoomInner, now: i64) -> serde_json::
 }
 
 /// Un `TrackRecord` del núcleo → objeto `SharedTrack` de Mochy.
-fn mochy_track_object(track: Option<&TrackRecord>) -> serde_json::Value {
+fn mochy_track_object(
+    inner: &crate::server::RoomInner,
+    track: Option<&TrackRecord>,
+) -> serde_json::Value {
     match track {
         Some(t) => {
             let info = t.info();
+            // Artistas originales del sidecar si el join coincide con
+            // el artista del núcleo (ronda 23); si otra cara lo editó,
+            // manda el núcleo y se parte por ", " (no por coma suelta:
+            // «Earth, Wind & Fire» es un solo artista).
+            let artists: Vec<String> = inner
+                .mochy
+                .as_ref()
+                .and_then(|e| e.artists_by_track.get(&info.id))
+                .filter(|saved| saved.join(", ") == info.artist)
+                .cloned()
+                .unwrap_or_else(|| {
+                    info.artist
+                        .split(", ")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                });
             let mut obj = serde_json::json!({
                 "yt": info.id,
                 "title": info.title,
-                "artists": info
-                    .artist
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>(),
-                "durationMs": info.duration,
+                "artists": artists,
             });
+            if info.duration > 0 {
+                obj["durationMs"] = serde_json::Value::from(info.duration);
+            }
             // Carátula y álbum: el `thumb` del SharedTrack de Mochy es la
             // URL que su UI carga como imagen de la pista en reproducción.
-            if info.thumbnail.starts_with("https://") {
+            if valid_https_url(&info.thumbnail) {
                 obj["thumb"] = serde_json::Value::String(info.thumbnail.clone());
             }
             if !info.album.is_empty() {
@@ -1744,8 +1864,12 @@ async fn mochy_seat(server: &Arc<Server>, client: &Arc<Client>, message: &serde_
     let id = client.id();
     match message["index"].as_i64() {
         None => {
-            // null → soltar el asiento.
+            // null → soltar el asiento (también exige roomBased).
             let mut inner = room.inner.write();
+            if inner.mochy.as_ref().is_none_or(|e| !e.room_based) {
+                mochy_error(client, "not_room_based", Some("seat"));
+                return;
+            }
             if let Some(ext) = &mut inner.mochy {
                 for seat in ext.seats.iter_mut() {
                     if seat.as_deref() == Some(id.as_str()) {
@@ -1829,6 +1953,18 @@ fn mochy_pos(server: &Arc<Server>, client: &Arc<Client>, message: &serde_json::V
         return;
     }
     ensure_mochy_ext(&room);
+    // pos solo en salas roomBased (ronda 23): fuera de ellas ni se
+    // guarda ni se retransmite.
+    if room
+        .inner
+        .read()
+        .mochy
+        .as_ref()
+        .is_none_or(|e| !e.room_based)
+    {
+        mochy_error(client, "not_room_based", Some("pos"));
+        return;
+    }
     let id = client.id();
     let sockets = {
         let mut inner = room.inner.write();
@@ -1912,11 +2048,20 @@ async fn mochy_resolve_suggestion(
         mochy_error(client, "not_in_room", Some(about));
         return;
     };
-    if !room.inner.read().is_host(client) {
+    let id = message["id"].as_str().unwrap_or_default();
+    // El autor puede retirar su propia sugerencia con unsuggest
+    // pelado (ronda 23); aprobar sigue siendo solo del anfitrión.
+    let own_withdraw = !approve
+        && room
+            .inner
+            .read()
+            .suggestions
+            .get(id)
+            .is_some_and(|s| s.from_user_id == client.identity.read().id);
+    if !room.inner.read().is_host(client) && !own_withdraw {
         mochy_error(client, "not_host", Some(about));
         return;
     }
-    let id = message["id"].as_str().unwrap_or_default();
     if id.is_empty() {
         mochy_error(client, "missing_suggestion", Some(about));
         return;
@@ -2181,13 +2326,21 @@ async fn mochy_state_control(
             mochy_error(client, "bad_speed", Some("state"));
             return;
         }
+        // Speed solo del anfitrión (ronda 23): un invitado en
+        // democracia controla play/pause, pero la velocidad es ajuste
+        // de sala del host (semántica LocalRoom).
+        if !room.inner.read().is_host(client) {
+            mochy_error(client, "not_host", Some("state"));
+            return;
+        }
         let now = server.now_ms();
         let mut inner = room.inner.write();
-        let old = inner.mochy.as_ref().map_or(1.0, |e| e.speed);
+        let old = inner.state.speed;
         if (old - speed).abs() > f64::EPSILON {
             let live = mochy_live_position(&inner, now);
             inner.state.position = live;
             inner.state.last_update = now;
+            inner.state.speed = speed;
             if let Some(ext) = &mut inner.mochy {
                 ext.speed = speed;
             }
@@ -2269,6 +2422,7 @@ async fn mochy_next(
         let mut inner = room.inner.write();
         if let Some(ext) = &mut inner.mochy {
             ext.next_track = None;
+            ext.next_from_host = false;
         }
         drop(inner);
         server.mark_dirty(room);
@@ -2295,6 +2449,8 @@ async fn mochy_next(
         let mut inner = room.inner.write();
         if let Some(ext) = &mut inner.mochy {
             ext.next_track = Some(clean.clone());
+            // Anuncio del anfitrión; si entra en cola deja de serlo.
+            ext.next_from_host = is_current || queue_head.as_deref() != Some(track_id.as_str());
         }
     }
     server.mark_dirty(room);
@@ -2320,6 +2476,12 @@ async fn mochy_next(
             return;
         }
         preserve_isrc(room, &client.id(), &clean);
+        {
+            let mut inner = room.inner.write();
+            if let Some(ext) = &mut inner.mochy {
+                ext.next_from_host = false;
+            }
+        }
         resolve_suggestion_for_track(server, room, &track_id);
         crate::bitchord_api::notify_bc_state_and_queue(room, server.now_ms()).await;
     }
@@ -2385,9 +2547,17 @@ async fn mochy_settings(
             }
             if let Some(room_based) = message["roomBased"].as_bool() {
                 ext.room_based = room_based;
+                if !room_based {
+                    // Apagar el modo limpia asientos y posiciones:
+                    // no reaparecen al volver a encenderlo.
+                    for seat in ext.seats.iter_mut() {
+                        *seat = None;
+                    }
+                    ext.positions.clear();
+                }
             }
             if let Some(password) = message["password"].as_str() {
-                ext.password = sanitize_string(password, 128);
+                ext.password = sanitize_mochy_password(password);
             }
             (ext.size, ext.room_based, inner.host_only_control())
         } else {
@@ -2528,6 +2698,7 @@ fn mochy_start_barrier(
             })
             .collect();
         let sockets = mochy_sockets(&inner);
+        let load_track = mochy_track_object(&inner, Some(&track));
         let Some(ext) = &mut inner.mochy else {
             return;
         };
@@ -2549,7 +2720,7 @@ fn mochy_start_barrier(
             serde_json::json!({
                 "t": "load",
                 "rev": revision as i64,
-                "track": mochy_track_object(Some(&track)),
+                "track": load_track,
                 "positionMs": position,
             })
         });
@@ -2741,7 +2912,7 @@ pub(crate) fn broadcast_mochy_suggestions_from(server: &Server, room: &Arc<Room>
                     "id": s.id,
                     "by": s.from_user_id,
                     "byName": s.from_username,
-                    "track": with_isrc(&inner, mochy_track_object(s.track.as_deref())),
+                    "track": with_isrc(&inner, mochy_track_object(&inner, s.track.as_deref())),
                 })
             })
             .collect();
@@ -2821,6 +2992,26 @@ pub(crate) fn broadcast_mochy_next_from(_server: &Server, room: &Arc<Room>) {
 mod tests {
     use super::*;
     use crate::policy::{UaPolicy, UaTier};
+
+    #[test]
+    fn clean_track_valida_isrc_thumb_y_duracion() {
+        let clean = clean_track(&serde_json::json!({
+            "yt": "dQw4w9WgXcQ",
+            "title": "Tema",
+            "artists": ["Earth, Wind & Fire"],
+            "thumb": "https://",
+            "isrc": "us-rc1-23-00001",
+        }))
+        .unwrap();
+        assert!(clean.get("thumb").is_none());
+        assert!(clean.get("durationMs").is_none());
+        assert_eq!(clean["isrc"], "USRC12300001");
+        assert_eq!(clean["artists"][0], "Earth, Wind & Fire");
+        assert!(normalize_isrc("corto").is_none());
+        assert!(!valid_https_url("https://sinpunto/x"));
+        assert!(valid_https_url("https://i.ytimg.com/vi/x/hq.jpg"));
+        assert_eq!(sanitize_mochy_password(&"a".repeat(200)).len(), 128);
+    }
 
     #[test]
     fn start_no_se_pierde_con_la_cola_llena() {

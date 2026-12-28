@@ -169,7 +169,15 @@ pub fn live_playback_position(state: &RoomState, now_ms: i64) -> i64 {
         // espera en ese punto, no rebobinada por debajo); desde el ancla
         // avanza. Las caras comunican (objetivo, ancla futura) para que
         // cada cliente programe el arranque en el mismo instante.
-        position = position.saturating_add(now_ms.saturating_sub(state.last_update).max(0));
+        // Speed de sala (ronda 23): el tiempo transcurrido se escala;
+        // sin esto las caras sin speed divergían 1:1 del anfitrión Mochy.
+        let elapsed = now_ms.saturating_sub(state.last_update).max(0) as f64;
+        let speed = if state.speed.is_finite() {
+            state.speed.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        position = position.saturating_add((elapsed * speed) as i64);
     }
     clamp_position_for_track(position, state.current_track().map(|t| t.info().duration))
 }
@@ -447,6 +455,12 @@ mod tests {
         assert_eq!(live_playback_position(&s, 1_000), 10_000);
         assert_eq!(live_playback_position(&s, 1_350), 10_000);
         assert_eq!(live_playback_position(&s, 2_350), 11_000);
+        // Speed de sala (ronda 23): 2× escala el tiempo transcurrido.
+        s.speed = 2.0;
+        assert_eq!(live_playback_position(&s, 2_350), 12_000);
+        s.speed = 0.5;
+        assert_eq!(live_playback_position(&s, 2_350), 10_500);
+        s.speed = 1.0;
         for (capture, now, rtt, expected) in [
             (0, 100, 101, 1050),
             (100, 5100, 2, 6000),

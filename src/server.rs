@@ -722,6 +722,8 @@ impl PersistenceSnapshot {
                         seats: ext.seats,
                         next_track: ext.next_track,
                         isrc_by_track: ext.isrc_by_track.into_iter().collect(),
+                        artists_by_track: ext.artists_by_track.into_iter().collect(),
+                        next_from_host: ext.next_from_host,
                         speed: ext.speed,
                     }),
                 }),
@@ -1138,9 +1140,20 @@ impl Server {
                     password: validation::sanitize_string(&saved_mochy.password, 128),
                     host_key: validation::sanitize_string(&saved_mochy.host_key, 128),
                     seats,
-                    next_track: saved_mochy.next_track.filter(|v| {
-                        v.is_object() && serde_json::to_vec(v).is_ok_and(|b| b.len() <= 16_384)
-                    }),
+                    // next restaurado re-limpio como uno en vivo (ronda 23).
+                    next_track: saved_mochy
+                        .next_track
+                        .as_ref()
+                        .and_then(crate::mochy_api::clean_track_pub),
+                    next_from_host: saved_mochy.next_from_host,
+                    artists_by_track: saved_mochy
+                        .artists_by_track
+                        .into_iter()
+                        .filter(|(id, artists)| {
+                            !id.is_empty() && id.len() <= MAX_TRACK_ID_LENGTH && artists.len() <= 10
+                        })
+                        .take(128)
+                        .collect(),
                     isrc_by_track: saved_mochy
                         .isrc_by_track
                         .into_iter()
@@ -1157,6 +1170,13 @@ impl Server {
                     ..crate::mochy_api::MochyRoomExt::default()
                 }
             });
+            // Speed de bases viejas vivía solo en la extensión Mochy:
+            // el núcleo la adopta al restaurar (ronda 23).
+            if (state.speed - 1.0).abs() < f64::EPSILON
+                && let Some(ext) = &mochy
+            {
+                state.speed = ext.speed;
+            }
             let room = self.new_room(
                 code.clone(),
                 RoomInner {

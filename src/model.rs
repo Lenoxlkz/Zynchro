@@ -314,6 +314,12 @@ pub struct RoomState {
     pub position: i64,
     pub last_update: i64,
     pub volume: f64,
+    /// Velocidad de reproducción de la sala (ronda 23): la fija el
+    /// anfitrión Mochy (`state.speed`) y el núcleo la aplica al
+    /// extrapolar, así Metrolist/BitChord reciben la posición correcta
+    /// en cada sync/heartbeat aunque sus clientes reproduzcan a 1×
+    /// entre correcciones (pérdida documentada en AGENTS.md).
+    pub speed: f64,
     queue: Arc<QueueRecord>,
     pub revision: u64,
     pub queue_title: String,
@@ -330,6 +336,7 @@ impl Default for RoomState {
             position: 0,
             last_update: 0,
             volume: 0.0,
+            speed: 1.0,
             queue: Arc::default(),
             revision: 0,
             queue_title: String::new(),
@@ -479,6 +486,8 @@ pub struct PersistentRoomState {
     pub position: i64,
     pub last_update: i64,
     pub volume: f64,
+    #[serde(default = "default_speed", skip_serializing_if = "is_unit_speed")]
+    pub speed: f64,
     #[serde(
         skip_serializing_if = "Vec::is_empty",
         deserialize_with = "null_default"
@@ -507,6 +516,7 @@ impl PersistentRoomState {
             position: s.position,
             last_update: s.last_update,
             volume: s.volume,
+            speed: s.speed,
             queue: Vec::new(),
             revision: s.revision,
             queue_title: s.queue_title,
@@ -522,6 +532,7 @@ impl PersistentRoomState {
             position: s.position,
             last_update: s.last_update,
             volume: s.volume,
+            speed: s.speed,
             queue: Vec::new(),
             revision: s.revision,
             queue_title: s.queue_title.clone(),
@@ -538,6 +549,11 @@ impl From<PersistentRoomState> for RoomState {
             position: s.position,
             last_update: s.last_update,
             volume: s.volume,
+            speed: if s.speed.is_finite() && s.speed > 0.0 {
+                s.speed.clamp(0.25, 4.0)
+            } else {
+                1.0
+            },
             revision: s.revision,
             queue_title: s.queue_title,
             ..Self::default()
@@ -551,6 +567,14 @@ impl From<PersistentRoomState> for RoomState {
         ));
         state
     }
+}
+fn default_speed() -> f64 {
+    1.0
+}
+fn is_unit_speed(value: &f64) -> bool {
+    // 0 = campo ausente en bases viejas (default de serde): tampoco
+    // se escribe, para no ensuciar el formato heredado.
+    *value == 0.0 || (*value - 1.0).abs() < f64::EPSILON
 }
 fn is_zero_u64(value: &u64) -> bool {
     *value == 0
@@ -637,6 +661,13 @@ pub struct PersistentMochyExt {
     pub next_track: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub isrc_by_track: BTreeMap<String, String>,
+    /// Artistas originales Mochy por trackId (ronda 23): el núcleo une
+    /// con ", " y partir por coma rompía «Earth, Wind & Fire».
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub artists_by_track: BTreeMap<String, Vec<String>>,
+    /// ¿El `next` guardado es anuncio del anfitrión y no cabeza de cola?
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub next_from_host: bool,
     pub speed: f64,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
