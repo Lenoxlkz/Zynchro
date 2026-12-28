@@ -357,6 +357,22 @@ impl Server {
             let Some(payload) = mutate(&mut inner, p, self.now_ms(), client)? else {
                 return Ok(());
             };
+            // Ronda 16, memoria anti-eco: cuando el núcleo aplica un cambio
+            // de pista, la pista queda registrada como reproducida por el
+            // emisor. La app BitChord publica el fin de una canción como
+            // `setTrack` de la pista que acaba de sonar (protocolo Go); sin
+            // este registro, ese eco se reinterpretaba como sugerencia y la
+            // sala caía en bucle (mismas canciones reencocándose al frente
+            // por la aprobación automática). Cualquier protocolo que cambia
+            // de pista alimenta la misma memoria: cubre host BC, host
+            // Metrolist y el auto-approve de sugerencias.
+            if matches!(
+                payload.action.as_str(),
+                ACTION_CHANGE_TRACK | ACTION_SKIP_NEXT | ACTION_SKIP_PREV
+            ) && let Some(track) = payload.track_info.as_ref()
+            {
+                crate::bitchord_api::remember_played(&mut inner, track.id());
+            }
             self.mark_dirty(&room);
             let clients = inner
                 .clients()

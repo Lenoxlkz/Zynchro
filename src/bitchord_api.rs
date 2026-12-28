@@ -60,6 +60,17 @@ pub struct BcRoomExt {
     pub host_only_control: bool,
     pub autoplay_enabled: bool,
     pub last_activity_ms: i64,
+    /// Memoria anti-eco de sugerencias (ronda 16): la app BitChord publica
+    /// el fin de una canción como `setTrack`+`isPlaying:true` del protocolo
+    /// Go. Con anfitrión Metrolist eso se traducía a SUGERENCIA de la pista
+    /// que ACABA de sonar — el toggle de aprobación automática la reencolaba
+    /// al frente y la sala entraba en bucle (las mismas 2 canciones para
+    /// siempre, con «sugerencias aprobadas automáticamente» que nadie pidió).
+    /// Aquí viven las últimas pistas que fueron ACTUALES en la sala: en una
+    /// sala sincronizada la reproducción es global (sonó para todos), así
+    /// que un `setTrack` de una de ellas es eco de estado, no una intención
+    /// de usuario, y no se entrega como sugerencia.
+    pub played_ids: std::collections::VecDeque<String>,
 }
 
 impl BcRoomExt {
@@ -69,8 +80,35 @@ impl BcRoomExt {
             host_only_control: false,
             autoplay_enabled: false,
             last_activity_ms: 0,
+            played_ids: std::collections::VecDeque::new(),
         }
     }
+}
+
+/// Tamaño de la memoria anti-eco por usuario (últimas pistas reproducidas).
+const BC_PLAYED_MEMORY: usize = 16;
+
+/// Registra que `track_id` fue la pista actual de la sala (memoria
+/// anti-eco de sugerencias, ronda 16).
+pub(crate) fn remember_played(inner: &mut RoomInner, track_id: &str) {
+    if inner
+        .bc
+        .played_ids
+        .back()
+        .is_some_and(|last| last == track_id)
+    {
+        return;
+    }
+    inner.bc.played_ids.push_back(track_id.to_owned());
+    while inner.bc.played_ids.len() > BC_PLAYED_MEMORY {
+        inner.bc.played_ids.pop_front();
+    }
+}
+
+/// ¿Es `track_id` una pista que ya fue actual en la sala? (eco de fin de
+/// canción BitChord, no una intención de sugerencia real).
+pub(crate) fn has_played(inner: &RoomInner, track_id: &str) -> bool {
+    inner.bc.played_ids.iter().any(|id| id == track_id)
 }
 
 type Body = Full<Bytes>;
@@ -464,6 +502,7 @@ impl Server {
                 host_only_control: false,
                 autoplay_enabled: body.autoplay_enabled.unwrap_or(false),
                 last_activity_ms: self.now_ms(),
+                ..BcRoomExt::for_new_room()
             };
             if let Some(autoplay) = body.autoplay_enabled {
                 // El autoplay de BitChord se refleja como intención de cola;
@@ -2492,7 +2531,21 @@ async fn suggest_to_metro_host(
         return false;
     }
     // Una sugerencia por pista (el núcleo deduplica por pista+usuario).
-    for track in tracks {
+    // Ronda 16 — filtro anti-eco: la app BitChord publica el FIN de una
+    // canción como `setTrack` de la pista que acaba de sonar (protocolo Go:
+    // fin de canción = SetTrack(siguiente, isPlaying=true)). Sin este filtro,
+    // ese eco llegaba como sugerencia, el toggle de aprobación automática la
+    // reencolaba al frente y la sala caía en bucle infinito con las mismas
+    // canciones. Una pista que el emisor ya reprodujo en la sala es eco de
+    // estado, no una intención de usuario: se descarta.
+    let (echoes, fresh): (Vec<_>, Vec<_>) = tracks.iter().partition(|track| {
+        let id = track.video_id.as_str();
+        has_played(&room.inner.read(), id)
+    });
+    if echoes.is_empty() && fresh.is_empty() {
+        return false;
+    }
+    for track in fresh {
         let info = pb::TrackInfo::from(&incoming_track_info(track));
         let payload = pb::SuggestTrackPayload {
             track_info: Some(info),

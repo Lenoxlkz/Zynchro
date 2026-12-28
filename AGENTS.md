@@ -157,7 +157,7 @@ detalle técnico de cómo funciona el servidor.)
   de sesión del núcleo; persisten en `redb` y valen para reconnect y
   rejoin (BitChord/Mochy vía `memberId`).
 
-## Inventario de pruebas (243 en verde)
+## Inventario de pruebas (245 en verde)
 
 `cargo test --all` — CI ejecuta además `fmt --check`, `clippy -D warnings`,
 la suite completa y un smoke de Docker (`/healthz` con `PORT` inyectado)
@@ -174,7 +174,8 @@ en cada push.
 | `mochy_integration` | 8 |
 | `e2e_matrix` | 11 |
 | `adversarial` | 21 |
-| `playback_e2e` | 11 | l2g v1 completo: health/crear/hello/sugerencias/barrera/relay next/resume |
+| `playback_e2e` | 11 |
+| `loop_regression` | 2 | l2g v1 completo: health/crear/hello/sugerencias/barrera/relay next/resume |
 | `bitchord_native_controls` | 7 | controles nativos BitChord + bloqueo host-only |
 | unitarias en crate | 45 | códigos, wire, modelos |
 | `docker` (job CI) | — | construye la imagen y comprueba `/healthz` con `PORT` inyectado |
@@ -251,6 +252,29 @@ limpieza de documentación.
     source of metroserver (fork)…» desaparecieron: el origen quedó
     descrito como ejemplo de arquitectura, no como base de
     funcionamiento.
+17. **Bucle infinito de reproducción: eco de fin de canción BitChord reinyectado como sugerencia (ronda 16)**
+    — síntoma de campo: con anfitrión Metrolist e invitado BitChord, las
+    canciones se repetían en bucle (siempre las mismas 2, alternándose),
+    aparecían notificaciones de «aprobación automática de sugerencia» que
+    nadie envió (duplicadas) y micropausas/reanudaciones. Causa raíz: la
+    app BitChord publica el FIN de una canción como frame `control`
+    `setTrack`+`isPlaying:true` (protocolo Go: fin de canción =
+    SetTrack(siguiente, isPlaying=true)); con anfitrión Metrolist,
+    `suggest_to_metro_host` lo traducía a SUGERENCIA de la pista que
+    ACABA de sonar, el toggle de aprobación automática la reencolaba al
+    frente (`queue.insert(0)`) y el ciclo se retroalimentaba para
+    siempre. Fix en dos piezas: (a) `BcRoomExt.played_ids` — memoria
+    anti-eco con las últimas 16 pistas que fueron actuales en la sala
+    (la reproducción en una sala sincronizada es global: sonó para
+    todos), alimentada desde el núcleo en `playback_action` cuando se
+    aplica CHANGE_TRACK/SKIP_NEXT/SKIP_PREV (cubre host BC, host
+    Metrolist y auto-approve); (b) `suggest_to_metro_host` descarta como
+    eco toda pista de esa memoria — un `setTrack` de una pista que ya
+    sonó es estado, no intención de usuario; las pistas NUEVAS siguen
+    llegando como sugerencias (colaboración cross-protocolo intacta,
+    verificada). Regresión `tests/loop_regression.rs` (2 E2E): el eco
+    de fin de canción no genera sugerencias ni re-sonar, y el setTrack
+    genuino sigue sugiriendo. Suite: 243→245.
 16. **Fuzzing del decodificador + suite de reproducción real (ronda 15)**
     — (a) `fuzz/fuzz_targets/wire_decode.rs`: campaign cargo-fuzz sobre
     `decode_request` + todos los decoders de payload (JoinRoom,
