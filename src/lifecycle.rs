@@ -19,6 +19,10 @@ pub(crate) struct HostChange {
     announce: Option<pb::HostChangedPayload>,
     joins: Vec<pb::JoinRequestPayload>,
     suggestions: Vec<Suggestion>,
+    /// hostKey Mochy rotado al cambiar de anfitrión (ronda 17): la clave
+    /// anterior deja de servir y el nuevo anfitrión Mochy la recibe en un
+    /// frame `host`, como en LocalRoom.
+    mochy_host_key: Option<String>,
 }
 pub(crate) fn pick_deputy(clients: &HashMap<String, Arc<Client>>) -> Option<Arc<Client>> {
     clients
@@ -44,9 +48,36 @@ pub(crate) fn assign_host(inner: &mut RoomInner, host: Option<Arc<Client>>) -> H
         .as_ref()
         .filter(|_| id != previous)
         .map(|c| pb::HostChangedPayload {
-            new_host_id: id,
+            new_host_id: id.clone(),
             new_host_name: c.username(),
         });
+    // Rotación de hostKey Mochy en todo cambio real de anfitrión
+    // (transfer, failover, leave, expiración): sin esto el anfitrión
+    // anterior reconectaba con su clave vieja y entraba COMO el nuevo.
+    let mochy_host_key = if !id.is_empty() && id != previous {
+        let host_is_mochy = host.as_ref().is_some_and(|c| c.is_mochy());
+        if inner.mochy.is_none() && host_is_mochy {
+            // Sala nacida en otro protocolo con anfitrión Mochy por
+            // transferencia/failover: se crea la extensión para que tenga
+            // hostKey con el que reclamar su asiento al reconectar.
+            inner.mochy = Some(crate::mochy_api::MochyRoomExt {
+                size: 4,
+                room_based: false,
+                password: String::new(),
+                host_key: String::new(),
+                seats: vec![None; 4],
+                avatars: HashMap::new(),
+                pending_ready: HashMap::new(),
+                start_at: None,
+            });
+        }
+        inner.mochy.as_mut().map(|ext| {
+            ext.host_key = generate_token();
+            ext.host_key.clone()
+        })
+    } else {
+        None
+    };
     let joins = inner
         .pending_joins
         .values()
@@ -62,6 +93,7 @@ pub(crate) fn assign_host(inner: &mut RoomInner, host: Option<Arc<Client>>) -> H
         announce,
         joins,
         suggestions,
+        mochy_host_key,
     }
 }
 pub(crate) fn deliver_host_change(clients: &[Arc<Client>], change: HostChange) {
@@ -69,6 +101,14 @@ pub(crate) fn deliver_host_change(clients: &[Arc<Client>], change: HostChange) {
         broadcast(clients, MSG_TYPE_HOST_CHANGED, &announce);
     }
     if let Some(host) = change.host {
+        if host.is_mochy()
+            && let Some(host_key) = change.mochy_host_key
+        {
+            crate::mochy_api::mochy_enqueue_json(
+                &host,
+                &serde_json::json!({ "t": "host", "hostKey": host_key }),
+            );
+        }
         for join in change.joins {
             host.send(MSG_TYPE_JOIN_REQUEST, &join, 0);
         }
@@ -670,6 +710,42 @@ impl Server {
             }
         }
     }
+    /// Libera asientos REST (BitChord) que nunca abrieron su WebSocket
+    /// tras `REST_SEAT_TTL`: leave del núcleo (revoca token, transfiere
+    /// host si hace falta y borra la sala si queda vacía). Sin esto una
+    /// sala creada por REST y abandonada vivía para siempre.
+    pub async fn cleanup_rest_seats_once(&self, now: std::time::Instant) {
+        let rooms = self
+            .registry
+            .read()
+            .rooms
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for room in rooms {
+            let expired: Vec<Arc<Client>> = {
+                let inner = room.inner.read();
+                inner
+                    .clients()
+                    .into_iter()
+                    .filter(|c| c.rest_seat_expired(now, REST_SEAT_TTL))
+                    .collect()
+            };
+            for client in expired {
+                // Revalidar bajo el gate vía leave_room: si abrió el socket
+                // entretanto, `framed` ya es true y no expira.
+                if client.rest_seat_expired(std::time::Instant::now(), REST_SEAT_TTL)
+                    || client.rest_seat_expired(now, REST_SEAT_TTL)
+                {
+                    if client.framed.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    self.leave_room(&client).await;
+                    self.remove_client(&client).await;
+                }
+            }
+        }
+    }
     pub fn spawn_background(self: &Arc<Self>) -> Vec<tokio::task::JoinHandle<()>> {
         [0u8, 1, 2, 3, 4]
             .into_iter()
@@ -706,7 +782,12 @@ impl Server {
                                     tracing::error!(%failure, "State flush failed");
                                 }
                             }
-                            1 => server.failover_hosts_once(GoTime::now()).await,
+                            1 => {
+                                server
+                                    .cleanup_rest_seats_once(std::time::Instant::now())
+                                    .await;
+                                server.failover_hosts_once(GoTime::now()).await;
+                            }
                             2 => server.cleanup_expired_sessions_once(GoTime::now()).await,
                             3 => server.cleanup_empty_rooms_once(GoTime::now()).await,
                             _ => crate::bitchord_api::heartbeat_once(&server),

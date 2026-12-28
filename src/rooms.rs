@@ -358,6 +358,11 @@ impl Server {
                 identity.username.clone()
             };
             inner.pending_joins.remove(&p.user_id);
+            // Asiento recién aprobado sin socket (join REST BitChord): el
+            // TTL para abrir el WebSocket corre desde la aprobación.
+            if !joining.framed.load(std::sync::atomic::Ordering::Relaxed) {
+                joining.mark_rest_seat();
+            }
             inner.clients.insert(p.user_id.clone(), joining.clone());
             inner.empty_since = None;
             // Sin duplicados en la lista de miembros: el reingreso de un
@@ -635,7 +640,11 @@ impl Server {
             .ok_or_else(|| error("invalid_track_info", "Track must have ID and title"))?;
         let _gate = room.sync_gate.lock().await;
         let id = client.id();
-        let (suggestion, host, duplicate) = {
+        // El aviso idempotente (ronda 12) se recoge dentro del lock y se
+        // entrega FUERA: deliver_notice toma inner.read()/write() y
+        // parking_lot no es reentrante — llamarlo con inner.write() tomado
+        // interbloqueaba la sala para siempre (ronda 17).
+        let (suggestion, host, duplicate, notice) = {
             let mut inner = room.inner.write();
             if !inner.active(client) {
                 return Err(error("not_in_room", "You are not in a room"));
@@ -664,39 +673,38 @@ impl Server {
                         .is_some_and(|t| t.id() == track.id())
                         || inner.state.queue().iter().any(|t| t.id() == track.id());
                     if already_queued {
-                        self.deliver_notice(
-                            &room,
-                            &id,
-                            PendingNotice::Approved {
-                                suggestion_id: existing.id.clone(),
-                                track: existing.track.clone(),
-                            },
-                        );
-                        return Ok(());
+                        let notice = PendingNotice::Approved {
+                            suggestion_id: existing.id.clone(),
+                            track: existing.track.clone(),
+                        };
+                        (existing.clone(), None, true, Some(notice))
+                    } else {
+                        return Err(error(
+                            "duplicate_suggestion",
+                            "You already suggested this track",
+                        ));
                     }
-                    return Err(error(
-                        "duplicate_suggestion",
-                        "You already suggested this track",
-                    ));
-                }
-                // Con ACK: si la pista ya está en la cola, el host recibe la
-                // aprobación pendiente como ya resuelta — se elimina la
-                // sugerencia en lugar de dejar el banner vivo para siempre.
-                let already_queued = inner
-                    .state
-                    .current_track()
-                    .is_some_and(|t| t.id() == track.id())
-                    || inner.state.queue().iter().any(|t| t.id() == track.id());
-                if already_queued {
-                    inner.suggestions.remove(&existing.id);
-                    self.mark_dirty(&room);
-                    let notice = PendingNotice::Approved {
-                        suggestion_id: existing.id.clone(),
-                        track: existing.track.clone(),
+                } else {
+                    // Con ACK: si la pista ya está en la cola, el host recibe la
+                    // aprobación pendiente como ya resuelta — se elimina la
+                    // sugerencia en lugar de dejar el banner vivo para siempre.
+                    let already_queued = inner
+                        .state
+                        .current_track()
+                        .is_some_and(|t| t.id() == track.id())
+                        || inner.state.queue().iter().any(|t| t.id() == track.id());
+                    let notice = if already_queued {
+                        inner.suggestions.remove(&existing.id);
+                        self.mark_dirty(&room);
+                        Some(PendingNotice::Approved {
+                            suggestion_id: existing.id.clone(),
+                            track: existing.track.clone(),
+                        })
+                    } else {
+                        None
                     };
-                    self.deliver_notice(&room, &id, notice);
+                    (existing.clone(), None, true, notice)
                 }
-                (existing.clone(), None, true)
             } else {
                 if inner.suggestions.len() >= MAX_PENDING_SUGGESTIONS {
                     return Err(error("suggestions_full", "Too many pending suggestions"));
@@ -709,7 +717,7 @@ impl Server {
                 }
                 let suggestion = Suggestion {
                     id: generate_id("sug"),
-                    from_user_id: id,
+                    from_user_id: id.clone(),
                     from_username: client.username(),
                     track: Some(track),
                 };
@@ -722,9 +730,12 @@ impl Server {
                 } else {
                     None
                 };
-                (suggestion, host, false)
+                (suggestion, host, false, None)
             }
         };
+        if let Some(notice) = notice {
+            self.deliver_notice(&room, &id, notice);
+        }
         if client.has_feature(FeatureFlags::SUGGESTION_ACK) {
             context.reply(
                 client,

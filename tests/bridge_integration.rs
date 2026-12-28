@@ -1217,11 +1217,12 @@ async fn metro_host_pending_join_reject_returns_403() {
     running.stop().await;
 }
 
-/// Regresión del duplicado: un invitado aprobado se cae sin leave (asiento
-/// «Desconectado»), reingresa con su userId → revive su asiento (un solo
-/// miembro con ese id, sin duplicado) y su WS recibe `welcome`.
+/// Regresión del duplicado (actualizada en ronda 17): un invitado
+/// aprobado que nunca abrió su WS reingresa con su TOKEN de sesión →
+/// mismo asiento, sin duplicado. Reclamarlo solo con el userId ya no
+/// vale (401 rejoin_denied, ver tests/security_batch1.rs).
 #[tokio::test]
-async fn rejoin_with_same_user_id_revives_seat_without_duplicate() {
+async fn rejoin_with_token_revives_seat_without_duplicate() {
     let running = Running::start().await;
     let mut host_socket = metro_host_socket(&running).await;
 
@@ -1252,34 +1253,31 @@ async fn rejoin_with_same_user_id_revives_seat_without_duplicate() {
     let _uj: pb::UserJoinedPayload = ws_next(&mut host_socket).await.decode_payload().unwrap();
     let (status, body) = join_handle.await.unwrap();
     assert_eq!(status, 200, "{body}");
+    let first: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let token = first["token"].as_str().unwrap().to_string();
     // El invitado aprobado nunca abrió su WS: su asiento vive sin socket.
 
-    // Reingreso con el MISMO userId (nueva sesión de la app): la sesión
-    // muerta se expulsa y el join pasa de nuevo por el anfitrión (banner),
-    // con un solo asiento para ese userId — sin duplicado.
-    let join_handle = {
-        let address = running.address;
-        let path = format!("/api/parties/{code}/join");
-        let join_body = r#"{"userId":"u2","deviceId":"d2","displayName":"Bob"}"#;
-        tokio::spawn(async move { http_join(address, path, join_body.to_string()).await })
-    };
-    let join_request: pb::JoinRequestPayload =
-        ws_next(&mut host_socket).await.decode_payload().unwrap();
-    assert_eq!(join_request.user_id, "u2");
-    host_socket
-        .send(Message::Binary(wire::encode_envelope(
-            MSG_TYPE_APPROVE_JOIN,
-            pb::ApproveJoinPayload {
-                user_id: join_request.user_id,
-            }
-            .encode_to_vec(),
-            0,
-            false,
-        )))
-        .await
-        .unwrap();
-    let _uj2: pb::UserJoinedPayload = ws_next(&mut host_socket).await.decode_payload().unwrap();
-    let (status, body) = join_handle.await.unwrap();
+    // Sin token, reclamar el asiento por userId se deniega.
+    let (status, body) = running
+        .request(
+            "POST",
+            &format!("/api/parties/{code}/join"),
+            "Content-Type: application/json\r\n",
+            Some(r#"{"userId":"u2","deviceId":"d2","displayName":"Bob"}"#),
+        )
+        .await;
+    assert_eq!(status, 401, "{body}");
+    assert!(body.contains("rejoin_denied"), "{body}");
+
+    // Con token: mismo asiento, sin duplicado ni nuevo banner.
+    let (status, body) = running
+        .request(
+            "POST",
+            &format!("/api/parties/{code}/join"),
+            &format!("Content-Type: application/json\r\nAuthorization: Bearer {token}\r\n"),
+            Some(r#"{"userId":"u2","deviceId":"d2","displayName":"Bob"}"#),
+        )
+        .await;
     assert_eq!(status, 200, "{body}");
     let rejoined: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(

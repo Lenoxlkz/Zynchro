@@ -82,6 +82,10 @@ pub struct Client {
     /// Puente Mochy (l2g): mismo tratamiento que BitChord — frames JSON
     /// en el socket, no tramas Protobuf del núcleo.
     pub(crate) is_mochy: AtomicBool,
+    /// Instante en que este cliente ocupó un asiento vía REST sin socket
+    /// (BitChord). Si nunca abre el WebSocket (`framed` sigue en falso), el
+    /// asiento expira tras `REST_SEAT_TTL` (ver lifecycle).
+    rest_seat_since: Mutex<Option<Instant>>,
 }
 impl Client {
     pub fn new(
@@ -113,6 +117,7 @@ impl Client {
             last_ping_sent: AtomicI64::new(0),
             is_bitchord: AtomicBool::new(false),
             is_mochy: AtomicBool::new(false),
+            rest_seat_since: Mutex::new(None),
         })
     }
     pub fn id(&self) -> String {
@@ -145,6 +150,18 @@ impl Client {
     }
     pub(crate) fn mark_mochy(&self) {
         self.is_mochy.store(true, Ordering::Relaxed);
+    }
+    /// Marca/renueva el inicio del TTL de asiento REST sin socket.
+    pub(crate) fn mark_rest_seat(&self) {
+        *self.rest_seat_since.lock() = Some(Instant::now());
+    }
+    /// ¿Asiento REST que nunca abrió socket y ya superó el TTL?
+    pub(crate) fn rest_seat_expired(&self, now: Instant, ttl: std::time::Duration) -> bool {
+        !self.framed.load(Ordering::Relaxed)
+            && self
+                .rest_seat_since
+                .lock()
+                .is_some_and(|since| now.duration_since(since) >= ttl)
     }
     pub fn can_host(&self) -> bool {
         self.tier == UaTier::Allow && !self.is_closed()

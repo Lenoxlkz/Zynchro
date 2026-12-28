@@ -16,6 +16,14 @@ use tokio::{
     time::{Instant as TokioInstant, timeout},
 };
 
+/// Deadline del timer de inactividad de los bucles JSON (BitChord/Mochy).
+/// Solo depende del deadline de idle: antes incluía un `next_ping`
+/// inmutable a 30 s que nunca avanzaba, y pasado ese instante el timer se
+/// rearmaba en el pasado y el bucle giraba en caliente (ronda 17).
+pub(crate) fn idle_timer_deadline(deadline: TokioInstant) -> TokioInstant {
+    deadline
+}
+
 pub(crate) fn header_len(frame: &[u8]) -> usize {
     match frame[1] & 127 {
         126 => 4,
@@ -476,6 +484,18 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_timer_deadline_no_queda_en_el_pasado_tras_30s() {
+        // Regresión ronda 17: con idle de 15 min, a los 31 s el deadline
+        // del timer sigue en el futuro (antes era now+30 s fijo y el
+        // select! despertaba en bucle ocupado).
+        let start = TokioInstant::now();
+        let deadline = start + std::time::Duration::from_millis(900_000);
+        let at_31s = start + std::time::Duration::from_secs(31);
+        assert!(idle_timer_deadline(deadline) > at_31s);
+        assert_eq!(idle_timer_deadline(deadline), deadline);
+    }
 
     #[tokio::test]
     async fn fragmented_binary_text_and_control_frames_keep_payloads() {

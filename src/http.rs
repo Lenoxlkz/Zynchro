@@ -231,6 +231,20 @@ fn release_source(sources: &mut std::collections::HashMap<String, usize>, source
     }
 }
 impl Server {
+    /// Fuente real de la petición (IP del peer, o cf-connecting-ip tras
+    /// proxy de confianza): la misma que usan los upgrades WS para los
+    /// límites por fuente. Los pseudo-clientes REST la heredan para no
+    /// saltarse el límite de creación de salas (ronda 17).
+    fn request_source(&self, request: &Request<Incoming>, peer: SocketAddr) -> String {
+        extract_request_source(
+            &peer.to_string(),
+            request
+                .headers()
+                .get("cf-connecting-ip")
+                .and_then(|h| h.to_str().ok()),
+            &self.config.trusted_proxies,
+        )
+    }
     async fn route(
         self: Arc<Self>,
         mut request: Request<Incoming>,
@@ -378,7 +392,8 @@ impl Server {
                         request.method(),
                     ));
                 }
-                self.clone().mochy_create_room(&mut request).await
+                let source = self.request_source(&request, peer);
+                self.clone().mochy_create_room(&mut request, source).await
             }
             path if path.starts_with("/l2g/rooms/") => {
                 let rest = path.trim_start_matches("/l2g/rooms/").to_string();
@@ -403,14 +418,18 @@ impl Server {
                         request.method(),
                     ));
                 }
-                self.clone().bc_create_party(&mut request).await
+                let source = self.request_source(&request, peer);
+                self.clone().bc_create_party(&mut request, source).await
             }
             path if path.starts_with("/api/parties/") => {
                 let rest = path.trim_start_matches("/api/parties/").to_string();
                 if request.method() == Method::POST {
                     if let Some(code) = rest.strip_suffix("/join") {
                         let code = code.to_string();
-                        self.clone().bc_join_party(&mut request, &code).await
+                        let source = self.request_source(&request, peer);
+                        self.clone()
+                            .bc_join_party(&mut request, &code, source)
+                            .await
                     } else if let Some(code) = rest.strip_suffix("/leave") {
                         let headers = request.headers().clone();
                         self.bc_leave_party(&headers, code).await
