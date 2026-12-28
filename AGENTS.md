@@ -157,7 +157,7 @@ detalle técnico de cómo funciona el servidor.)
   de sesión del núcleo; persisten en `redb` y valen para reconnect y
   rejoin (BitChord/Mochy vía `memberId`).
 
-## Inventario de pruebas (232 en verde)
+## Inventario de pruebas (243 en verde)
 
 `cargo test --all` — CI ejecuta además `fmt --check`, `clippy -D warnings`,
 la suite completa y un smoke de Docker (`/healthz` con `PORT` inyectado)
@@ -173,7 +173,8 @@ en cada push.
 | `bridge_integration` | 12 | REST BitChord, auth, sala compartida bidireccional, alias 6↔8, sugerencias cross-protocol |
 | `mochy_integration` | 8 |
 | `e2e_matrix` | 11 |
-| `adversarial` | 21 | l2g v1 completo: health/crear/hello/sugerencias/barrera/relay next/resume |
+| `adversarial` | 21 |
+| `playback_e2e` | 11 | l2g v1 completo: health/crear/hello/sugerencias/barrera/relay next/resume |
 | `bitchord_native_controls` | 7 | controles nativos BitChord + bloqueo host-only |
 | unitarias en crate | 45 | códigos, wire, modelos |
 | `docker` (job CI) | — | construye la imagen y comprueba `/healthz` con `PORT` inyectado |
@@ -250,6 +251,23 @@ limpieza de documentación.
     source of metroserver (fork)…» desaparecieron: el origen quedó
     descrito como ejemplo de arquitectura, no como base de
     funcionamiento.
+16. **Fuzzing del decodificador + suite de reproducción real (ronda 15)**
+    — (a) `fuzz/fuzz_targets/wire_decode.rs`: campaign cargo-fuzz sobre
+    `decode_request` + todos los decoders de payload (JoinRoom,
+    PlaybackAction, Suggest, Kick, Transfer, Reconnect, SyncState,
+    Envelope comprimido con gzip inválido): **6.020.710 ejecuciones en
+    241 s, 0 crashes, 0 artifacts** — cualquier frame malformado da Err
+    limpio. (b) `tests/playback_e2e.rs` (11 E2E): prevención de los
+    fallos de campo «no arrancó / se me pegó / no reproduce» en los tres
+    clientes × ambos roles — JOIN_APPROVED lleva el RoomState completo
+    (pista+posición+is_playing) al aprobado (contrato anti «no arrancó»),
+    posición avanza en el tiempo (dos muestras 1.2 s difieren ~1.2 s),
+    invitado lento 3 s no bloquea al host ni pierde el PAUSE diferido,
+    SEEK llega exacto, cross-protocolo Metro↔BC↔Mochy con misma pista y
+    reanudación sin reinicio, long-poll REST BC de 15 s con aprobación
+    del host Metro en vivo. Semántica verificada: auto-approve BC/Mochy
+    requiere host conectado; con host Metro SIEMPRE hay banner (incluye
+    invitados BC vía REST long-poll y Mochy vía hello). Suite: 232→243.
 15. **Batería adversarial: seguridad, resistencia y funcionalidad (ronda 14)**
     — 21 pruebas E2E que intentan ROMPER invariantes en los tres
     protocolos como anfitrión e invitado. Hallazgos de auditoría: el
