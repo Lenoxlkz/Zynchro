@@ -557,6 +557,7 @@ async fn reconnect_error_catalogue_keeps_expired_tokens_and_removes_orphans() {
         room_code: "MISSING".into(),
         is_host: false,
         disconnect_at: GoTime(GoTime::now().0 - time::Duration::minutes(16)),
+        face: String::new(),
         claimed: false,
     };
     s.registry

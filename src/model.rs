@@ -389,6 +389,16 @@ pub struct Session {
     pub is_host: bool,
     #[serde(rename = "DisconnectAt", alias = "disconnect_at")]
     pub disconnect_at: GoTime,
+    /// Cara por la que el socket estuvo conectado ("bitchord"/"mochy";
+    /// vacío = núcleo/Metrolist o asiento REST sin socket). Decide la
+    /// gracia nativa de reconexión (ronda 21) y persiste con la sesión.
+    #[serde(
+        rename = "Face",
+        alias = "face",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub face: String,
     #[serde(skip)]
     pub claimed: bool,
 }
@@ -581,6 +591,53 @@ pub struct PersistentRoom {
         deserialize_with = "null_default"
     )]
     pub pending_notices: BTreeMap<String, Vec<PersistentNotice>>,
+    /// Extensiones de adaptador persistidas (ronda 21). Ausente en salas
+    /// y bases viejas: restauran con defaults, como antes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<PersistentRoomExtensions>,
+}
+
+/// Extensiones BitChord/Mochy en redb, formato versionado (ronda 21).
+/// `host_key`/`password` de Mochy se persisten por decisión expresa:
+/// sin ellos un reinicio dejaba la sala sin anfitrión reclamable y sin
+/// password. Viven solo en la base (0600) y nunca se registran en logs.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersistentRoomExtensions {
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bc: Option<PersistentBcExt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mochy: Option<PersistentMochyExt>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersistentBcExt {
+    pub max_members: i64,
+    pub host_only_control: bool,
+    pub autoplay_enabled: bool,
+    pub queue_seq: i64,
+    pub last_activity_ms: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub played_ids: Vec<String>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersistentMochyExt {
+    pub size: i64,
+    pub size_cap: bool,
+    pub room_based: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host_key: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seats: Vec<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_track: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub isrc_by_track: BTreeMap<String, String>,
+    pub speed: f64,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -591,6 +648,8 @@ pub struct PersistentSession {
     pub room_code: String,
     pub is_host: bool,
     pub disconnect_at: GoTime,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub face: String,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]

@@ -65,6 +65,9 @@ pub const MOCHY_BURST_WINDOW: Duration = Duration::from_secs(5);
 pub const MOCHY_HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Intervalo mínimo entre frames `pos` retransmitidos por cliente.
 pub const MOCHY_POS_INTERVAL: Duration = Duration::from_millis(125);
+/// Controles l2g por segundo (ronda 21), sobre el burst general de
+/// 80/5 s: play/state/next/settings/kick/transfer/end/suggest/seat.
+pub const MOCHY_CONTROL_RATE_LIMIT: usize = 25;
 
 /// Posición espacial de un miembro en la sala roomBased (`pos` l2g).
 #[derive(Clone, Copy, Debug, Default)]
@@ -77,8 +80,10 @@ pub struct MochyPos {
 /// Extensión de sala para el protocolo Mochy l2g: tamaño pedido, modo
 /// roomBased, password de sala, hostKey rotatorio, asientos, barrera de
 /// arranque con generación, velocidad, siguiente pista anunciada,
-/// posiciones y espectadores. Vive en memoria (como el resto de
-/// extensiones); se crea al nacer la sala por REST Mochy o, sin cupo,
+/// posiciones y espectadores. La parte de política (size/password/
+/// hostKey/asientos/next/isrc/speed) persiste en redb desde la ronda 21;
+/// barrera/posiciones/espectadores son efímeros. Se crea al nacer la
+/// sala por REST Mochy o, sin cupo,
 /// cuando el primer socket Mochy entra en una sala de otro protocolo.
 #[derive(Clone, Debug)]
 pub struct MochyRoomExt {
@@ -341,6 +346,7 @@ impl Server {
                 ..MochyRoomExt::default()
             });
         }
+        self.mark_dirty(&room);
         self.remove_client(&client).await;
         let alias = crate::codes::alias_of(&created.room_code).to_owned();
         // `socket` debe ser una URL ABSOLUTA: la app Mochy se la pasa tal
@@ -361,14 +367,32 @@ impl Server {
         &self,
         raw_code: &str,
         request: &Request<hyper::body::Incoming>,
+        source: &str,
     ) -> Response<Body> {
+        let normalized = normalize_code(raw_code);
         let Some((code, room)) = self.resolve_mochy_room(raw_code) else {
+            if self.alias_join_blocked(source, &normalized) {
+                return json_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limited",
+                    "Too many failed join attempts; try again in a few minutes.",
+                );
+            }
+            self.alias_join_failed(source, &normalized);
             return json_error(
                 StatusCode::NOT_FOUND,
                 "no_such_room",
                 "No room with that code.",
             );
         };
+        if self.alias_join_blocked(source, &normalized) {
+            return json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "Too many failed join attempts; try again in a few minutes.",
+            );
+        }
+        self.alias_join_succeeded(source, &normalized);
         let inner = room.inner.read();
         let ext = inner.mochy.as_ref();
         let size = ext.map_or(4, |e| e.size);
@@ -441,12 +465,12 @@ impl Server {
     /// para que el `hello` encuentre la habitación sin token pre-upgrade
     /// (la autenticación real —hostKey/memberId/password— va dentro del
     /// primer frame, como en `LocalSocketServer` de Mochy).
-    pub(crate) fn mochy_ws_client(&self, code: &str) -> Option<Arc<Client>> {
+    pub(crate) fn mochy_ws_client(&self, code: &str, source: &str) -> Option<Arc<Client>> {
         if self.registry.read().clients.len() >= MAX_CLIENTS {
             return None;
         }
         let room = self.registry.read().rooms.get(code).cloned()?;
-        let client = self.new_client(String::new(), "mochy-ws");
+        let client = self.new_client(source.to_owned(), "mochy-ws");
         client.identity.write().pending = Arc::downgrade(&room);
         self.registry
             .write()
@@ -487,13 +511,16 @@ pub(crate) async fn run_mochy_socket(
     let hello_deadline = tokio::time::Instant::now() + MOCHY_HELLO_TIMEOUT;
     let mut welcomed = false;
     let mut burst: VecDeque<tokio::time::Instant> = VecDeque::new();
+    let mut control_rate =
+        crate::client::SlidingRateLimiter::new(MOCHY_CONTROL_RATE_LIMIT, Duration::from_secs(1));
     let timer = tokio::time::sleep_until(crate::websocket::idle_timer_deadline(deadline));
     tokio::pin!(timer);
-    loop {
+    'socket: loop {
         if client.aborted.load(Ordering::Acquire) {
             break;
         }
-        // Despachar la cola de salida: tramas WS ya construidas (texto JSON).
+        // Despachar la cola con un solo deadline para el lote (ronda 21).
+        let drain_deadline = tokio::time::Instant::now() + WRITE_TIMEOUT;
         loop {
             let Some(frame) = client.pop_outbound() else {
                 break;
@@ -501,7 +528,12 @@ pub(crate) async fn run_mochy_socket(
             if !matches!(frame.first(), Some(0x81)) {
                 continue;
             }
-            let _ = crate::websocket::write_bytes(&stream, &frame).await;
+            if crate::websocket::write_bytes_deadline(&stream, &frame, drain_deadline)
+                .await
+                .is_err()
+            {
+                break 'socket;
+            }
         }
         if client.is_closed() {
             let close = client.outbound.lock().close;
@@ -561,11 +593,39 @@ pub(crate) async fn run_mochy_socket(
                             burst.pop_front();
                         }
                         burst.push_back(now);
+                        // Rate-limit de controles (ronda 21) sobre el burst.
+                        let kind = serde_json::from_slice::<serde_json::Value>(&data)
+                            .ok()
+                            .and_then(|v| v["t"].as_str().map(str::to_owned))
+                            .unwrap_or_default();
+                        let is_control = matches!(
+                            kind.as_str(),
+                            "play"
+                                | "state"
+                                | "next"
+                                | "settings"
+                                | "kick"
+                                | "transfer"
+                                | "end"
+                                | "suggest"
+                                | "unsuggest"
+                                | "approve"
+                                | "seat"
+                        );
+                        let control_decision = if is_control {
+                            control_rate.accept(std::time::Instant::now())
+                        } else {
+                            crate::client::RateDecision::Allowed
+                        };
                         if burst.len() > MOCHY_BURST_LIMIT {
                             mochy_error(&client, "burst_limit", None);
                             client.close(4008, "burst_limit");
                             // Sin break: la siguiente vuelta drena el
                             // error y emite el close bien formado.
+                        } else if control_decision != crate::client::RateDecision::Allowed {
+                            if control_decision == crate::client::RateDecision::RejectedNotify {
+                                mochy_error(&client, "rate_limited", Some(&kind));
+                            }
                         } else if handle_mochy_frame(&server, &client, data).await {
                             welcomed = true;
                         }
@@ -684,52 +744,7 @@ pub(crate) fn mochy_enqueue_json(client: &Client, frame: &impl serde::Serialize)
     if !client.framed.load(Ordering::Relaxed) {
         return true;
     }
-    let frame = out.freeze();
-    let mut queue = client.outbound.lock();
-    if client.is_closed() {
-        return false;
-    }
-    if queue.messages.len() >= SEND_QUEUE_CAPACITY {
-        let critical = matches!(
-            kind.as_str(),
-            "start" | "load" | "bye" | "welcome" | "error"
-        );
-        if !critical {
-            return false;
-        }
-        // Desalojar frames viejos superseded hasta hacer hueco.
-        let mut kept = VecDeque::new();
-        while let Some(old) = queue.messages.pop_front() {
-            let header = crate::websocket::header_len(&old);
-            let body = &old[header.min(old.len())..];
-            let old_kind = serde_json::from_slice::<serde_json::Value>(body)
-                .ok()
-                .and_then(|v| v["t"].as_str().map(str::to_owned))
-                .unwrap_or_default();
-            if matches!(
-                old_kind.as_str(),
-                "pos" | "state" | "members" | "suggestions" | "next" | "pong"
-            ) && queue.messages.len() + kept.len() >= SEND_QUEUE_CAPACITY - 1
-            {
-                queue.queued_bytes = queue.queued_bytes.saturating_sub(body.len());
-            } else {
-                kept.push_back(old);
-            }
-        }
-        queue.messages = kept;
-        if queue.messages.len() >= SEND_QUEUE_CAPACITY {
-            // Ni desalojando cabe: cerrar para resincronizar al
-            // reconectar, nunca perder un start en silencio.
-            drop(queue);
-            client.close(1013, "slow_consumer");
-            return false;
-        }
-    }
-    queue.queued_bytes = queue.queued_bytes.saturating_add(json.len());
-    queue.messages.push_back(frame);
-    drop(queue);
-    client.notify.notify_one();
-    true
+    client.enqueue_json_frame(out.freeze(), json.len(), &kind)
 }
 
 /// Procesa una trama JSON completa del WS Mochy. Devuelve `true` si el
@@ -1084,7 +1099,8 @@ fn mochy_live_position(inner: &crate::server::RoomInner, now: i64) -> i64 {
     let mut position = state.position.max(0);
     if state.is_playing && state.last_update > 0 {
         let speed = inner.mochy.as_ref().map_or(1.0, |e| e.speed);
-        let elapsed = now.saturating_sub(state.last_update).max(0) as f64;
+        // Delta con signo: ancla futura (lead/barrera) resta lo que falta.
+        let elapsed = now.saturating_sub(state.last_update) as f64;
         position = position.saturating_add((elapsed * speed) as i64);
     }
     if let Some(track) = state.current_track()
@@ -1170,6 +1186,31 @@ async fn mochy_hello(server: &Arc<Server>, client: &Arc<Client>, message: &serde
         avatar: &hello_avatar,
         handle: &hello_handle,
     };
+    // Límite de alias/credencial (ronda 21): con la fuente bloqueada
+    // solo entran credenciales válidas (hostKey o memberId revivible);
+    // invitado/espectador recibe `rate_limited` visible. Password y
+    // hostKey fallidos cuentan como intento fallido de la fuente.
+    let host_ok = !host_key.is_empty()
+        && room
+            .inner
+            .read()
+            .mochy
+            .as_ref()
+            .is_some_and(|e| e.host_key == host_key);
+    let member_revivable = host_key.is_empty() && !member_id.is_empty() && {
+        let inner = room.inner.read();
+        inner.disconnected.get(member_id).is_some_and(|session| {
+            !session.is_host && inner.state.host_id != member_id && inner.owner_id != member_id
+        }) && !inner.clients.contains_key(member_id)
+    };
+    if server.alias_credential_blocked(&client.source) && !host_ok && !member_revivable {
+        mochy_error(client, "rate_limited", Some("hello"));
+        client.close(4008, "rate_limited");
+        return;
+    }
+    if !host_key.is_empty() && !host_ok {
+        server.alias_credential_failed(&client.source);
+    }
     // Password de sala (la extensión lo define; LocalRoom lo exige aquí).
     {
         let inner = room.inner.read();
@@ -1177,6 +1218,8 @@ async fn mochy_hello(server: &Arc<Server>, client: &Arc<Client>, message: &serde
             && !ext.password.is_empty()
             && ext.password != password
         {
+            drop(inner);
+            server.alias_credential_failed(&client.source);
             mochy_error(client, "bad_password", Some("hello"));
             client.close(4003, "bad_password");
             return;
@@ -1201,6 +1244,7 @@ async fn mochy_hello(server: &Arc<Server>, client: &Arc<Client>, message: &serde
                 ext.spectators.push(Arc::downgrade(client));
             }
         }
+        server.alias_join_succeeded(&client.source, crate::codes::alias_of(&room.code));
         send_mochy_welcome(server, client, &room, MochyWelcome::Spectator);
         return;
     }
@@ -1303,6 +1347,7 @@ async fn mochy_hello(server: &Arc<Server>, client: &Arc<Client>, message: &serde
         return;
     }
     store_hello_meta(&room, &hello_meta, &client.identity.read().id);
+    server.alias_join_succeeded(&client.source, crate::codes::alias_of(&room.code));
     send_mochy_welcome(server, client, &room, MochyWelcome::Joined);
     broadcast_mochy_members(server, &room);
 }
@@ -1616,6 +1661,11 @@ fn mochy_state_value(inner: &crate::server::RoomInner, now: i64) -> serde_json::
         Some(start_at) if state.is_playing && start_at > now => {
             (ext.map_or(state.position, |e| e.barrier_position), start_at)
         }
+        // Ancla futura sin barrera (lead común de 350 ms): el par
+        // (objetivo, ancla) es la misma línea que ven las otras caras.
+        _ if state.is_playing && state.last_update > now => {
+            (state.position.max(0), state.last_update)
+        }
         _ if state.is_playing => (mochy_live_position(inner, now), now),
         _ => (state.position.max(0), state.last_update),
     };
@@ -1704,6 +1754,7 @@ async fn mochy_seat(server: &Arc<Server>, client: &Arc<Client>, message: &serde_
                 }
             }
             drop(inner);
+            server.mark_dirty(&room);
             broadcast_mochy_members(server, &room);
         }
         Some(index) => {
@@ -1740,6 +1791,7 @@ async fn mochy_seat(server: &Arc<Server>, client: &Arc<Client>, message: &serde_
             }
             ext.seats[index as usize] = Some(id);
             drop(inner);
+            server.mark_dirty(&room);
             broadcast_mochy_members(server, &room);
         }
     }
@@ -2143,6 +2195,9 @@ async fn mochy_state_control(
             speed_changed = true;
         }
     }
+    if speed_changed {
+        server.mark_dirty(room);
+    }
     let now = server.now_ms();
     let (was_playing, live, has_track, rev) = {
         let inner = room.inner.read();
@@ -2216,6 +2271,7 @@ async fn mochy_next(
             ext.next_track = None;
         }
         drop(inner);
+        server.mark_dirty(room);
         broadcast_mochy_next(server, room);
         return;
     }
@@ -2241,6 +2297,7 @@ async fn mochy_next(
             ext.next_track = Some(clean.clone());
         }
     }
+    server.mark_dirty(room);
     if !is_current && queue_head.as_deref() != Some(track_id.as_str()) {
         // Cola del anfitrión Mochy también en el núcleo (ronda 20).
         let request = wire::encode_envelope(
@@ -2340,6 +2397,7 @@ async fn mochy_settings(
     // Con host-only nuevo, sugerencias pendientes de otra era se
     // resuelven según la cara del anfitrión (ronda 19).
     server.resolve_suggestions_for_bc_host(room);
+    server.mark_dirty(room);
     let frame = serde_json::json!({
         "t": "settings",
         "size": size,
@@ -2546,16 +2604,27 @@ fn mochy_start_barrier(
 /// PLAY a Metrolist y state+queue a BitChord. Si una pausa o un cambio
 /// cross-protocolo movió la generación, no resucita nada.
 async fn finish_barrier(server: &Arc<Server>, room: &Arc<Room>, generation: u64) {
-    let solo = {
+    let (mochy_guests, others) = {
         let inner = room.inner.read();
-        inner
+        let mochy_guests = inner
             .clients()
             .iter()
             .filter(|c| c.is_mochy() && !inner.is_host(c))
-            .count()
-            == 0
+            .count();
+        let others = inner.clients().iter().filter(|c| !inner.is_host(c)).count();
+        (mochy_guests, others)
     };
-    let at_server_ms = server.now_ms() + if solo { 0 } else { MOCHY_START_LEAD_MS };
+    // Lead de barrera 700 ms con invitados Mochy; sin ellos pero con
+    // invitados de otro protocolo, el lead común de 350 ms (la barrera
+    // reemplaza al lead del núcleo, no se suma); solo de verdad, 0.
+    let lead = if mochy_guests > 0 {
+        MOCHY_START_LEAD_MS
+    } else if others > 0 {
+        crate::config::PLAYBACK_LEAD_MS
+    } else {
+        0
+    };
+    let at_server_ms = server.now_ms() + lead;
     let outcome = {
         let mut inner = room.inner.write();
         let Some(ext) = &mut inner.mochy else {
@@ -2590,6 +2659,7 @@ async fn finish_barrier(server: &Arc<Server>, room: &Arc<Room>, generation: u64)
         (position, revision, track_id, clients, sockets)
     };
     let (position, revision, track_id, clients, sockets) = outcome;
+    server.mark_dirty(room);
     let start = serde_json::json!({
         "t": "start",
         "rev": revision as i64,

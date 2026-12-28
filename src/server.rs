@@ -11,7 +11,7 @@ use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
 use prost::Message;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
@@ -43,12 +43,11 @@ pub struct RoomInner {
     pub last_host_sequence: u64,
     pub track_revision: u64,
     pub notices: BTreeMap<String, Vec<PendingNotice>>,
-    // Extensión BitChord (no persistida en redb; el backend Go original de
-    // BitChord también mantiene estos campos solo en memoria).
+    // Extensión BitChord (persistida en redb desde la ronda 21).
     pub bc: crate::bitchord_api::BcRoomExt,
-    // Extensión Mochy l2g: presente solo cuando la sala nació por su REST
-    // (asientos, password, hostKey y modo roomBased viven en memoria, como
-    // el resto de extensiones de protocolo).
+    // Extensión Mochy l2g: presente cuando la sala nació por su REST o un
+    // socket Mochy la creó; persiste en redb desde la ronda 21
+    // (password/hostKey incluidos, decisión expresa).
     pub mochy: Option<crate::mochy_api::MochyRoomExt>,
 }
 /// Cara (protocolo) del anfitrión actual de una sala. La matriz de
@@ -122,6 +121,9 @@ pub struct Registry {
     pub(crate) room_tokens: HashMap<String, HashSet<String>>,
     pub sources: HashMap<String, usize>,
     pub(crate) room_creates: HashMap<String, (Instant, usize)>,
+    /// Fallos de join por alias de 6 dígitos por fuente (ronda 21):
+    /// ventana deslizante de 10 min, 3 fallos bloquean el alias.
+    pub(crate) alias_failures: HashMap<String, VecDeque<Instant>>,
     pub slots: usize,
 }
 impl Registry {
@@ -264,6 +266,116 @@ impl Server {
         if !dirty.contains(&room.code) {
             dirty.insert(room.code.clone());
             self.dirty_count.fetch_add(1, Ordering::Release);
+        }
+    }
+    /// ¿La entrada normalizada es un intento por alias de 6 (directo o
+    /// con relleno «00» sin sala exacta de 8)? El código completo de 8
+    /// nunca cuenta ni se bloquea (ronda 21).
+    fn is_alias_attempt(registry: &Registry, normalized: &str) -> bool {
+        crate::codes::is_valid_code(normalized)
+            && (normalized.len() == crate::codes::ALIAS_LENGTH
+                || (normalized.len() == crate::codes::CODE_LENGTH
+                    && normalized.ends_with(crate::codes::PADDING_DIGITS)
+                    && !registry.rooms.contains_key(normalized)))
+    }
+    fn prune_alias_failures(registry: &mut Registry, source: &str, now: Instant) {
+        if let Some(failures) = registry.alias_failures.get_mut(source) {
+            while failures
+                .front()
+                .is_some_and(|at| now.duration_since(*at) >= ALIAS_JOIN_WINDOW)
+            {
+                failures.pop_front();
+            }
+            if failures.is_empty() {
+                registry.alias_failures.remove(source);
+            }
+        }
+    }
+    /// ¿Esta fuente ya agotó sus intentos por alias? Sin fuente (clientes
+    /// internos) no se limita: la fuente real llega por HTTP/WS.
+    pub(crate) fn alias_join_blocked(&self, source: &str, normalized: &str) -> bool {
+        if source.is_empty() {
+            return false;
+        }
+        let mut registry = self.registry.write();
+        if !Self::is_alias_attempt(&registry, normalized) {
+            return false;
+        }
+        Self::prune_alias_failures(&mut registry, source, Instant::now());
+        registry
+            .alias_failures
+            .get(source)
+            .is_some_and(|f| f.len() >= ALIAS_JOIN_MAX_FAILURES)
+    }
+    /// Bloqueo por credencial de sala (password/hostKey Mochy fallidos):
+    /// comparte contador con los fallos de alias de la fuente.
+    pub(crate) fn alias_credential_blocked(&self, source: &str) -> bool {
+        if source.is_empty() {
+            return false;
+        }
+        let mut registry = self.registry.write();
+        Self::prune_alias_failures(&mut registry, source, Instant::now());
+        registry
+            .alias_failures
+            .get(source)
+            .is_some_and(|f| f.len() >= ALIAS_JOIN_MAX_FAILURES)
+    }
+    pub(crate) fn alias_join_failed(&self, source: &str, normalized: &str) {
+        if source.is_empty() {
+            return;
+        }
+        let mut registry = self.registry.write();
+        if Self::is_alias_attempt(&registry, normalized) {
+            Self::record_alias_failure(&mut registry, source);
+        }
+    }
+    pub(crate) fn alias_credential_failed(&self, source: &str) {
+        if source.is_empty() {
+            return;
+        }
+        let mut registry = self.registry.write();
+        Self::record_alias_failure(&mut registry, source);
+    }
+    fn record_alias_failure(registry: &mut Registry, source: &str) {
+        let now = Instant::now();
+        Self::prune_alias_failures(registry, source, now);
+        // Cota de memoria: fuentes nuevas con el mapa lleno expulsan la
+        // entrada cuyo fallo más reciente es el más viejo.
+        if !registry.alias_failures.contains_key(source) && registry.alias_failures.len() >= 10_000
+        {
+            registry.alias_failures.retain(|_, f| {
+                f.back()
+                    .is_some_and(|at| now.duration_since(*at) < ALIAS_JOIN_WINDOW)
+            });
+            if registry.alias_failures.len() >= 10_000
+                && let Some(oldest) = registry
+                    .alias_failures
+                    .iter()
+                    .min_by_key(|(_, f)| f.back().copied())
+                    .map(|(k, _)| k.clone())
+            {
+                registry.alias_failures.remove(&oldest);
+            }
+        }
+        let failures = registry
+            .alias_failures
+            .entry(source.to_owned())
+            .or_default();
+        // Los intentos ya bloqueados no se registran: no extienden la ventana.
+        if failures.len() < ALIAS_JOIN_MAX_FAILURES {
+            failures.push_back(now);
+        }
+    }
+    /// Un acierto por alias resetea el contador de la fuente. El código
+    /// completo no resetea (conocer una sala no da crédito para probar
+    /// alias de otras).
+    pub(crate) fn alias_join_succeeded(&self, source: &str, normalized: &str) {
+        if source.is_empty() {
+            return;
+        }
+        let mut registry = self.registry.write();
+        if Self::is_alias_attempt(&registry, normalized) {
+            registry.alias_failures.remove(source);
         }
     }
     pub(crate) fn mark_removed(&self, room: &Room) {
@@ -498,6 +610,8 @@ struct PersistenceSnapshot {
     suggestions: Vec<Suggestion>,
     notices: BTreeMap<String, Vec<PendingNotice>>,
     sessions: Vec<PersistentSession>,
+    bc: crate::bitchord_api::BcRoomExt,
+    mochy: Option<crate::mochy_api::MochyRoomExt>,
 }
 impl PersistenceSnapshot {
     fn record(self) -> PersistentRoomRecord {
@@ -515,6 +629,7 @@ impl PersistenceSnapshot {
                     room_code: session.room_code.clone(),
                     is_host: session.is_host,
                     disconnect_at: session.disconnect_at,
+                    face: session.face.clone(),
                     claimed: false,
                 });
         }
@@ -575,6 +690,28 @@ impl PersistenceSnapshot {
                     .collect(),
                 host_disconnected_at: self.host_disconnected_at,
                 pending_notices,
+                extensions: Some(PersistentRoomExtensions {
+                    version: 1,
+                    bc: Some(PersistentBcExt {
+                        max_members: self.bc.max_members,
+                        host_only_control: self.bc.host_only_control,
+                        autoplay_enabled: self.bc.autoplay_enabled,
+                        queue_seq: self.bc.queue_seq,
+                        last_activity_ms: self.bc.last_activity_ms,
+                        played_ids: self.bc.played_ids.iter().cloned().collect(),
+                    }),
+                    mochy: self.mochy.map(|ext| PersistentMochyExt {
+                        size: ext.size,
+                        size_cap: ext.size_cap,
+                        room_based: ext.room_based,
+                        password: ext.password,
+                        host_key: ext.host_key,
+                        seats: ext.seats,
+                        next_track: ext.next_track,
+                        isrc_by_track: ext.isrc_by_track.into_iter().collect(),
+                        speed: ext.speed,
+                    }),
+                }),
             },
             sessions,
         }
@@ -624,6 +761,7 @@ impl Server {
                                     room_code: session.room_code.clone(),
                                     is_host: session.is_host,
                                     disconnect_at: session.disconnect_at,
+                                    face: session.face.clone(),
                                 });
                             } else if let Some(client) = registry.active_tokens.get(token) {
                                 let identity = client.identity.read();
@@ -634,6 +772,7 @@ impl Server {
                                     room_code: code.clone(),
                                     is_host: inner.state.host_id == identity.id,
                                     disconnect_at: GoTime::default(),
+                                    face: client.session_face().to_owned(),
                                 });
                             }
                         }
@@ -656,6 +795,8 @@ impl Server {
                         suggestions: inner.suggestions.values().cloned().collect(),
                         notices: inner.notices.clone(),
                         sessions,
+                        bc: inner.bc.clone(),
+                        mochy: inner.mochy.clone(),
                     })
                 })
                 .collect::<Vec<_>>();
@@ -838,6 +979,7 @@ impl Server {
                     room_code: saved_session.room_code,
                     is_host: saved_session.is_host,
                     disconnect_at: shift(saved_session.disconnect_at)?,
+                    face: saved_session.face,
                     claimed: false,
                 };
                 token_users.insert(saved_session.user_id.clone());
@@ -915,6 +1057,93 @@ impl Server {
                     (id, notices)
                 })
                 .collect();
+            // Reinicio (ronda 21): una sala que sonaba restaura EN PAUSA
+            // en la posición guardada — el downtime no se salta ni la
+            // pista avanza sola sin nadie conectado. Reanudar es un
+            // play explícito de quien vuelva.
+            if state.is_playing {
+                state.is_playing = false;
+                state.position = validation::clamp_position_for_track(
+                    state.position,
+                    state.current_track().map(|t| t.info().duration),
+                );
+                state.last_update = self.now_ms();
+                state.revision = state.revision.wrapping_add(1);
+            }
+            // Extensiones persistidas (ronda 21); ausentes en bases
+            // viejas = defaults. Todo se sanea/clampa al restaurar: la
+            // base es entrada no confiable como cualquier otra.
+            let extensions = saved.extensions.filter(|e| e.version == 1);
+            let bc = match extensions.as_ref().and_then(|e| e.bc.as_ref()) {
+                Some(saved_bc) => crate::bitchord_api::BcRoomExt {
+                    max_members: if saved_bc.max_members <= 0 {
+                        0
+                    } else {
+                        saved_bc.max_members.clamp(
+                            crate::bitchord_api::BC_MAX_MEMBERS_MIN,
+                            crate::bitchord_api::BC_MAX_MEMBERS_MAX,
+                        )
+                    },
+                    host_only_control: saved_bc.host_only_control,
+                    autoplay_enabled: saved_bc.autoplay_enabled,
+                    last_activity_ms: saved_bc.last_activity_ms,
+                    queue_seq: saved_bc.queue_seq,
+                    played_ids: {
+                        let mut ids: Vec<String> = saved_bc
+                            .played_ids
+                            .iter()
+                            .filter(|id| !id.is_empty() && id.len() <= MAX_TRACK_ID_LENGTH)
+                            .cloned()
+                            .collect();
+                        if ids.len() > 16 {
+                            ids.drain(..ids.len() - 16);
+                        }
+                        ids.into_iter().collect()
+                    },
+                },
+                None => crate::bitchord_api::BcRoomExt::default(),
+            };
+            let mochy = extensions.and_then(|e| e.mochy).map(|saved_mochy| {
+                let size = saved_mochy
+                    .size
+                    .clamp(2, crate::mochy_api::MOCHY_MAX_ROOM_SIZE);
+                let mut seats = saved_mochy.seats;
+                seats.resize(size as usize, None);
+                // Asientos de quien ya no es miembro: fuera.
+                for seat in seats.iter_mut() {
+                    if seat
+                        .as_ref()
+                        .is_some_and(|id| !disconnected.contains_key(id))
+                    {
+                        *seat = None;
+                    }
+                }
+                crate::mochy_api::MochyRoomExt {
+                    size,
+                    size_cap: saved_mochy.size_cap,
+                    room_based: saved_mochy.room_based,
+                    password: validation::sanitize_string(&saved_mochy.password, 128),
+                    host_key: validation::sanitize_string(&saved_mochy.host_key, 128),
+                    seats,
+                    next_track: saved_mochy.next_track.filter(|v| {
+                        v.is_object() && serde_json::to_vec(v).is_ok_and(|b| b.len() <= 16_384)
+                    }),
+                    isrc_by_track: saved_mochy
+                        .isrc_by_track
+                        .into_iter()
+                        .filter(|(id, isrc)| {
+                            !id.is_empty() && id.len() <= MAX_TRACK_ID_LENGTH && isrc.len() <= 64
+                        })
+                        .take(128)
+                        .collect(),
+                    speed: if saved_mochy.speed.is_finite() {
+                        saved_mochy.speed.clamp(0.25, 4.0)
+                    } else {
+                        1.0
+                    },
+                    ..crate::mochy_api::MochyRoomExt::default()
+                }
+            });
             let room = self.new_room(
                 code.clone(),
                 RoomInner {
@@ -925,6 +1154,8 @@ impl Server {
                     host_disconnected_at,
                     suggestions,
                     notices,
+                    bc,
+                    mochy,
                     ..RoomInner::default()
                 },
             );

@@ -39,7 +39,7 @@ pub const BC_MAX_UPCOMING_QUEUE: usize = 25;
 pub const BC_REQUEST_MAX_BYTES: usize = 16384;
 pub const BC_SUBPROTOCOL: &str = "bitchord.v1";
 pub const BC_TOKEN_PREFIX: &str = "bitchord.token.";
-pub const BC_PLAY_LEAD_MS: i64 = 350;
+pub const BC_PLAY_LEAD_MS: i64 = PLAYBACK_LEAD_MS;
 /// Límite de lectura inactiva del WS BitChord: 15 minutos, como el backend Go.
 pub const BC_IDLE_TIMEOUT_MS: u64 = 900_000;
 /// Cadencia del heartbeat `state` hacia sockets BitChord (paridad con Go).
@@ -50,10 +50,15 @@ pub const BC_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 pub const BC_JOIN_DECISION_WAIT: Duration = Duration::from_secs(15);
 /// Intervalo de sondeo interno mientras se espera la decisión del host.
 pub const BC_JOIN_DECISION_POLL: Duration = Duration::from_millis(100);
+/// Rate-limit WS BitChord (paridad Go, ronda 21): 30 frames/s en total
+/// y 25 controles/s por socket; el exceso se descarta con un único
+/// `error rate_limited` por ventana.
+pub const BC_FRAME_RATE_LIMIT: usize = 30;
+pub const BC_CONTROL_RATE_LIMIT: usize = 25;
 
-/// Extensión de sala para el protocolo BitChord, en memoria (como el backend
-/// Go original): límite de miembros por sala, `hostOnlyControl` y avisos de
-/// expulsión vistos tras reconectar.
+/// Extensión de sala para el protocolo BitChord: límite de miembros por
+/// sala, `hostOnlyControl`, autoplay, `queueSeq` y memoria anti-eco.
+/// Persiste en redb desde la ronda 21.
 #[derive(Clone, Debug, Default)]
 pub struct BcRoomExt {
     pub max_members: i64,
@@ -346,6 +351,16 @@ fn playback_wire(inner: &RoomInner, now_ms: i64) -> bitchord::PlaybackWire {
     // recalcular: cada heartbeat llegaba con una posición ya recorrida y el
     // cliente retrocedía el playhead de forma audible cada 5 s.
     let live = state.live_snapshot(now_ms);
+    // Con ancla futura (lead de 350 ms, ronda 21) se comunica el par
+    // (posición objetivo, ancla) tal cual: el cliente extrapola
+    // `positionMs + serverNow - anchorMs` y llega a la objetivo justo
+    // en el ancla. El heartbeat posterior re-ancla a `now` con la
+    // posición viva, que nunca camina atrás de esa línea.
+    let (position_ms, anchor_ms) = if state.is_playing && state.last_update > now_ms {
+        (state.position.max(0), state.last_update)
+    } else {
+        (live.position, now_ms)
+    };
     // Contrato comunicado (ver `communicated_queue`): con pista sonando el
     // índice es 0 y la longitud incluye la actual; nunca −1 con pista.
     let has_track = state.current_track().is_some();
@@ -358,8 +373,8 @@ fn playback_wire(inner: &RoomInner, now_ms: i64) -> bitchord::PlaybackWire {
         queue_index,
         queue_length,
         is_playing: state.is_playing,
-        position_ms: live.position,
-        anchor_ms: now_ms,
+        position_ms,
+        anchor_ms,
         effective_position_ms: live.position,
         updated_by: (!state.host_id.is_empty()).then(|| state.host_id.clone()),
         started_by: (!state.host_id.is_empty()).then(|| state.host_id.clone()),
@@ -601,10 +616,11 @@ impl Server {
                 ..BcRoomExt::for_new_room()
             };
             if let Some(autoplay) = body.autoplay_enabled {
-                // El autoplay de BitChord se refleja como intención de cola;
-                // el núcleo no lo persiste y los sockets lo reciben en `party`.
                 inner.bc.autoplay_enabled = autoplay;
             }
+            drop(inner);
+            // La extensión persiste (ronda 21): marcar para el flush.
+            self.mark_dirty(&room);
         }
         let created = reply.decode_payload::<pb::RoomCreatedPayload>().unwrap();
         let now = self.now_ms();
@@ -714,17 +730,54 @@ impl Server {
         source: String,
     ) -> Response<Body> {
         // Alias de 6 (o canónico de 8) → sala viva por prefijo único.
-        let (code, room) = {
+        // Límite de alias (ronda 21): 3 fallos/fuente/10 min → 429; el
+        // rejoin con token válido del asiento está exento.
+        let normalized = normalize_code(raw_code);
+        let resolved = {
             let registry = self.registry.read();
-            match resolve_room(&registry, raw_code) {
-                Some(resolved) => resolved,
-                None => {
+            resolve_room(&registry, raw_code)
+        };
+        let (code, room) = match resolved {
+            Some(resolved) => {
+                if self.alias_join_blocked(&source, &normalized) {
+                    let token = bearer_token(request.headers());
+                    let token_ok =
+                        !token.is_empty()
+                            && (self
+                                .registry
+                                .read()
+                                .sessions
+                                .get(&token)
+                                .is_some_and(|s| s.room_code == resolved.0)
+                                || self.registry.read().active_tokens.get(&token).is_some_and(
+                                    |c| c.room().is_some_and(|r| r.code == resolved.0),
+                                ));
+                    if !token_ok {
+                        return json_error(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            "rate_limited",
+                            "Too many failed join attempts; try again in a few minutes.",
+                        );
+                    }
+                } else {
+                    self.alias_join_succeeded(&source, &normalized);
+                }
+                resolved
+            }
+            None => {
+                if self.alias_join_blocked(&source, &normalized) {
                     return json_error(
-                        StatusCode::NOT_FOUND,
-                        "no_such_party",
-                        "No party with that code.",
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "rate_limited",
+                        "Too many failed join attempts; try again in a few minutes.",
                     );
                 }
+                self.alias_join_failed(&source, &normalized);
+                return json_error(
+                    StatusCode::NOT_FOUND,
+                    "no_such_party",
+                    "No party with that code.",
+                );
             }
         };
         let bytes = match read_body(request).await {
@@ -1183,18 +1236,38 @@ impl Server {
     /// Expone el **código completo de 8** en `fullCode` para que un usuario
     /// de Metrolist pueda unirse a una sala creada desde BitChord (BitChord
     /// parsea con `ignoreUnknownKeys` y no se ve afectado).
-    pub fn bc_preview_party(&self, raw_code: &str) -> Response<Body> {
-        let (code, room) = {
+    pub fn bc_preview_party(&self, raw_code: &str, source: &str) -> Response<Body> {
+        let normalized = normalize_code(raw_code);
+        let resolved = {
             let registry = self.registry.read();
-            match resolve_room(&registry, raw_code) {
-                Some(resolved) => resolved,
-                None => {
+            resolve_room(&registry, raw_code)
+        };
+        let (code, room) = match resolved {
+            Some(resolved) => {
+                if self.alias_join_blocked(source, &normalized) {
                     return json_error(
-                        StatusCode::NOT_FOUND,
-                        "no_such_party",
-                        "No party with that code.",
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "rate_limited",
+                        "Too many failed join attempts; try again in a few minutes.",
                     );
                 }
+                self.alias_join_succeeded(source, &normalized);
+                resolved
+            }
+            None => {
+                if self.alias_join_blocked(source, &normalized) {
+                    return json_error(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "rate_limited",
+                        "Too many failed join attempts; try again in a few minutes.",
+                    );
+                }
+                self.alias_join_failed(source, &normalized);
+                return json_error(
+                    StatusCode::NOT_FOUND,
+                    "no_such_party",
+                    "No party with that code.",
+                );
             }
         };
         let _now = self.now_ms();
@@ -1235,9 +1308,14 @@ impl Server {
 
     /// `GET /api/parties/{code}` (con token) y `GET /api/parties/{code}/preview`
     /// (sin token): envoltorio REST del snapshot de sala.
-    pub fn bc_party_snapshot_rest(&self, request: &http::HeaderMap, rest: &str) -> Response<Body> {
+    pub fn bc_party_snapshot_rest(
+        &self,
+        request: &http::HeaderMap,
+        rest: &str,
+        source: &str,
+    ) -> Response<Body> {
         if let Some(code) = rest.strip_suffix("/preview") {
-            return self.bc_preview_party(code);
+            return self.bc_preview_party(code, source);
         }
         // Alias de 6 (o canónico de 8) → sala viva por prefijo único.
         let (code, room) = {
@@ -1439,24 +1517,31 @@ pub(crate) async fn run_bitchord_socket(
         tokio::time::Instant::now() + tokio::time::Duration::from_millis(BC_IDLE_TIMEOUT_MS);
     let timer = tokio::time::sleep_until(crate::websocket::idle_timer_deadline(deadline));
     tokio::pin!(timer);
-    loop {
+    let mut frame_rate =
+        crate::client::SlidingRateLimiter::new(BC_FRAME_RATE_LIMIT, Duration::from_secs(1));
+    let mut control_rate =
+        crate::client::SlidingRateLimiter::new(BC_CONTROL_RATE_LIMIT, Duration::from_secs(1));
+    'socket: loop {
         if client.aborted.load(Ordering::Acquire) {
             break;
         }
-        // Despachar la cola de salida: tramas WS ya construidas. Un socket
-        // BitChord solo habla JSON (tramas texto, opcode 0x81); cualquier
-        // trama binaria de la cola es un reply Protobuf del núcleo (echo de
-        // handle_message) y se descarta en silencio.
+        // Despachar la cola de salida con UN deadline para todo el lote
+        // (ronda 21): pop_outbound descuenta bytes y un cliente lento
+        // aborta el socket en WRITE_TIMEOUT, no en 256 × WRITE_TIMEOUT.
+        let drain_deadline = tokio::time::Instant::now() + WRITE_TIMEOUT;
         loop {
-            let frame = {
-                let mut queue = client.outbound.lock();
-                queue.messages.pop_front()
+            let Some(frame) = client.pop_outbound() else {
+                break;
             };
-            let Some(frame) = frame else { break };
             if !matches!(frame.first(), Some(0x81)) {
                 continue;
             }
-            let _ = crate::websocket::write_bytes(&stream, &frame).await;
+            if crate::websocket::write_bytes_deadline(&stream, &frame, drain_deadline)
+                .await
+                .is_err()
+            {
+                break 'socket;
+            }
         }
         if client.is_closed() {
             let close = client.outbound.lock().close;
@@ -1504,7 +1589,29 @@ pub(crate) async fn run_bitchord_socket(
                         } else {
                             payload
                         };
-                        dispatch_json(&server, &client, data, received_at).await;
+                        // Rate-limit Go: 30 frames/s, 25 controles/s.
+                        let now = std::time::Instant::now();
+                        let kind = serde_json::from_slice::<serde_json::Value>(data)
+                            .ok()
+                            .and_then(|v| v["type"].as_str().map(str::to_owned))
+                            .unwrap_or_default();
+                        let decision = frame_rate.accept(now);
+                        let decision = if decision == crate::client::RateDecision::Allowed
+                            && kind == "control"
+                        {
+                            control_rate.accept(now)
+                        } else {
+                            decision
+                        };
+                        match decision {
+                            crate::client::RateDecision::Allowed => {
+                                dispatch_json(&server, &client, data, received_at).await;
+                            }
+                            crate::client::RateDecision::RejectedNotify => {
+                                bc_error(&client, "rate_limited", "Too many messages.");
+                            }
+                            crate::client::RateDecision::Rejected => {}
+                        }
                         fragments.clear();
                     }
                 }
@@ -1606,19 +1713,11 @@ fn enqueue_json(client: &Client, frame: &impl serde::Serialize) -> bool {
     if !client.framed.load(Ordering::Relaxed) {
         return true;
     }
-    let frame = out.freeze();
-    let mut queue = client.outbound.lock();
-    if client.is_closed() {
-        return false;
-    }
-    if queue.messages.len() >= SEND_QUEUE_CAPACITY {
-        return false;
-    }
-    queue.queued_bytes += json.len();
-    queue.messages.push_back(frame);
-    drop(queue);
-    client.notify.notify_one();
-    true
+    let kind = serde_json::from_slice::<serde_json::Value>(&json)
+        .ok()
+        .and_then(|v| v["type"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    client.enqueue_json_frame(out.freeze(), json.len(), &kind)
 }
 
 /// Procesa un frame JSON entrante de BitChord.
@@ -2286,6 +2385,7 @@ async fn handle_control(
                 // flag nuevo (ronda 19): democracia auto-aprueba,
                 // host-only rechaza con aviso. Gate aún retenido.
                 server.resolve_suggestions_for_bc_host(&room);
+                server.mark_dirty(&room);
             }
             let (members, max, host_only, sockets) = bc_room_members(server, &room);
             let frame_out = MembersFrame {
@@ -2313,6 +2413,7 @@ async fn handle_control(
                 let mut inner = room.inner.write();
                 inner.bc.autoplay_enabled = enabled;
             }
+            server.mark_dirty(&room);
             let (members, max, host_only, sockets) = bc_room_members(server, &room);
             let frame_out = MembersFrame {
                 kind: "members",
@@ -2617,6 +2718,7 @@ async fn handle_room_limits(
         }
         // Idem setHostOnlyControl: pendientes resueltas con el flag nuevo.
         server.resolve_suggestions_for_bc_host(&room);
+        server.mark_dirty(&room);
     }
     let (members, max, host_only, sockets) = bc_room_members(server, &room);
     let members_frame = MembersFrame {

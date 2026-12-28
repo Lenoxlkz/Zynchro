@@ -191,6 +191,24 @@ pub(crate) async fn write_bytes(stream: &TcpStream, data: &[u8]) -> io::Result<(
     write_bytes_inner(stream, data, None).await
 }
 
+/// Escritura con deadline absoluto (ronda 21): el drenaje de la cola
+/// JSON comparte un solo deadline para todo el lote — antes cada frame
+/// tenía su WRITE_TIMEOUT y 256 frames lentos bloqueaban el socket
+/// decenas de minutos sin leer entrada ni detectar la caída.
+pub(crate) async fn write_bytes_deadline(
+    stream: &TcpStream,
+    data: &[u8],
+    deadline: TokioInstant,
+) -> io::Result<()> {
+    match tokio::time::timeout_at(deadline, write_bytes_inner(stream, data, None)).await {
+        Ok(result) => result,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "write deadline exceeded",
+        )),
+    }
+}
+
 async fn write_client_bytes(stream: &TcpStream, data: &[u8], client: &Client) -> io::Result<()> {
     write_bytes_inner(stream, data, Some(client)).await
 }

@@ -56,6 +56,10 @@ struct SavedSession {
     is_host: bool,
     #[prost(message, optional, tag = "6")]
     disconnect_at: Option<Stamp>,
+    // Cara del adaptador para la gracia nativa (ronda 21); ausente en
+    // bases viejas = gracia del núcleo.
+    #[prost(string, tag = "7")]
+    face: String,
 }
 impl From<PersistentSession> for SavedSession {
     fn from(s: PersistentSession) -> Self {
@@ -66,6 +70,7 @@ impl From<PersistentSession> for SavedSession {
             room_code: s.room_code,
             is_host: s.is_host,
             disconnect_at: stamp(s.disconnect_at),
+            face: s.face,
         }
     }
 }
@@ -78,6 +83,7 @@ impl SavedSession {
             room_code: self.room_code,
             is_host: self.is_host,
             disconnect_at: restore(self.disconnect_at)?,
+            face: self.face,
         })
     }
 }
@@ -175,6 +181,10 @@ struct Metadata {
     notices: Vec<u8>,
     #[prost(message, repeated, tag = "10")]
     sessions: Vec<SavedSession>,
+    // Extensiones bc/mochy como JSON versionado (ronda 21); vacío en
+    // bases viejas = defaults al restaurar.
+    #[prost(bytes = "vec", tag = "11")]
+    extensions: Vec<u8>,
 }
 
 pub(crate) fn encode(record: PersistentRoomRecord) -> Result<Vec<u8>, StoreError> {
@@ -191,6 +201,7 @@ pub(crate) fn encode(record: PersistentRoomRecord) -> Result<Vec<u8>, StoreError
                 room_code: s.room_code,
                 is_host: s.is_host,
                 disconnect_at: stamp(s.disconnect_at),
+                face: s.face,
             }),
         })
         .collect();
@@ -204,6 +215,10 @@ pub(crate) fn encode(record: PersistentRoomRecord) -> Result<Vec<u8>, StoreError
     } else {
         serde_json::to_vec(&room.pending_notices).map_err(|e| StoreError(e.to_string()))?
     };
+    let extensions = match &room.extensions {
+        Some(ext) => serde_json::to_vec(ext).map_err(|e| StoreError(e.to_string()))?,
+        None => Vec::new(),
+    };
     let metadata = Metadata {
         code: room.code,
         host_id: room.host_id,
@@ -215,6 +230,7 @@ pub(crate) fn encode(record: PersistentRoomRecord) -> Result<Vec<u8>, StoreError
         host_disconnected_at: room.host_disconnected_at.map(Into::into),
         notices,
         sessions: record.sessions.into_iter().map(Into::into).collect(),
+        extensions,
     };
     let mut out = Vec::with_capacity(metadata.encoded_len() + 2);
     out.extend_from_slice(&[0xff, 1]);
@@ -239,6 +255,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<PersistentRoomRecord, StoreError> {
                         room_code: s.room_code,
                         is_host: s.is_host,
                         disconnect_at: s.disconnect_at,
+                        face: s.face,
                         claimed: false,
                     })
                 })
@@ -264,6 +281,11 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<PersistentRoomRecord, StoreError> {
                 Default::default()
             } else {
                 serde_json::from_slice(&m.notices).map_err(|e| StoreError(e.to_string()))?
+            },
+            extensions: if m.extensions.is_empty() {
+                None
+            } else {
+                Some(serde_json::from_slice(&m.extensions).map_err(|e| StoreError(e.to_string()))?)
             },
         },
         sessions: m

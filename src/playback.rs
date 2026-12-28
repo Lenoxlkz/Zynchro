@@ -115,21 +115,56 @@ fn mutate(
                 return Err(error("invalid_position", "Position cannot be negative"));
             }
             require_track(inner, &mut p.track_id)?;
-            if p.action == ACTION_PLAY || (p.action == ACTION_SEEK && inner.state.is_playing) {
-                p.position = compensate_action_transit(
-                    p.position,
-                    p.captured_at_server_time,
-                    now,
-                    client.rtt_ms.load(Ordering::Relaxed),
-                );
+            // Compensación de tránsito (ronda 21): también en PAUSE si
+            // sonaba — la posición muestreada al capturar siguió
+            // avanzando hasta llegar aquí; sin esto cada pausa rebobinaba
+            // el tránsito. `captured_at` se valida contra revisión y
+            // ancla: una muestra anterior a la última mutación (replay)
+            // o futura no compensa nada, y el techo bajó a 5 s.
+            let was_playing = inner.state.is_playing;
+            if p.action == ACTION_PLAY || was_playing {
+                let captured = p.captured_at_server_time;
+                let revision_ok = p.revision == 0 || p.revision == inner.state.revision;
+                let captured_ok = captured > 0
+                    && captured <= now
+                    && revision_ok
+                    && (captured >= inner.state.last_update.saturating_sub(1_000)
+                        || p.revision == inner.state.revision);
+                if captured == 0 {
+                    p.position = compensate_action_transit(
+                        p.position,
+                        0,
+                        now,
+                        client.rtt_ms.load(Ordering::Relaxed),
+                    );
+                } else if captured_ok {
+                    p.position = compensate_action_transit(
+                        p.position,
+                        captured,
+                        now,
+                        client.rtt_ms.load(Ordering::Relaxed),
+                    );
+                }
             }
             if p.action == ACTION_PLAY {
                 inner.state.is_playing = true;
             } else if p.action == ACTION_PAUSE {
                 inner.state.is_playing = false;
             }
-            inner.state.position = clamp_playback_position(p.position);
-            inner.state.last_update = now;
+            inner.state.position = clamp_position_for_track(
+                p.position,
+                inner.state.current_track().map(|t| t.info().duration),
+            );
+            // Lead común de 350 ms (ronda 21) en play/seek: ancla futura
+            // con la posición objetivo en ese instante; cada cara la
+            // comunica tal cual o re-anclada a `now` con la posición
+            // viva (objetivo − lead), que es la misma línea de tiempo.
+            // La pausa no lleva lead: parar es inmediato.
+            inner.state.last_update = if p.action == ACTION_PAUSE {
+                now
+            } else {
+                now.saturating_add(PLAYBACK_LEAD_MS)
+            };
         }
         ACTION_CHANGE_TRACK => {
             let track = p.track_info.take().ok_or_else(|| {
@@ -183,12 +218,14 @@ fn mutate(
             // debe sonar (play con positionMs); Metrolist siempre arranca
             // en 0 en su change_track (semántica upstream).
             inner.state.position = if client.is_mochy() || client.is_bitchord() {
-                clamp_playback_position(p.position)
+                clamp_position_for_track(p.position, Some(track.info().duration))
             } else {
                 0
             };
             inner.state.is_playing = false;
-            inner.state.last_update = now;
+            // Lead también en cambio de pista: el PLAY encadenado (o la
+            // barrera Mochy) re-ancla sobre esta misma línea.
+            inner.state.last_update = now.saturating_add(PLAYBACK_LEAD_MS);
             p.track_id = track.id().to_owned();
             track_info = Some(track);
         }
@@ -216,7 +253,7 @@ fn mutate(
             inner.state.set_current_track(Some(track.clone()));
             inner.state.position = 0;
             inner.state.is_playing = false;
-            inner.state.last_update = now;
+            inner.state.last_update = now.saturating_add(PLAYBACK_LEAD_MS);
             p.track_id = track.id().to_owned();
             track_info = Some(track);
         }
@@ -318,16 +355,37 @@ fn mutate(
         // del invitado Metrolist rebotaba con `stale_track` tras un next.
         inner.track_revision = inner.state.revision;
     }
+    // Acciones con ancla (play/pausa/seek/cambio/salto) difunden el par
+    // (posición objetivo, ancla) tal cual — con lead, `server_time` va
+    // 350 ms en el futuro y el cliente extrapola hasta la objetivo. El
+    // resto difunde la posición viva re-anclada a `now`.
+    let anchored = matches!(
+        p.action.as_str(),
+        ACTION_PLAY
+            | ACTION_PAUSE
+            | ACTION_SEEK
+            | ACTION_CHANGE_TRACK
+            | ACTION_SKIP_NEXT
+            | ACTION_SKIP_PREV
+    );
     Ok(Some(PlaybackAction {
         action: p.action,
         track_id: p.track_id,
-        position: live_playback_position(&inner.state, now),
+        position: if anchored {
+            inner.state.position
+        } else {
+            live_playback_position(&inner.state, now)
+        },
         track_info,
         insert_next: p.insert_next,
         queue: queue_action.then(|| inner.state.queue().clone()),
         queue_title: inner.state.queue_title.clone(),
         volume: inner.state.volume,
-        server_time: now,
+        server_time: if anchored {
+            inner.state.last_update
+        } else {
+            now
+        },
         revision: inner.state.revision,
         captured_at_server_time: 0,
         // En acciones de cola el broadcast lleva la upcoming resultante
@@ -646,7 +704,14 @@ impl Server {
                         received_at
                     };
                     let age = received_at.saturating_sub(captured);
-                    if captured >= inner.state.last_update
+                    // Durante el lead/barrera el ancla es futura y la
+                    // muestra llega antes que ella: sigue siendo válida
+                    // contra la posición objetivo sostenida (ronda 21).
+                    if captured
+                        >= inner
+                            .state
+                            .last_update
+                            .saturating_sub(crate::mochy_api::MOCHY_START_LEAD_MS)
                         && (-MAX_DRIFT_SAMPLE_AGE_MS..=MAX_DRIFT_SAMPLE_AGE_MS).contains(&age)
                     {
                         pong.drift_valid = true;

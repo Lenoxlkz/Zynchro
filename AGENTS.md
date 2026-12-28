@@ -17,7 +17,7 @@ registro.
 2. [Mapa del código](#mapa-del-código)
 3. [Cómo se fusionaron los tres protocolos](#cómo-se-fusionaron-los-tres-protocolos)
 4. [Cómo funciona (detalle)](#cómo-funciona-detalle)
-5. [Inventario de pruebas (273 en verde)](#inventario-de-pruebas-264-en-verde)
+5. [Inventario de pruebas (283 en verde)](#inventario-de-pruebas-283-en-verde)
 6. [Registro de correcciones](#registro-de-correcciones-causa-raíz--arreglo--test)
 7. [Despliegue (resumen operativo)](#despliegue-resumen-operativo)
 8. [Convenciones](#convenciones)
@@ -56,7 +56,7 @@ src/
   store.rs / persistencia  redb: sesiones, salas, migraciones
   websocket.rs   handshake/frames WS a mano (parse_header/unmask pub(crate))
 metroproto/     listentogether.proto (esquema Protobuf de Metrolist)
-tests/          15 suites de integración/paridad (ver inventario abajo)
+tests/          16 suites de integración/paridad (ver inventario abajo)
 docs/           technical-proposal.md (decisiones + mapeo)
 deploy/vps/     zynchro.service (systemd, musl estático)
 index.html + i18n.js + styles.css + deploy-guide.*   sitio de GitHub Pages (7 idiomas)
@@ -212,7 +212,7 @@ detalle técnico de cómo funciona el servidor.)
   de sesión del núcleo; persisten en `redb` y valen para reconnect y
   rejoin (BitChord/Mochy vía `memberId`).
 
-## Inventario de pruebas (273 en verde)
+## Inventario de pruebas (283 en verde)
 
 `cargo test --all` — CI ejecuta además `fmt --check`, `clippy -D warnings`,
 la suite completa y un smoke de Docker (`/healthz` con `PORT` inyectado)
@@ -236,7 +236,8 @@ en cada push.
 | `bitchord_queue_upcoming` | 7 | ronda 18: contrato [actual, …upcoming], setQueue con historial, duplicados/fromAutoplay, remove/clear/move upcoming, hostOnly sin bypass, host Mochy directo |
 | `democracy_suggestions` | 6 | ronda 19: invitado Metrolist democracia/host-only, host_sequence envenenado, sugerencia a anfitrión BitChord con ambos flags, avisos a autores BitChord/Mochy, failover con join+sugerencia pendientes |
 | `mochy_fidelity` | 8 | ronda 20: play/barrera con generación, size cupo+settings, end cross-protocolo, spectate/pos/asientos/kick, next+cola núcleo, burst, hello-timeout |
-| unitarias en crate | 49 | códigos, wire, modelos, timer idle JSON |
+| `ronda21_persistencia_limites` | 7 | ronda 21: reinicio conserva extensiones y pausa sala sonando, sala vieja defaults, límite alias 3/10 min + reset, lead 350/pausa inmediata, gracia BitChord 45 s, rate-limit frames |
+| unitarias en crate | 52 | códigos, wire, modelos, timer idle JSON, cola JSON bytes/desalojo/aborto, limitador deslizante |
 | `docker` (job CI) | — | construye la imagen y comprueba `/healthz` con `PORT` inyectado |
 
 ## Registro de correcciones (causa raíz → arreglo → test)
@@ -311,6 +312,78 @@ limpieza de documentación.
     source of metroserver (fork)…» desaparecieron: el origen quedó
     descrito como ejemplo de arquitectura, no como base de
     funcionamiento.
+22. **Persistencia, límites, reloj y backpressure (ronda 21, sub-lote
+    D)** — decisiones: las extensiones BitChord/Mochy persisten en redb
+    (password y hostKey Mochy incluidos, decisión expresa; nunca en
+    logs), el límite de alias es por fuente, el lead es común y la sala
+    sonando se restaura en pausa. Causas y arreglos: (a) las extensiones
+    vivían solo en memoria — un reinicio perdía hostOnlyControl,
+    maxMembers, autoplay, played_ids/queue_seq y, en Mochy, password,
+    hostKey, size/size_cap, roomBased, asientos, next, ISRC y speed:
+    formato versionado `version: 1` en JSON dentro de
+    `Metadata.extensions` (tag 11) y cara de sesión en tag 7; bases
+    viejas sin tags restauran defaults, la restauración sanea/clampa
+    todo valor y no persisten barrera, posiciones, espectadores ni
+    avatares; (b) el alias de 6 no tenía rate-limit (enumerable): 3
+    fallos por fuente en ventana deslizante de 10 min bloquean el
+    alias con `rate_limited`/429 en preview/join BitChord, GET/hello
+    Mochy y join Metrolist con relleno «00»; el éxito por alias resetea,
+    el código completo de 8 y las credenciales válidas (token,
+    memberId, hostKey) no cuentan ni se bloquean, y los intentos ya
+    bloqueados no extienden la ventana. Riesgo aceptado: NAT compartida
+    puede bloquear a terceros tras 3 fallos — la salida es el código
+    completo, una credencial válida o esperar la ventana; preview+join
+    fallidos cuentan como intentos separados; (c) `BC_PLAY_LEAD_MS`
+    existía sin usarse y cada cara re-anclaba a `now`: lead común de
+    350 ms en play/seek/change/step con ancla `(posición objetivo,
+    now+350)` comunicada igual a las tres caras, pausa inmediata sin
+    lead, barrera Mochy sin duplicar (700 ms con invitados Mochy,
+    350 ms con invitados de otro protocolo, 0 en solitario) y heartbeat
+    BitChord que no camina atrás; hasta el ancla la posición viva es la
+    objetivo sostenida, no rebobinada; (d) gracias unificadas de 15 min
+    frente a las nativas:
+
+    | Cara / rol | Gracia |
+    | --- | --- |
+    | BitChord (socket conectado) | 45 s |
+    | Mochy invitado (socket conectado) | 30 s |
+    | Mochy anfitrión/dueño en failover | 60 s |
+    | Núcleo/Metrolist y asiento REST sin socket | 15 min |
+
+    Solo aplican si el socket llegó a conectarse por esa cara (el
+    asiento REST que nunca abrió WS conserva la gracia del núcleo como
+    ventana de claim); el failover sigue a los 30 s y la gracia larga
+    del dueño solo conserva el derecho a reclamar; (e) backpressure
+    JSON con pérdida silenciosa, `queued_bytes` que crecía sin restar
+    al pop y drenaje de hasta 256 × WRITE_TIMEOUT: cola común con
+    bytes contados y pop que resta, efímeros (`pos`/`pong`) descartados
+    sin cerrar, críticos que desalojan superseded y, si ni así caben,
+    abortan al consumidor lento para resincronizar; drenaje con un
+    solo deadline por lote y salida ante error de escritura;
+    rate-limit BitChord 30 frames/s y 25 controles/s (paridad Go) y
+    controles Mochy 25/s sobre su burst 80/5 s, con un único error
+    `rate_limited` por ventana; (f) reloj: PAUSE compensa el tránsito
+    como PLAY/SEEK, `captured_at` futuro/con revisión vieja/anterior a
+    la última mutación no compensa y el techo bajó de 30 s a 5 s, la
+    posición viva se capa a la duración conocida y la sala que estaba
+    sonando se restaura **en pausa en la posición guardada** (capada a
+    duración) en vez de saltar el downtime — reanudar exige play
+    explícito; (g) opcionales que entraron fácil: reserva atómica del
+    alias al crear (candidato e inserción bajo el mismo
+    `registry.write()`), backoff exponencial en accept ante
+    EMFILE/ENFILE sin matar el servidor y limpieza de sesión expirada
+    que no desindexa un reconnect posterior con el mismo token. Tests:
+    `tests/ronda21_persistencia_limites.rs` (7) + 3 unitarias de
+    cola/limitador; expectativas ajustadas en paridad (PAUSE compensa
+    100+RTT/2, drift válido dentro de la ventana del lead). Suite:
+    273→283. Fuera de alcance: nada del lote D quedó fuera; la
+    expiración de ventana de alias no se testea con espera real (10 min)
+    y el backoff de accept no tiene test E2E de EMFILE. Riesgos de
+    campo: asientos BitChord/Mochy expiran mucho antes que antes
+    (45/30/60 s frente a 15 min) — un cliente que tarde más en volver
+    pierde el asiento; clientes que extrapolen el ancla futura como
+    rebobinado verán la objetivo sostenida hasta el ancla; la sala
+    restaurada en pausa exige que alguien pulse play tras un reinicio.
 21. **Fidelidad Mochy (ronda 20, sub-lote C)** — decisiones: barrera
     solo Mochy, spectate/pos de verdad, cola del anfitrión Mochy
     también en el núcleo, `size` cupo duro solo si la sala nació Mochy
