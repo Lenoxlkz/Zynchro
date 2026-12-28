@@ -813,7 +813,17 @@ impl Server {
             reason = DEFAULT_KICK_REASON.into();
         }
         if let Some(target) = &target {
-            target.send(MSG_TYPE_KICKED, &pb::KickedPayload { reason }, 0);
+            if target.is_mochy() {
+                // Bye+cierre Mochy sea quien sea el anfitrión que expulsa
+                // (ronda 20); el kicked Protobuf le era invisible.
+                crate::mochy_api::mochy_enqueue_json(
+                    target,
+                    &serde_json::json!({ "t": "bye", "reason": "kicked" }),
+                );
+                target.close(1008, "kicked");
+            } else {
+                target.send(MSG_TYPE_KICKED, &pb::KickedPayload { reason }, 0);
+            }
         }
         let clients = {
             let mut registry = self.registry.write();
@@ -1124,6 +1134,7 @@ impl Server {
         crate::bitchord_api::notify_bc_state_and_queue_sync(&room, self.now_ms());
         crate::mochy_api::broadcast_mochy_suggestions_from(self, &room);
         crate::mochy_api::broadcast_mochy_state_from(self, &room);
+        crate::mochy_api::broadcast_mochy_next_from(self, &room);
         self.deliver_notice(
             &room,
             &suggestion.from_user_id,
@@ -1164,6 +1175,7 @@ impl Server {
         crate::bitchord_api::notify_bc_state_and_queue_sync(&room, self.now_ms());
         crate::mochy_api::broadcast_mochy_suggestions_from(self, &room);
         crate::mochy_api::broadcast_mochy_state_from(self, &room);
+        crate::mochy_api::broadcast_mochy_next_from(self, &room);
         self.deliver_notice(
             &room,
             &suggestion.from_user_id,

@@ -442,14 +442,26 @@ fn party_wire(inner: &RoomInner, metas: &HashMap<String, BcMemberMeta>, now_ms: 
 /// superar el tope global de conexiones por sala del servidor. `0` significa
 /// sala creada por Metrolist sin extensión → tope global.
 pub fn effective_max_members(inner: &RoomInner) -> i64 {
-    if inner.bc.max_members <= 0 {
-        MAX_CLIENTS_PER_ROOM as i64
-    } else {
-        inner
-            .bc
-            .max_members
-            .clamp(BC_MAX_MEMBERS_MIN, MAX_CLIENTS_PER_ROOM as i64)
+    // Cupo efectivo = el menor de los cupos vigentes: BitChord
+    // (maxMembers 2–10 si la sala lo fijó) y Mochy (`size` 2–6 solo si
+    // la sala nació Mochy o su anfitrión Mochy lo fijó vía settings,
+    // ronda 20; una sala nacida en otro protocolo no se capa
+    // retroactivamente por el size de presentación).
+    let mut cap = MAX_CLIENTS_PER_ROOM as i64;
+    if inner.bc.max_members > 0 {
+        cap = cap.min(
+            inner
+                .bc
+                .max_members
+                .clamp(BC_MAX_MEMBERS_MIN, MAX_CLIENTS_PER_ROOM as i64),
+        );
     }
+    if let Some(ext) = &inner.mochy
+        && ext.size_cap
+    {
+        cap = cap.min(ext.size.clamp(2, crate::mochy_api::MOCHY_MAX_ROOM_SIZE));
+    }
+    cap
 }
 
 // ------------------------------ REST endpoints ------------------------------
@@ -1554,6 +1566,19 @@ pub(crate) async fn run_bitchord_socket(
     let _ = tokio::time::timeout(WRITE_TIMEOUT, stream.shutdown()).await;
     drop(stream);
     server.remove_client(&client).await;
+}
+
+/// `bye` BitChord para cierres que nacen en otro protocolo (end de
+/// Mochy, cierre de sala del núcleo, ronda 20).
+pub(crate) fn bc_enqueue_bye(client: &Client, reason: &str, message: &str) -> bool {
+    enqueue_json(
+        client,
+        &serde_json::json!({
+            "type": "bye",
+            "reason": reason,
+            "message": message,
+        }),
+    )
 }
 
 /// Encola un frame JSON como trama texto del WS (opcode 0x81).
@@ -2790,6 +2815,7 @@ fn incoming_track_info(track: &crate::bitchord::IncomingTrack) -> TrackInfo {
         thumbnail: track.thumbnail_url.clone(),
         suggested_by: String::new(),
         from_autoplay: track.from_autoplay,
+        isrc: String::new(),
     }
 }
 

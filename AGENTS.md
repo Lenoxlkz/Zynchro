@@ -17,7 +17,7 @@ registro.
 2. [Mapa del código](#mapa-del-código)
 3. [Cómo se fusionaron los tres protocolos](#cómo-se-fusionaron-los-tres-protocolos)
 4. [Cómo funciona (detalle)](#cómo-funciona-detalle)
-5. [Inventario de pruebas (264 en verde)](#inventario-de-pruebas-264-en-verde)
+5. [Inventario de pruebas (273 en verde)](#inventario-de-pruebas-264-en-verde)
 6. [Registro de correcciones](#registro-de-correcciones-causa-raíz--arreglo--test)
 7. [Despliegue (resumen operativo)](#despliegue-resumen-operativo)
 8. [Convenciones](#convenciones)
@@ -147,7 +147,14 @@ detalle técnico de cómo funciona el servidor.)
   `hello`/`welcome`/`members`/`state`/`suggest`/`play`/`ready`/`start`.
   El autoplay usa la **barrera de arranque** de Mochy: `load` a los
   invitados → cada uno responde `ready` → el servidor emite `start` con
-  `atServerMs` y toda la sala arranca a la vez.
+  `atServerMs` y toda la sala arranca a la vez. Fidelidad ronda 20:
+  `size` es cupo duro si la sala nació Mochy o su anfitrión lo fija con
+  `settings{size}` (2–6, para todos los protocolos; sin retroactividad
+  en salas de otro origen), `end` del anfitrión Mochy termina la sala
+  para las tres caras, spectate recibe broadcasts sin asiento ni cupo,
+  `pos` se retransmite con rate-limit de 125 ms, y la cola que el
+  anfitrión Mochy anuncia con `next` entra en la cola del núcleo sin
+  duplicar al publicar el play.
 - **Traducción bidireccional** — cada mutación del núcleo se difunde en el
   formato nativo de cada socket — Protobuf+gzip a Metrolist, JSON camelCase
   a BitChord, JSON l2g a Mochy — y los controles de cualquier app mutan el
@@ -205,7 +212,7 @@ detalle técnico de cómo funciona el servidor.)
   de sesión del núcleo; persisten en `redb` y valen para reconnect y
   rejoin (BitChord/Mochy vía `memberId`).
 
-## Inventario de pruebas (264 en verde)
+## Inventario de pruebas (273 en verde)
 
 `cargo test --all` — CI ejecuta además `fmt --check`, `clippy -D warnings`,
 la suite completa y un smoke de Docker (`/healthz` con `PORT` inyectado)
@@ -228,7 +235,8 @@ en cada push.
 | `security_batch1` | 5 | ronda 17: deadlock re-sugerir, kick solo-host, suplantación BC/Mochy, TTL REST + límite por fuente, cuerpo HTTP con cota |
 | `bitchord_queue_upcoming` | 7 | ronda 18: contrato [actual, …upcoming], setQueue con historial, duplicados/fromAutoplay, remove/clear/move upcoming, hostOnly sin bypass, host Mochy directo |
 | `democracy_suggestions` | 6 | ronda 19: invitado Metrolist democracia/host-only, host_sequence envenenado, sugerencia a anfitrión BitChord con ambos flags, avisos a autores BitChord/Mochy, failover con join+sugerencia pendientes |
-| unitarias en crate | 48 | códigos, wire, modelos, timer idle JSON |
+| `mochy_fidelity` | 8 | ronda 20: play/barrera con generación, size cupo+settings, end cross-protocolo, spectate/pos/asientos/kick, next+cola núcleo, burst, hello-timeout |
+| unitarias en crate | 49 | códigos, wire, modelos, timer idle JSON |
 | `docker` (job CI) | — | construye la imagen y comprueba `/healthz` con `PORT` inyectado |
 
 ## Registro de correcciones (causa raíz → arreglo → test)
@@ -303,6 +311,67 @@ limpieza de documentación.
     source of metroserver (fork)…» desaparecieron: el origen quedó
     descrito como ejemplo de arquitectura, no como base de
     funcionamiento.
+21. **Fidelidad Mochy (ronda 20, sub-lote C)** — decisiones: barrera
+    solo Mochy, spectate/pos de verdad, cola del anfitrión Mochy
+    también en el núcleo, `size` cupo duro solo si la sala nació Mochy
+    o su anfitrión lo fija con settings (sin capar retroactivamente
+    salas de otro origen; reducir no expulsa), `end` termina para
+    todos. Causas y arreglos: (a) `play` perdía `positionMs`
+    (change_track ponía 0) y un yt nulo/inválido daba error Protobuf
+    invisible disparando load/start de la pista vieja: cleanTrack
+    valida antes de tocar núcleo/barrera, error JSON `bad_track`, y
+    change_track Mochy/BitChord honra la posición; (b) la barrera se
+    esperaba dentro del socket del anfitrión (pausa/ping bloqueados
+    hasta 6 s), sin generación (start tardío resucitaba pausa/cambio
+    cross-protocolo) y una desconexión esperaba al techo: ahora corre
+    en tarea con generación+rev — ready de rev vieja ignorado, pausa/
+    cambio de cualquier protocolo la cancela, desconexión recalcula
+    en 25 ms, y el cierre difunde start+state a Mochy, PLAY a
+    Metrolist y state+queue a BitChord; (c) `size` no capaba (sala
+    size 2 admitía 100): cupo efectivo = menor de maxMembers BitChord
+    y size Mochy con `size_cap`, `room_full` visible en las tres
+    caras, settings size/roomBased/hostOnlyControl/password aplicado
+    y difundido con frame `settings`; (d) `end` solo expulsaba Mochy:
+    bye traducido a cada cara (espectadores incluidos) + cierre de
+    sala del núcleo; (e) state sin rev/speed/waiting reales, heartbeat
+    del anfitrión convertido en start y `at` obsoleto cross-protocolo:
+    rev del núcleo, speed validada (0.25–4) respetada en la posición
+    viva, waiting de la barrera, heartbeat coherente sin start ni
+    rev+, posición re-anclada a now; (f) `next` sin cleanTrack ni
+    guardar ni precarga cross-protocolo: limpio, guardado, en welcome,
+    precarga desde la cabeza de la cola del núcleo tras controles de
+    otro protocolo; (g) spectate sin broadcasts y `pos` en error
+    unknown en ráfaga: espectador registrado (members/state/load/
+    start/suggestions/next/settings, frames suyos error `spectator`,
+    sin asiento ni cupo) y pos validado con rate-limit 125 ms, en
+    members/welcome; (h) asientos duplicados/zombis, kick sin bye,
+    members sin avatar/handle, suggest sin album/thumb/isrc: moverse
+    libera el anterior, propio asiento ok, limpieza en leave/kick/
+    expiración, bye+cierre al expulsado Mochy sea quien sea el
+    anfitrión, avatar solo https y handle saneado en members/welcome,
+    isrc conservado en modelo/persistencia (sidecar como fromAutoplay)
+    y reinyectado tras el protobuf; (i) errores del núcleo invisibles,
+    burst/hello-timeout sin aplicar y cola de salida que perdía el
+    start en silencio: errores traducidos a JSON (kick/transfer/
+    suggest/play/state), BurstLimit 80/5 s y hello en 10 s aplicados,
+    frame crítico desaloja superseded o cierra para resincronizar;
+    (j) lo que el anfitrión encolaba local no entraba en el núcleo:
+    `next` entra como queue_add insert-next sin duplicar si ya es
+    cabeza/actual, una sugerencia anunciada por next o publicada por
+    play queda aprobada con aviso, y `approve`/`unsuggest{approved}`
+    aprueba a la cola del núcleo. Tests: `tests/mochy_fidelity.rs`
+    (8) + unitaria de cola de salida; el test de suplantación ronda 17
+    pasó a size 6 (los desconectados en gracia ocupan cupo). Suite:
+    264→273. Fuera de alcance: persistencia de la extensión Mochy en
+    redb (size/hostKey/asientos se pierden al reiniciar, como el resto
+    de extensiones), speed no se traduce a Metrolist/BitChord (su
+    posición viva asume 1.0), y el `unsuggest` pelado sigue siendo
+    rechazo — la aprobación real del cliente se detecta por next/play
+    o marca explícita, porque el frame solo no distingue aprobar de
+    descartar. Riesgos de campo: un size pequeño con invitados en
+    gracia bloquea joins hasta que expiren; el heartbeat se reconoce
+    por posición coherente (±2.5 s) o rev vigente, un seek pequeño del
+    anfitrión dentro de esa ventana se trata como heartbeat.
 20. **Democracia híbrida + sugerencias cross-protocolo (ronda 19,
     sub-lote B de fidelidad)** — decisión: democracia también para
     Metrolist, auto-aprobar sugerencias con anfitrión BitChord solo si

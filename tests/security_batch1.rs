@@ -413,7 +413,7 @@ async fn mochy_member_id_cannot_impersonate_and_host_key_rotates() {
             "POST",
             "/l2g/rooms",
             "Content-Type: application/json\r\n",
-            Some(r#"{"size":4,"roomBased":false,"name":"Host"}"#),
+            Some(r#"{"size":6,"roomBased":false,"name":"Host"}"#),
         )
         .await;
     assert_eq!(status, 201, "{body}");

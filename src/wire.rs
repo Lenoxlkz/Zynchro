@@ -600,6 +600,7 @@ mod tests {
             thumbnail: "https://example.test/a.jpg".into(),
             suggested_by: "guest".into(),
             from_autoplay: false,
+            isrc: String::new(),
         })
         .unwrap()
     }

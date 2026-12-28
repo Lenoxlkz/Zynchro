@@ -165,6 +165,7 @@ pub fn rick_track() -> Arc<TrackRecord> {
             thumbnail: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg".into(),
             suggested_by: String::new(),
             from_autoplay: false,
+            isrc: String::new(),
         })
         .unwrap()
     })
