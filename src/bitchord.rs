@@ -45,7 +45,6 @@ impl TrackWire {
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackWire {
     pub seq: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub track: Option<TrackWire>,
     pub queue_seq: i64,
     pub queue_index: i64,
@@ -54,11 +53,8 @@ pub struct PlaybackWire {
     pub position_ms: i64,
     pub anchor_ms: i64,
     pub effective_position_ms: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_by: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub started_by: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub started_by_name: Option<String>,
     pub autoplay_enabled: bool,
     pub updated_at_ms: i64,
@@ -78,7 +74,6 @@ pub struct MemberWire {
     pub member_id: String,
     pub user_id: String,
     pub display_name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub avatar_url: Option<String>,
     pub is_host: bool,
     pub connected: bool,

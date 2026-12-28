@@ -83,6 +83,19 @@ pub struct BcRoomExt {
     /// que un `setTrack` de una de ellas es eco de estado, no una intención
     /// de usuario, y no se entrega como sugerencia.
     pub played_ids: std::collections::VecDeque<String>,
+    /// Metadatos reales por miembro (ronda 24): memberId aleatorio por
+    /// membresía, avatar, nombre BC (hasta 80), joined/lastSeen reales.
+    /// Antes se fabricaban en cada lectura con hash determinista del
+    /// userId y timestamps falsos.
+    pub members_meta: HashMap<String, BcMemberMeta>,
+    /// Creación real de la sala (ms).
+    pub created_at_ms: i64,
+    /// Atribución (ronda 24, semántica Go): memberId de quien tocó
+    /// playback/cola por última vez y de quien eligió la pista actual,
+    /// con snapshot del nombre que sobrevive a su salida.
+    pub updated_by: Option<String>,
+    pub started_by: Option<String>,
+    pub started_by_name: Option<String>,
 }
 
 impl BcRoomExt {
@@ -94,6 +107,11 @@ impl BcRoomExt {
             last_activity_ms: 0,
             queue_seq: 0,
             played_ids: std::collections::VecDeque::new(),
+            members_meta: HashMap::new(),
+            created_at_ms: 0,
+            updated_by: None,
+            started_by: None,
+            started_by_name: None,
         }
     }
 }
@@ -278,20 +296,81 @@ async fn read_body(request: &mut Request<hyper::body::Incoming>) -> Result<Bytes
 pub struct BcMemberMeta {
     pub member_id: String,
     pub avatar_url: Option<String>,
+    pub display_name: String,
+    pub device_id: String,
     pub joined_at_ms: i64,
+    pub last_seen_ms: i64,
 }
 
 impl BcMemberMeta {
-    pub fn for_user(user_id: &str, now_ms: i64, avatar: Option<String>) -> Self {
+    pub fn new(now_ms: i64, avatar: Option<String>, display_name: &str) -> Self {
+        // memberId aleatorio de 64 bits en hex por membresía, como el
+        // `randomHex(8)` del Go: no determinista entre salas ni
+        // predecible desde el userId (ronda 24).
+        let mut bytes = [0u8; 8];
+        let _ = getrandom::fill(&mut bytes);
+        Self {
+            member_id: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+            avatar_url: avatar,
+            display_name: display_name.to_owned(),
+            device_id: String::new(),
+            joined_at_ms: now_ms,
+            last_seen_ms: now_ms,
+        }
+    }
+    /// Fallback solo para salas restauradas de bases sin metas: hash
+    /// determinista hasta que el miembro vuelve y se le crea meta real.
+    pub fn legacy_for_user(user_id: &str, joined_at_ms: i64) -> Self {
         let hash = user_id
             .bytes()
             .fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64));
         Self {
             member_id: format!("{hash:016x}"),
-            avatar_url: avatar,
-            joined_at_ms: now_ms,
+            joined_at_ms,
+            last_seen_ms: joined_at_ms,
+            ..Self::default()
         }
     }
+}
+
+/// Garantiza la meta real de un miembro (join/create/aprobación de
+/// cualquier protocolo) y actualiza avatar/nombre/device si llegan.
+pub(crate) fn ensure_bc_meta(
+    inner: &mut RoomInner,
+    user_id: &str,
+    now_ms: i64,
+    display_name: Option<&str>,
+    avatar: Option<Option<String>>,
+    device_id: Option<&str>,
+) {
+    if inner.bc.created_at_ms == 0 {
+        inner.bc.created_at_ms = now_ms;
+    }
+    let meta = inner
+        .bc
+        .members_meta
+        .entry(user_id.to_owned())
+        .or_insert_with(|| BcMemberMeta::new(now_ms, None, display_name.unwrap_or_default()));
+    meta.last_seen_ms = now_ms;
+    if let Some(name) = display_name.filter(|n| !n.is_empty()) {
+        meta.display_name = name.to_owned();
+    }
+    if let Some(avatar) = avatar {
+        meta.avatar_url = avatar;
+    }
+    if let Some(device) = device_id.filter(|d| !d.is_empty()) {
+        meta.device_id = device.to_owned();
+    }
+}
+
+/// memberId comunicado para un user_id (meta real o fallback legacy).
+pub(crate) fn bc_member_id(inner: &RoomInner, user_id: &str) -> String {
+    inner
+        .bc
+        .members_meta
+        .get(user_id)
+        .map(|m| m.member_id.clone())
+        .unwrap_or_else(|| BcMemberMeta::legacy_for_user(user_id, 0).member_id)
 }
 
 // --------------------------- Snapshot → wire JSON ---------------------------
@@ -376,13 +455,9 @@ fn playback_wire(inner: &RoomInner, now_ms: i64) -> bitchord::PlaybackWire {
         position_ms,
         anchor_ms,
         effective_position_ms: live.position,
-        updated_by: (!state.host_id.is_empty()).then(|| state.host_id.clone()),
-        started_by: (!state.host_id.is_empty()).then(|| state.host_id.clone()),
-        started_by_name: state
-            .users
-            .iter()
-            .find(|u| u.user_id == state.host_id)
-            .map(|u| u.username.clone()),
+        updated_by: inner.bc.updated_by.clone(),
+        started_by: inner.bc.started_by.clone(),
+        started_by_name: inner.bc.started_by_name.clone(),
         autoplay_enabled: inner.bc.autoplay_enabled,
         updated_at_ms: state.last_update,
     }
@@ -417,7 +492,11 @@ fn members_wire(
                 .map(|m| m.member_id.clone())
                 .unwrap_or_default(),
             user_id: u.user_id.clone(),
-            display_name: u.username.clone(),
+            display_name: metas
+                .get(&u.user_id)
+                .map(|m| m.display_name.clone())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| u.username.clone()),
             avatar_url: metas.get(&u.user_id).and_then(|m| m.avatar_url.clone()),
             is_host: u.is_host,
             connected: u.is_connected,
@@ -427,7 +506,7 @@ fn members_wire(
                 .unwrap_or_default(),
             last_seen_ms: metas
                 .get(&u.user_id)
-                .map(|m| m.joined_at_ms)
+                .map(|m| m.last_seen_ms)
                 .unwrap_or_default(),
         })
         .collect()
@@ -439,11 +518,16 @@ fn party_wire(inner: &RoomInner, metas: &HashMap<String, BcMemberMeta>, now_ms: 
         // muestra tal cual); el canónico completo viaja en `fullCode`.
         code: alias_of(&inner.state.room_code).to_string(),
         full_code: inner.state.room_code.clone(),
-        created_at_ms: metas
-            .values()
-            .map(|m| m.joined_at_ms)
-            .min()
-            .unwrap_or(now_ms),
+        created_at_ms: if inner.bc.created_at_ms > 0 {
+            inner.bc.created_at_ms
+        } else {
+            metas
+                .values()
+                .map(|m| m.joined_at_ms)
+                .filter(|t| *t > 0)
+                .min()
+                .unwrap_or(now_ms)
+        },
         max_members: effective_max_members(inner),
         host_only_control: inner.bc.host_only_control,
         members: members_wire(inner, metas),
@@ -526,33 +610,34 @@ impl Server {
                 return json_error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_json", &message);
             }
         };
-        let Ok(display_name) = validate_join_body(&body) else {
-            return json_error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "validation_error",
-                "displayName must be 1–80 characters.",
-            );
+        let valid = match validate_join_body(&body) {
+            Ok(valid) => valid,
+            Err(message) => {
+                return json_error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "validation_error",
+                    message,
+                );
+            }
         };
-        if let Some(max_members) = body.max_members
-            && !(BC_MAX_MEMBERS_MIN..=BC_MAX_MEMBERS_MAX).contains(&max_members)
-        {
-            return json_error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "validation_error",
-                "maxMembers must be between 2 and 10.",
-            );
-        }
-        let client =
-            match self.bc_client_for_rest(&display_name, body.avatar_url.clone(), None, &source) {
-                Some(client) => client,
-                None => {
-                    return json_error(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "server_full",
-                        "The party server is busy. Please try again in a few minutes.",
-                    );
-                }
-            };
+        let display_name = valid.display_name.clone();
+        // userId de create preservado como el Go (ronda 24): antes se
+        // generaba uno y el `you.userId` no era el del dispositivo.
+        let client = match self.bc_client_for_rest(
+            &display_name,
+            valid.avatar_url.clone(),
+            Some(&valid.user_id),
+            &source,
+        ) {
+            Some(client) => client,
+            None => {
+                return json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "server_full",
+                    "The party server is busy. Please try again in a few minutes.",
+                );
+            }
+        };
         let request = wire::encode_envelope(
             MSG_TYPE_CREATE_ROOM,
             pb::CreateRoomPayload {
@@ -605,6 +690,8 @@ impl Server {
             // para que joins posteriores del mismo protocolo se autoaprueben.
             client.mark_bitchord();
             let mut inner = room.inner.write();
+            let created_at_ms = inner.bc.created_at_ms;
+            let members_meta = std::mem::take(&mut inner.bc.members_meta);
             inner.bc = BcRoomExt {
                 max_members: body
                     .max_members
@@ -613,8 +700,18 @@ impl Server {
                 host_only_control: false,
                 autoplay_enabled: body.autoplay_enabled.unwrap_or(false),
                 last_activity_ms: self.now_ms(),
+                members_meta,
+                created_at_ms,
                 ..BcRoomExt::for_new_room()
             };
+            ensure_bc_meta(
+                &mut inner,
+                &client.id(),
+                self.now_ms(),
+                Some(&valid.display_name),
+                Some(valid.avatar_url.clone()),
+                Some(&valid.device_id),
+            );
             if let Some(autoplay) = body.autoplay_enabled {
                 inner.bc.autoplay_enabled = autoplay;
             }
@@ -649,21 +746,37 @@ impl Server {
     }
 
     fn bc_metas(&self, inner: &RoomInner) -> HashMap<String, BcMemberMeta> {
-        let mut metas = HashMap::new();
-        for client in inner.clients() {
-            let identity = client.identity.read();
-            metas.insert(
-                identity.id.clone(),
-                BcMemberMeta::for_user(&identity.id, inner.state.last_update, None),
-            );
-        }
-        for (id, session) in &inner.disconnected {
-            metas.insert(
-                id.clone(),
-                BcMemberMeta::for_user(id, session.disconnect_at.unix_ms(), None),
-            );
+        let mut metas = inner.bc.members_meta.clone();
+        for user in &inner.state.users {
+            metas.entry(user.user_id.clone()).or_insert_with(|| {
+                let joined = inner
+                    .disconnected
+                    .get(&user.user_id)
+                    .map(|s| s.disconnect_at.unix_ms())
+                    .unwrap_or(inner.state.last_update);
+                BcMemberMeta::legacy_for_user(&user.user_id, joined)
+            });
         }
         metas
+    }
+
+    /// Actualiza la meta real tras un join/rejoin BitChord con éxito:
+    /// avatar/nombre/device del body y lastSeen (ronda 24).
+    fn bc_touch_meta(&self, room: &crate::server::Room, user_id: &str, valid: &ValidatedJoin) {
+        let mut inner = room.inner.write();
+        ensure_bc_meta(
+            &mut inner,
+            user_id,
+            self.now_ms(),
+            Some(&valid.display_name),
+            Some(valid.avatar_url.clone()),
+            Some(&valid.device_id),
+        );
+        if let Some(user) = inner.state.users.iter_mut().find(|u| u.user_id == user_id) {
+            user.username = sanitize_string(&valid.display_name, MAX_USERNAME_LENGTH);
+        }
+        drop(inner);
+        self.mark_dirty(room);
     }
 
     /// Crea un `Client` interno (sin socket) para una operación REST; se
@@ -699,19 +812,55 @@ impl Server {
     }
 }
 
-fn validate_join_body(body: &JoinRequestBody) -> Result<String, ()> {
-    let name = body.display_name.as_deref().unwrap_or("");
-    let cleaned = sanitize_string(name, MAX_USERNAME_LENGTH);
-    if cleaned.is_empty() || name.len() > 80 {
-        return Err(());
+/// Body create/join validado como el `Validate` del Go (ronda 24):
+/// userId/deviceId obligatorios 1–128, displayName trim 1–80 (bytes,
+/// rechazo en vez de truncar a 50), avatar vacío = ausente, maxMembers
+/// 2–10 también en join. Mensaje específico por campo.
+pub(crate) struct ValidatedJoin {
+    pub display_name: String,
+    pub avatar_url: Option<String>,
+    pub user_id: String,
+    pub device_id: String,
+}
+
+fn validate_join_body(body: &JoinRequestBody) -> Result<ValidatedJoin, &'static str> {
+    let user_id = body.user_id.as_deref().unwrap_or_default().trim();
+    if user_id.is_empty() || user_id.len() > 128 {
+        return Err("userId must be between 1 and 128 characters");
     }
-    if let Some(avatar) = body.avatar_url.as_deref()
-        && (!(avatar.starts_with("http://") || avatar.starts_with("https://"))
-            || avatar.len() > 1000)
+    let device_id = body.device_id.as_deref().unwrap_or_default().trim();
+    if device_id.is_empty() || device_id.len() > 128 {
+        return Err("deviceId must be between 1 and 128 characters");
+    }
+    let name = body.display_name.as_deref().unwrap_or_default().trim();
+    if name.is_empty() || name.len() > 80 {
+        return Err("displayName must be between 1 and 80 characters");
+    }
+    let display_name = sanitize_string(name, 80);
+    if display_name.is_empty() {
+        return Err("displayName must be between 1 and 80 characters");
+    }
+    let avatar = body.avatar_url.as_deref().unwrap_or_default().trim();
+    let avatar_url = if avatar.is_empty() {
+        None
+    } else if avatar.len() > 1000
+        || !(avatar.starts_with("http://") || avatar.starts_with("https://"))
     {
-        return Err(());
+        return Err("avatarUrl must be an http(s) URL of at most 1000 characters");
+    } else {
+        Some(avatar.to_owned())
+    };
+    if let Some(max_members) = body.max_members
+        && !(BC_MAX_MEMBERS_MIN..=BC_MAX_MEMBERS_MAX).contains(&max_members)
+    {
+        return Err("maxMembers must be between 2 and 10");
     }
-    Ok(cleaned)
+    Ok(ValidatedJoin {
+        display_name,
+        avatar_url,
+        user_id: user_id.to_owned(),
+        device_id: device_id.to_owned(),
+    })
 }
 
 // --------------------------- join / leave / snapshot -------------------------
@@ -729,6 +878,29 @@ impl Server {
         raw_code: &str,
         source: String,
     ) -> Response<Body> {
+        // Orden del Go (ronda 24): decode + Validate ANTES de resolver
+        // la sala (un body inválido da 422 aunque el código no exista).
+        let bytes = match read_body(request).await {
+            Ok(bytes) => bytes,
+            Err(response) => return response,
+        };
+        let body = match JoinRequestBody::parse(&bytes) {
+            Ok(body) => body,
+            Err(message) => {
+                return json_error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_json", &message);
+            }
+        };
+        let valid = match validate_join_body(&body) {
+            Ok(valid) => valid,
+            Err(message) => {
+                return json_error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "validation_error",
+                    message,
+                );
+            }
+        };
+        let display_name = valid.display_name.clone();
         // Alias de 6 (o canónico de 8) → sala viva por prefijo único.
         // Límite de alias (ronda 21): 3 fallos/fuente/10 min → 429; el
         // rejoin con token válido del asiento está exento.
@@ -780,23 +952,6 @@ impl Server {
                 );
             }
         };
-        let bytes = match read_body(request).await {
-            Ok(bytes) => bytes,
-            Err(response) => return response,
-        };
-        let body = match JoinRequestBody::parse(&bytes) {
-            Ok(body) => body,
-            Err(message) => {
-                return json_error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_json", &message);
-            }
-        };
-        let Ok(display_name) = validate_join_body(&body) else {
-            return json_error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "validation_error",
-                "displayName must be 1–80 characters.",
-            );
-        };
         let rejoin_token = bearer_token(request.headers());
         // Rejoin con token válido de sesión desconectada → reconnect del núcleo.
         if !rejoin_token.is_empty() {
@@ -806,7 +961,7 @@ impl Server {
             {
                 let client = match self.bc_client_for_rest(
                     &display_name,
-                    body.avatar_url.clone(),
+                    valid.avatar_url.clone(),
                     None,
                     &source,
                 ) {
@@ -830,6 +985,7 @@ impl Server {
                 );
                 self.handle_message(&client, request, self.now_ms()).await;
                 if client.room().is_some() {
+                    self.bc_touch_meta(&room, &session.user_id, &valid);
                     let now = self.now_ms();
                     let (party, you) = {
                         let room = client.room().unwrap();
@@ -862,11 +1018,7 @@ impl Server {
         }
         // Rejoin con token de asiento VIVO: devuelve el snapshot sin
         // expulsar a nadie (el token es la prueba; el userId no).
-        let requested_id = body
-            .user_id
-            .as_deref()
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned);
+        let requested_id = Some(valid.user_id.clone());
         if !rejoin_token.is_empty() {
             let active = self
                 .registry
@@ -875,9 +1027,11 @@ impl Server {
                 .get(&rejoin_token)
                 .cloned()
                 .filter(|c| c.room().is_some_and(|r| r.code == code));
-            if let Some(active) = active
-                && requested_id.as_deref().is_none_or(|id| id == active.id())
-            {
+            if let Some(active) = active {
+                // El token es la prueba (ronda 17); el userId del body
+                // puede haber cambiado en el dispositivo (Go rejoin por
+                // deviceId) y no debe denegar un token válido.
+                self.bc_touch_meta(&room, &active.id(), &valid);
                 let now = self.now_ms();
                 let (party, you) = {
                     let inner = room.inner.read();
@@ -922,6 +1076,9 @@ impl Server {
                 );
             }
         }
+        // Meta real desde la solicitud (avatar/nombre/device): si el
+        // anfitrión aprueba, joinedAt es el de la solicitud.
+        self.bc_touch_meta(&room, &valid.user_id, &valid);
         // Unión nueva: join_room sobre el núcleo; la aprobación depende del
         // anfitrión. BitChord no tiene prompt de aprobación en su protocolo:
         // con anfitrión BitChord el servidor autoaprueba (paridad Go). Con
@@ -931,7 +1088,7 @@ impl Server {
         // unido» solo llega tras la aprobación real.
         let client = match self.bc_client_for_rest(
             &display_name,
-            body.avatar_url.clone(),
+            valid.avatar_url.clone(),
             requested_id.as_deref(),
             &source,
         ) {
@@ -1299,8 +1456,8 @@ impl Server {
                 .map(|u| u.username.clone())
                 .unwrap_or_default(),
             "memberCount": member_count,
-            "maxMembers": MAX_CLIENTS_PER_ROOM,
-            "isFull": member_count >= MAX_CLIENTS_PER_ROOM,
+            "maxMembers": effective_max_members(&inner),
+            "isFull": member_count >= effective_max_members(&inner) as usize,
             "members": members,
         });
         json_response(StatusCode::OK, serde_json::to_vec(&body).unwrap())
@@ -1722,6 +1879,13 @@ fn enqueue_json(client: &Client, frame: &impl serde::Serialize) -> bool {
 
 /// Procesa un frame JSON entrante de BitChord.
 async fn dispatch_json(server: &Arc<Server>, client: &Arc<Client>, data: &[u8], received_at: i64) {
+    // lastSeen real (ronda 24): cada frame que pasa el presupuesto.
+    if let Some(room) = client.room() {
+        let mut inner = room.inner.write();
+        if let Some(meta) = inner.bc.members_meta.get_mut(&client.id()) {
+            meta.last_seen_ms = received_at;
+        }
+    }
     let Some(frame) = bitchord::incoming_frame(data) else {
         // Frames desconocidos se ignoran en silencio (comportamiento Go).
         return;
@@ -2611,19 +2775,16 @@ pub fn translate_membership_broadcast(clients: &[Arc<Client>], kind: &str) {
 /// Versión libre de `Server::bc_metas` para puntos sin acceso a `&Server`
 /// (broadcasts del núcleo): los joined_at salen del estado de la sala.
 pub(crate) fn bc_member_metas(inner: &RoomInner) -> HashMap<String, BcMemberMeta> {
-    let mut metas = HashMap::new();
-    for client in inner.clients() {
-        let identity = client.identity.read();
-        metas.insert(
-            identity.id.clone(),
-            BcMemberMeta::for_user(&identity.id, inner.state.last_update, None),
-        );
-    }
-    for (id, session) in &inner.disconnected {
-        metas.insert(
-            id.clone(),
-            BcMemberMeta::for_user(id, session.disconnect_at.unix_ms(), None),
-        );
+    let mut metas = inner.bc.members_meta.clone();
+    for user in &inner.state.users {
+        metas.entry(user.user_id.clone()).or_insert_with(|| {
+            let joined = inner
+                .disconnected
+                .get(&user.user_id)
+                .map(|s| s.disconnect_at.unix_ms())
+                .unwrap_or(inner.state.last_update);
+            BcMemberMeta::legacy_for_user(&user.user_id, joined)
+        });
     }
     metas
 }
@@ -3171,5 +3332,58 @@ pub fn welcome_frame(
         you,
         party: party_wire(inner, metas, now),
         server_ms: now,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validacion_join_como_go() {
+        let body = |json: serde_json::Value| {
+            JoinRequestBody::parse(&serde_json::to_vec(&json).unwrap()).unwrap()
+        };
+        let ok = body(serde_json::json!({
+            "userId": " u1 ", "deviceId": "d1", "displayName": " Ana ",
+            "avatarUrl": "  ", "maxMembers": 5
+        }));
+        let valid = validate_join_body(&ok).unwrap();
+        assert_eq!(valid.user_id, "u1");
+        assert_eq!(valid.display_name, "Ana");
+        assert!(valid.avatar_url.is_none());
+        for (json, message) in [
+            (
+                serde_json::json!({"deviceId":"d","displayName":"A"}),
+                "userId must be between 1 and 128 characters",
+            ),
+            (
+                serde_json::json!({"userId":"u","displayName":"A"}),
+                "deviceId must be between 1 and 128 characters",
+            ),
+            (
+                serde_json::json!({"userId":"u","deviceId":"d","displayName":"x".repeat(81)}),
+                "displayName must be between 1 and 80 characters",
+            ),
+            (
+                serde_json::json!({"userId":"u","deviceId":"d","displayName":"A","avatarUrl":"ftp://x"}),
+                "avatarUrl must be an http(s) URL of at most 1000 characters",
+            ),
+            (
+                serde_json::json!({"userId":"u","deviceId":"d","displayName":"A","maxMembers":99}),
+                "maxMembers must be between 2 and 10",
+            ),
+        ] {
+            assert_eq!(validate_join_body(&body(json)).err(), Some(message));
+        }
+    }
+
+    #[test]
+    fn member_id_aleatorio_por_membresia() {
+        let a = BcMemberMeta::new(1, None, "A");
+        let b = BcMemberMeta::new(1, None, "A");
+        assert_eq!(a.member_id.len(), 16);
+        assert!(a.member_id.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a.member_id, b.member_id);
     }
 }

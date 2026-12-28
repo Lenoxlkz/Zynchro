@@ -384,6 +384,24 @@ fn mutate(
             ext.speed = 1.0;
         }
     }
+    // Atribución BitChord (ronda 24): updatedBy en toda mutación de
+    // playback/cola; startedBy solo al elegir pista nueva.
+    {
+        let member_id = crate::bitchord_api::bc_member_id(inner, &client.id());
+        inner.bc.updated_by = Some(member_id.clone());
+        if matches!(p.action.as_str(), ACTION_CHANGE_TRACK | ACTION_SKIP_NEXT) {
+            inner.bc.started_by = Some(member_id);
+            inner.bc.started_by_name = Some(
+                inner
+                    .bc
+                    .members_meta
+                    .get(&client.id())
+                    .map(|m| m.display_name.clone())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| client.identity.read().username.clone()),
+            );
+        }
+    }
     Ok(Some(PlaybackAction {
         action: p.action,
         track_id: p.track_id,

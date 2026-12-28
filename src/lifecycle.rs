@@ -111,6 +111,7 @@ pub(crate) fn remove_user_data(inner: &mut RoomInner, id: &str) {
     if let Some(ext) = &mut inner.mochy {
         ext.forget_member(id);
     }
+    inner.bc.members_meta.remove(id);
     inner.notices.remove(id);
     inner
         .suggestions

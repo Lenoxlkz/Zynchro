@@ -17,7 +17,7 @@ registro.
 2. [Mapa del código](#mapa-del-código)
 3. [Cómo se fusionaron los tres protocolos](#cómo-se-fusionaron-los-tres-protocolos)
 4. [Cómo funciona (detalle)](#cómo-funciona-detalle)
-5. [Inventario de pruebas (286 en verde)](#inventario-de-pruebas-286-en-verde)
+5. [Inventario de pruebas (288 en verde)](#inventario-de-pruebas-288-en-verde)
 6. [Registro de correcciones](#registro-de-correcciones-causa-raíz--arreglo--test)
 7. [Despliegue (resumen operativo)](#despliegue-resumen-operativo)
 8. [Convenciones](#convenciones)
@@ -212,7 +212,7 @@ detalle técnico de cómo funciona el servidor.)
   de sesión del núcleo; persisten en `redb` y valen para reconnect y
   rejoin (BitChord/Mochy vía `memberId`).
 
-## Inventario de pruebas (286 en verde)
+## Inventario de pruebas (288 en verde)
 
 `cargo test --all` — CI ejecuta además `fmt --check`, `clippy -D warnings`,
 la suite completa y un smoke de Docker (`/healthz` con `PORT` inyectado)
@@ -237,7 +237,7 @@ en cada push.
 | `democracy_suggestions` | 6 | ronda 19: invitado Metrolist democracia/host-only, host_sequence envenenado, sugerencia a anfitrión BitChord con ambos flags, avisos a autores BitChord/Mochy, failover con join+sugerencia pendientes |
 | `mochy_fidelity` | 8 | ronda 20: play/barrera con generación, size cupo+settings, end cross-protocolo, spectate/pos/asientos/kick, next+cola núcleo, burst, hello-timeout |
 | `ronda21_persistencia_limites` | 7 | ronda 21: reinicio conserva extensiones y pausa sala sonando, sala vieja defaults, límite alias 3/10 min + reset, lead 350/pausa inmediata, gracia BitChord 45 s, rate-limit frames |
-| unitarias en crate | 54 | códigos, wire, modelos, timer idle JSON, cola JSON bytes/desalojo/aborto, limitador deslizante |
+| unitarias en crate | 56 | códigos, wire, modelos, timer idle JSON, cola JSON bytes/desalojo/aborto, limitador deslizante |
 | `docker` (job CI) | — | construye la imagen y comprueba `/healthz` con `PORT` inyectado |
 
 ## Registro de correcciones (causa raíz → arreglo → test)
@@ -312,6 +312,27 @@ limpieza de documentación.
     source of metroserver (fork)…» desaparecieron: el origen quedó
     descrito como ejemplo de arquitectura, no como base de
     funcionamiento.
+25. **BitChord: identidad, atribución y validación (ronda 24,
+    pendientes menores)** — metas reales por miembro persistidas en
+    redb: `memberId` aleatorio 16 hex por membresía (antes hash
+    determinista del userId, igual en todas las salas), `avatarUrl`
+    conservado y comunicado (antes se descartaba al crear el cliente
+    REST), nombre BC hasta 80, `joinedAtMs`/`lastSeenMs`/
+    `createdAtMs` reales (antes fabricados desde last_update).
+    Atribución como el Go: `updatedBy` = memberId de quien tocó
+    playback/cola, `startedBy`/`startedByName` solo al elegir pista
+    y con snapshot que sobrevive a la salida; nulos explícitos en
+    track/updatedBy/startedBy/avatarUrl. Validación create/join como
+    el `Validate` del Go: userId/deviceId obligatorios 1–128,
+    displayName trim 1–80 con rechazo (no truncado silencioso a 50),
+    avatar vacío = ausente, maxMembers validado también en join,
+    decode+validación antes de resolver la sala, mensajes por campo.
+    `userId` de create preservado como el Go. Rejoin actualiza
+    nombre/avatar/device; token válido no se deniega por userId
+    cambiado. Preview reporta el cupo efectivo (antes 100 fijo).
+    Desviación que queda: la clave de rejoin sigue siendo
+    token+asiento (no deviceId+token del Go); deviceId se valida y
+    guarda. Tests: 2 unitarias nuevas. Suite: 286→288.
 24. **Mochy: speed cross-protocolo y restos (ronda 23, pendientes
     menores)** — la speed del anfitrión Mochy vive en el núcleo
     (`RoomState.speed`, persistida y adoptada desde la extensión en

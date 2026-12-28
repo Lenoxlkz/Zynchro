@@ -712,6 +712,28 @@ impl PersistenceSnapshot {
                         queue_seq: self.bc.queue_seq,
                         last_activity_ms: self.bc.last_activity_ms,
                         played_ids: self.bc.played_ids.iter().cloned().collect(),
+                        members_meta: self
+                            .bc
+                            .members_meta
+                            .into_iter()
+                            .map(|(id, m)| {
+                                (
+                                    id,
+                                    PersistentBcMember {
+                                        member_id: m.member_id,
+                                        avatar_url: m.avatar_url,
+                                        display_name: m.display_name,
+                                        device_id: m.device_id,
+                                        joined_at_ms: m.joined_at_ms,
+                                        last_seen_ms: m.last_seen_ms,
+                                    },
+                                )
+                            })
+                            .collect(),
+                        created_at_ms: self.bc.created_at_ms,
+                        updated_by: self.bc.updated_by,
+                        started_by: self.bc.started_by,
+                        started_by_name: self.bc.started_by_name,
                     }),
                     mochy: self.mochy.map(|ext| PersistentMochyExt {
                         size: ext.size,
@@ -1115,6 +1137,33 @@ impl Server {
                         }
                         ids.into_iter().collect()
                     },
+                    members_meta: saved_bc
+                        .members_meta
+                        .iter()
+                        .filter(|(id, _)| !id.is_empty() && id.len() <= 128)
+                        .take(128)
+                        .map(|(id, m)| {
+                            (
+                                id.clone(),
+                                crate::bitchord_api::BcMemberMeta {
+                                    member_id: validation::sanitize_string(&m.member_id, 64),
+                                    avatar_url: m.avatar_url.clone().filter(|a| {
+                                        a.len() <= 1000
+                                            && (a.starts_with("http://")
+                                                || a.starts_with("https://"))
+                                    }),
+                                    display_name: validation::sanitize_string(&m.display_name, 80),
+                                    device_id: validation::sanitize_string(&m.device_id, 128),
+                                    joined_at_ms: m.joined_at_ms.max(0),
+                                    last_seen_ms: m.last_seen_ms.max(0),
+                                },
+                            )
+                        })
+                        .collect(),
+                    created_at_ms: saved_bc.created_at_ms.max(0),
+                    updated_by: saved_bc.updated_by.clone(),
+                    started_by: saved_bc.started_by.clone(),
+                    started_by_name: saved_bc.started_by_name.clone(),
                 },
                 None => crate::bitchord_api::BcRoomExt::default(),
             };

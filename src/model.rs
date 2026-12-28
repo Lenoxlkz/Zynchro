@@ -644,6 +644,32 @@ pub struct PersistentBcExt {
     pub last_activity_ms: i64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub played_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub members_meta: BTreeMap<String, PersistentBcMember>,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub created_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by_name: Option<String>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersistentBcMember {
+    pub member_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device_id: String,
+    pub joined_at_ms: i64,
+    pub last_seen_ms: i64,
+}
+fn is_zero_i64(value: &i64) -> bool {
+    *value == 0
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
