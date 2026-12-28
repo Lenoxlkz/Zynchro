@@ -900,20 +900,26 @@ async fn e2e_metro_host_bitchord_guest() {
         }
     }
     assert_eq!(state["playback"]["track"]["videoId"], "trkMB");
-    // queueAdd del invitado BC → sugerencia al host Metrolist (invariante
-    // Metrolist: solo el host cambia la pista).
+    // queueAdd del invitado BC en democracia (ronda 19) -> entra directo
+    // a la cola y el host Metrolist lo ve como sync_queue del nucleo.
     guest
         .send(Message::Text(
-            r#"{"type":"control","action":"queueAdd","track":{"videoId":"trkMS","title":"Song MS","durationMs":120000}}"#
-                .into(),
+            r#"{"type":"control","action":"queueAdd","track":{"videoId":"trkMS","title":"Song MS","durationMs":120000}}"#.into(),
         ))
         .await
         .unwrap();
-    let received: pb::SuggestionReceivedPayload = ws_type(&mut host, MSG_TYPE_SUGGESTION_RECEIVED)
-        .await
-        .decode_payload()
-        .unwrap();
-    assert_eq!(received.track_info.unwrap().id, "trkMS");
+    let added = loop {
+        let frame = ws_type(&mut host, MSG_TYPE_SYNC_PLAYBACK).await;
+        let action: pb::PlaybackActionPayload = frame.decode_payload().unwrap();
+        if action.action == ACTION_SYNC_QUEUE || action.action == ACTION_QUEUE_ADD {
+            break action;
+        }
+    };
+    assert!(
+        added.queue.iter().any(|t| t.id == "trkMS")
+            || added.track_info.as_ref().is_some_and(|t| t.id == "trkMS"),
+        "la pista del invitado debe estar en la cola: {added:?}"
+    );
     host.close(None).await.unwrap();
     guest.close(None).await.unwrap();
     running.stop().await;

@@ -7,6 +7,7 @@ use crate::{
     validation::*,
     wire::{self, DecodedRequest, PlaybackAction, pb},
 };
+use prost::Message as _;
 use std::{
     sync::{Arc, atomic::Ordering},
     time::Instant,
@@ -79,8 +80,13 @@ fn mutate(
     mut p: pb::PlaybackActionPayload,
     now: i64,
     client: &Client,
+    is_host: bool,
 ) -> AppResult<Option<PlaybackAction>> {
-    if p.host_sequence > 0 && p.host_sequence <= inner.last_host_sequence {
+    // `host_sequence` es solo del anfitrión (ronda 19): un invitado en
+    // democracia controla directo, pero su secuencia se ignora — antes
+    // un invitado con host_sequence=u64::MAX envenenaba la sala y el
+    // anfitrión quedaba en `stale_action` para siempre.
+    if is_host && p.host_sequence > 0 && p.host_sequence <= inner.last_host_sequence {
         return Err(error(
             "stale_action",
             "Playback action is older than one already applied",
@@ -293,7 +299,7 @@ fn mutate(
         }
         action => return Err(error("unknown_action", format!("Unknown action: {action}"))),
     }
-    if p.host_sequence > 0 {
+    if is_host && p.host_sequence > 0 {
         inner.last_host_sequence = p.host_sequence;
     }
     inner.state.revision = inner.state.revision.wrapping_add(1);
@@ -349,13 +355,21 @@ impl Server {
         let room = client
             .room()
             .ok_or_else(|| error("not_in_room", "You are not in a room"))?;
-        // `MayControl` del backend Go de BitChord: el host siempre puede; un
-        // invitado puede mientras el anfitrión no haya activado
-        // `hostOnlyControl` para la sala (flag de la extensión BitChord; el
-        // núcleo Metrolist puro solo conoce al host). El chequeo va antes del
-        // decode para no decodificar colas de mensajes no autorizados.
-        let may_control = |inner: &RoomInner| inner.is_host(client) || !inner.bc.host_only_control;
-        if !may_control(&room.inner.read()) {
+        // Democracia híbrida (ronda 19): por defecto (`host_only_control`
+        // false) cualquier invitado controla directo, también Metrolist.
+        // Con host-only, el invitado BitChord/Mochy rebota en su adaptador
+        // (o sugiere según la cara del anfitrión) y aquí queda el respaldo
+        // `not_host`; el invitado Metrolist que pide una pista
+        // (change_track/queue_add/skip_next) se desvía a sugerencia: banner
+        // con anfitrión Metrolist, lista con Mochy, rechazo visible con
+        // BitChord. El chequeo va antes del decode para no decodificar
+        // colas de mensajes no autorizados, salvo el desvío Metrolist, que
+        // necesita la pista del payload.
+        let (is_host, host_only) = {
+            let inner = room.inner.read();
+            (inner.is_host(client), inner.host_only_control())
+        };
+        if !is_host && host_only && (client.is_bitchord() || client.is_mochy()) {
             return Err(error("not_host", "Only the host can control playback"));
         }
         let mut p = request
@@ -368,14 +382,46 @@ impl Server {
             return Err(error("invalid_track_id", "Track ID is invalid"));
         }
         p.queue_title = sanitize_string(&p.queue_title, MAX_TRACK_TITLE_LENGTH);
+        if !is_host && host_only {
+            // Invitado Metrolist en host-only: la pista pedida se sugiere.
+            let suggested = match p.action.as_str() {
+                ACTION_CHANGE_TRACK | ACTION_QUEUE_ADD => p.track_info.clone(),
+                ACTION_SKIP_NEXT => room
+                    .inner
+                    .read()
+                    .state
+                    .queue()
+                    .first()
+                    .map(|t| pb::TrackInfo::from(&t.to_info())),
+                _ => None,
+            };
+            let Some(track_info) = suggested else {
+                return Err(error("not_host", "Only the host can control playback"));
+            };
+            let suggest = wire::DecodedRequest {
+                msg_type: MSG_TYPE_SUGGEST_TRACK.into(),
+                payload: pb::SuggestTrackPayload {
+                    track_info: Some(track_info),
+                }
+                .encode_to_vec()
+                .into(),
+                request_id: 0,
+            };
+            let mut context = RequestContext {
+                request_id: 0,
+                replied: false,
+            };
+            return self.suggest_track(client, &suggest, &mut context).await;
+        }
         let _gate = room.sync_gate.lock().await;
         let (payload, clients) = {
             let mut inner = room.inner.write();
-            if !may_control(&inner) {
+            if !inner.may_control(client) {
                 return Err(error("not_host", "Only the host can control playback"));
             }
+            let is_host = inner.is_host(client);
             let queue_before = crate::bitchord_api::bc_queue_signature(&inner);
-            let Some(mut payload) = mutate(&mut inner, p, self.now_ms(), client)? else {
+            let Some(mut payload) = mutate(&mut inner, p, self.now_ms(), client, is_host)? else {
                 return Ok(());
             };
             if let Some(flags) = autoplay_hint {

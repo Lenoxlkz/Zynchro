@@ -51,6 +51,20 @@ pub struct RoomInner {
     // el resto de extensiones de protocolo).
     pub mochy: Option<crate::mochy_api::MochyRoomExt>,
 }
+/// Cara (protocolo) del anfitrión actual de una sala. La matriz de
+/// democracia de la ronda 19 depende de ella: cada app anfitriona tiene
+/// una vía distinta para recibir sugerencias (banner Metrolist, lista
+/// Mochy, ninguna en BitChord) y para aprobar joins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostFace {
+    Metrolist,
+    BitChord,
+    Mochy,
+    /// Sin anfitrión conectado (desconectado en gracia o sala sin host):
+    /// joins y sugerencias quedan pendientes hasta el failover/reclaim.
+    None,
+}
+
 impl RoomInner {
     pub fn active(&self, client: &Arc<Client>) -> bool {
         let identity = client.identity.read();
@@ -65,6 +79,31 @@ impl RoomInner {
     }
     pub fn clients(&self) -> Vec<Arc<Client>> {
         self.clients.values().cloned().collect()
+    }
+    /// Flag generalizado «solo el anfitrión controla» (ronda 19). Vive en
+    /// la extensión BitChord por historia —su `setHostOnlyControl` es la
+    /// única vía nativa de activación—, pero se respeta cross-protocolo
+    /// sea quien sea el anfitrión y sobrevive a transferencias/failover.
+    /// Por defecto `false`: democracia (el invitado controla directo).
+    pub fn host_only_control(&self) -> bool {
+        self.bc.host_only_control
+    }
+    /// `MayControl` generalizado: el anfitrión siempre; un invitado solo
+    /// en democracia (`host_only_control == false`).
+    pub fn may_control(&self, client: &Arc<Client>) -> bool {
+        self.is_host(client) || !self.bc.host_only_control
+    }
+    /// Cara del anfitrión conectado; `None` si está desconectado/ausente.
+    pub fn host_face(&self) -> HostFace {
+        if self.host_disconnected_at.is_some() {
+            return HostFace::None;
+        }
+        match &self.host {
+            Some(host) if host.is_bitchord() => HostFace::BitChord,
+            Some(host) if host.is_mochy() => HostFace::Mochy,
+            Some(_) => HostFace::Metrolist,
+            None => HostFace::None,
+        }
     }
     pub fn members(&self) -> usize {
         self.clients.len() + self.disconnected.len()

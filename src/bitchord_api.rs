@@ -16,7 +16,7 @@ use crate::{
     codes::{alias_of, is_valid_code, normalize_code, resolve_alias},
     config::*,
     model::*,
-    server::{RoomInner, Server, error, generate_id, wall_ms},
+    server::{HostFace, RoomInner, Server, error, generate_id, wall_ms},
     validation::sanitize_string,
     wire::{self, pb},
 };
@@ -1660,18 +1660,81 @@ fn bc_error(client: &Client, code: &str, message: &str) {
     );
 }
 
-/// `MayControl` del Go: el anfitrión siempre; los demás salvo
-/// `hostOnlyControl`. Se comprueba ANTES de traducir la acción (ronda 18:
-/// `queueMove`, `setAutoplay` y la ruta de sugerencia lo saltaban y un
-/// invitado bloqueado reordenaba la cola, cambiaba el autoplay o sugería
-/// igualmente). Sin sala no hay nada que bloquear: el núcleo responderá
-/// `not_in_room`.
-fn bc_may_control(client: &Arc<Client>) -> bool {
+/// Aviso de sugerencia resuelta traducido al autor BitChord (ronda 19):
+/// BitChord no tiene sugerencias nativas, así que el aviso del núcleo
+/// (Protobuf) se perdía. Aprobada → frame `activity` visible en su feed
+/// (la cola actualizada viaja aparte en `queue`); rechazada → frame
+/// `error` con código `suggestion_rejected`, visible en su UI.
+pub(crate) fn bc_send_suggestion_notice(
+    client: &Client,
+    approved: bool,
+    suggestion_id: &str,
+    track_title: &str,
+    reason: &str,
+    now_ms: i64,
+) -> bool {
+    if approved {
+        let detail = if track_title.is_empty() {
+            "Suggestion approved and queued".to_owned()
+        } else {
+            format!("Suggestion approved and queued: {track_title}")
+        };
+        enqueue_json(
+            client,
+            &ActivityFrame {
+                kind: "activity",
+                action: "suggestionApproved".into(),
+                by: client.username(),
+                detail,
+                at_ms: now_ms,
+            },
+        )
+    } else {
+        let message = if reason.is_empty() {
+            format!("Suggestion rejected ({suggestion_id}).")
+        } else {
+            reason.to_owned()
+        };
+        enqueue_json(
+            client,
+            &ErrorFrame {
+                kind: "error",
+                error: "suggestion_rejected".into(),
+                message,
+            },
+        )
+    }
+}
+
+/// Matriz de democracia para un emisor BitChord (ronda 19): (es
+/// anfitrión, host-only activo, cara del anfitrión). En democracia el
+/// invitado controla directo con cualquier anfitrión; con
+/// `hostOnlyControl` solo sugiere (setTrack/queueAdd/next) si el
+/// anfitrión es Metrolist —su banner decide— y en el resto rebota con
+/// `host_only`, como el Go.
+fn bc_control_matrix(client: &Arc<Client>) -> (bool, bool, HostFace) {
     let Some(room) = client.room() else {
-        return true;
+        return (false, false, HostFace::None);
     };
     let inner = room.inner.read();
-    inner.is_host(client) || !inner.bc.host_only_control
+    (
+        inner.is_host(client),
+        inner.host_only_control(),
+        inner.host_face(),
+    )
+}
+
+/// ¿Eco de fin de canción para un invitado BitChord con anfitrión
+/// Metrolist? (ronda 16: pista ya reproducida en la sala = estado, no
+/// intención; en democracia tampoco debe re-sonar por la vía directa).
+fn bc_is_echo(client: &Arc<Client>, track_id: &str) -> bool {
+    let Some(room) = client.room() else {
+        return false;
+    };
+    let inner = room.inner.read();
+    !inner.is_host(client)
+        && inner.host_face() == HostFace::Metrolist
+        && has_played(&inner, track_id)
 }
 
 /// Posición viva de la sala (para play/pause sin `positionMs`: el Go usa
@@ -1771,25 +1834,33 @@ async fn handle_control(
     let Some(action) = frame.action.clone() else {
         return;
     };
-    // MayControl antes que nada para reproducción, cola y autoplay: con
-    // `hostOnlyControl` un invitado recibe `host_only` y no sugiere ni
-    // aplica (ronda 18). Los controles nativos de anfitrión
-    // (setMaxMembers/setHostOnlyControl/kick) tienen su propio chequeo.
-    if matches!(
-        action.as_str(),
-        "play"
-            | "pause"
-            | "seek"
-            | "setTrack"
-            | "setQueue"
-            | "queueAdd"
-            | "queueRemove"
-            | "queueClear"
-            | "queueMove"
-            | "next"
-            | "previous"
-            | "setAutoplay"
-    ) && !bc_may_control(client)
+    // Matriz de democracia (ronda 19) antes que nada para reproducción,
+    // cola y autoplay: en democracia el invitado aplica directo; con
+    // `hostOnlyControl` sugiere solo si el anfitrión es Metrolist
+    // (setTrack/queueAdd/next → banner) y en el resto recibe
+    // `host_only` sin sugerir ni aplicar (ronda 18). Los controles
+    // nativos de anfitrión (setMaxMembers/setHostOnlyControl/kick)
+    // tienen su propio chequeo: moderación siempre solo-anfitrión.
+    let (bc_is_host, bc_host_only, bc_face) = bc_control_matrix(client);
+    if !bc_is_host
+        && bc_host_only
+        && matches!(
+            action.as_str(),
+            "play"
+                | "pause"
+                | "seek"
+                | "setTrack"
+                | "setQueue"
+                | "queueAdd"
+                | "queueRemove"
+                | "queueClear"
+                | "queueMove"
+                | "next"
+                | "previous"
+                | "setAutoplay"
+        )
+        && !(bc_face == HostFace::Metrolist
+            && matches!(action.as_str(), "setTrack" | "queueAdd" | "next"))
     {
         bc_error(
             client,
@@ -1837,12 +1908,19 @@ async fn handle_control(
                 enqueue_json(client, &error);
                 return;
             };
-            // Invariante cross-protocol: con anfitrión Metrolist un invitado
-            // BitChord no cambia la pista global — la pide como sugerencia
-            // (ver `suggest_to_metro_host`). Con anfitrión BitChord (o sin
-            // sala Metrolist) sigue el flujo Go normal.
+            // Host-only con anfitrión Metrolist: el invitado BitChord pide
+            // la pista como sugerencia (ver `suggest_to_metro_host`); en
+            // democracia cambia la pista directo, como el Go.
             if suggest_to_metro_host(server, client, std::slice::from_ref(&track)).await {
                 send_control_activity(server, client, "setTrack").await;
+                broadcast_bc_state(server, client).await;
+                send_direct_state(server, client).await;
+                return;
+            }
+            // Democracia con anfitrión Metrolist: control directo, pero el
+            // eco de fin de canción (pista ya reproducida) no re-suena —
+            // éxito sin mutación, como en la ruta de sugerencia (ronda 16).
+            if bc_is_echo(client, &track.video_id) {
                 broadcast_bc_state(server, client).await;
                 send_direct_state(server, client).await;
                 return;
@@ -1911,7 +1989,7 @@ async fn handle_control(
             autoplay_hint = Some(upcoming.iter().map(|t| t.from_autoplay).collect());
         }
         "queueAdd" => {
-            let tracks = match (frame.tracks.clone(), frame.track.clone()) {
+            let mut tracks = match (frame.tracks.clone(), frame.track.clone()) {
                 (Some(tracks), _) if !tracks.is_empty() => tracks,
                 (None, Some(track)) => vec![track],
                 _ => {
@@ -1937,6 +2015,14 @@ async fn handle_control(
             // directa a la cola).
             if suggest_to_metro_host(server, client, &tracks).await {
                 send_control_activity(server, client, "queueAdd").await;
+                broadcast_bc_state(server, client).await;
+                send_direct_state(server, client).await;
+                return;
+            }
+            // Democracia con anfitrión Metrolist: entran directo salvo los
+            // ecos de fin de canción del lote (ronda 16).
+            tracks.retain(|track| !bc_is_echo(client, &track.video_id));
+            if tracks.is_empty() {
                 broadcast_bc_state(server, client).await;
                 send_direct_state(server, client).await;
                 return;
@@ -2171,6 +2257,10 @@ async fn handle_control(
                     );
                     return;
                 }
+                // Sugerencias pendientes de otra era se resuelven con el
+                // flag nuevo (ronda 19): democracia auto-aprueba,
+                // host-only rechaza con aviso. Gate aún retenido.
+                server.resolve_suggestions_for_bc_host(&room);
             }
             let (members, max, host_only, sockets) = bc_room_members(server, &room);
             let frame_out = MembersFrame {
@@ -2500,6 +2590,8 @@ async fn handle_room_limits(
             );
             return;
         }
+        // Idem setHostOnlyControl: pendientes resueltas con el flag nuevo.
+        server.resolve_suggestions_for_bc_host(&room);
     }
     let (members, max, host_only, sockets) = bc_room_members(server, &room);
     let members_frame = MembersFrame {
@@ -2749,19 +2841,15 @@ async fn queue_step_track(
     })
 }
 
-/// Colaboración cross-protocol: cuando el emisor BitChord es un invitado y
-/// el anfitrión de la sala es un socket Metrolist, las acciones que en el
-/// protocolo Go cambian la cola o la pista (`queueAdd`, `setTrack`,
-/// `next`/`previous`) se entregan como SUGERENCIA en lugar de mutar el
-/// estado compartido. El protocolo Metrolist tiene el invariante de que
-/// SOLO el anfitrión cambia la pista: la app anfitriona ignora el
-/// CHANGE_TRACK de terceros, así que si un invitado BitChord la cambiara
-/// aquí, el anfitrión seguiría publicando PLAY con su viejo trackId y el
-/// núcleo lo rechazaría con `stale_track` cada 3 s para siempre. Como
-/// sugerencia, el ajuste «Aprobar automáticamente sugerencias» de la app
-/// anfitriona decide: la aprueba sola si está activo, o muestra el banner
-/// de sugerencia si no. Devuelve `true` cuando la(s) pista(s) se entregó
-/// como sugerencia (el flujo de la acción original no debe continuar).
+/// Colaboración cross-protocol en host-only (ronda 19): cuando el emisor
+/// BitChord es un invitado, `hostOnlyControl` está activo y el anfitrión
+/// es Metrolist, las acciones que piden pista (`queueAdd`, `setTrack`,
+/// `next`) se entregan como SUGERENCIA a su banner en lugar de mutar el
+/// estado o rebotar con `host_only`: el ajuste «Aprobar automáticamente
+/// sugerencias» de la app anfitriona decide. En democracia no se llama:
+/// el invitado controla directo (con el filtro anti-eco de la ronda 16
+/// aplicado en la vía directa). Devuelve `true` cuando la(s) pista(s) se
+/// entregó como sugerencia (la acción original no debe continuar).
 async fn suggest_to_metro_host(
     server: &Arc<Server>,
     client: &Arc<Client>,
@@ -2770,12 +2858,17 @@ async fn suggest_to_metro_host(
     let Some(room) = client.room() else {
         return false;
     };
-    // Solo invitados; el anfitrión BitChord muta su propia sala.
-    let (is_guest, host) = {
+    // Solo invitados en host-only; el anfitrión BitChord muta su propia
+    // sala y en democracia el invitado controla directo (ronda 19).
+    let (is_host, host_only, host) = {
         let inner = room.inner.read();
-        (inner.is_host(client), inner.host.clone())
+        (
+            inner.is_host(client),
+            inner.host_only_control(),
+            inner.host.clone(),
+        )
     };
-    if is_guest {
+    if is_host || !host_only {
         return false;
     }
     // Colaboración solo con anfitrión Metrolist de verdad (ni BitChord ni
@@ -2892,6 +2985,13 @@ fn broadcast_json(clients: &[Arc<Client>], frame: &impl serde::Serialize) {
 /// heartbeat de 5 s). Emite ambos frames con el mismo `server_ms` para que
 /// la línea de playhead (`positionMs + serverNow - anchorMs`) no salte.
 pub async fn notify_bc_state_and_queue(room: &crate::server::Room, now_ms: i64) {
+    notify_bc_state_and_queue_sync(room, now_ms);
+}
+
+/// Variante síncrona para rutas del núcleo que ya retienen el `sync_gate`
+/// (resolución de sugerencias/joins al cambiar de anfitrión, ronda 19):
+/// encolar frames JSON no espera nada.
+pub(crate) fn notify_bc_state_and_queue_sync(room: &crate::server::Room, now_ms: i64) {
     let members = {
         let inner = room.inner.read();
         inner

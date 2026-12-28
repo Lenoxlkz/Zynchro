@@ -17,8 +17,6 @@ use std::{
 pub(crate) struct HostChange {
     host: Option<Arc<Client>>,
     announce: Option<pb::HostChangedPayload>,
-    joins: Vec<pb::JoinRequestPayload>,
-    suggestions: Vec<Suggestion>,
     /// hostKey Mochy rotado al cambiar de anfitrión (ronda 17): la clave
     /// anterior deja de servir y el nuevo anfitrión Mochy la recibe en un
     /// frame `host`, como en LocalRoom.
@@ -78,47 +76,38 @@ pub(crate) fn assign_host(inner: &mut RoomInner, host: Option<Arc<Client>>) -> H
     } else {
         None
     };
-    let joins = inner
-        .pending_joins
-        .values()
-        .filter(|c| !c.is_closed())
-        .map(|c| pb::JoinRequestPayload {
-            user_id: c.id(),
-            username: c.username(),
-        })
-        .collect();
-    let suggestions = inner.suggestions.values().cloned().collect();
     HostChange {
         host,
         announce,
-        joins,
-        suggestions,
         mochy_host_key,
     }
 }
-pub(crate) fn deliver_host_change(clients: &[Arc<Client>], change: HostChange) {
+/// Entrega un cambio de anfitrión con el `sync_gate` retenido: anuncio
+/// `host_changed`, hostKey rotado al nuevo anfitrión Mochy y resolución
+/// de joins/sugerencias pendientes según su cara (ronda 19 — antes se
+/// le enviaban `join_request`/`suggestion_received` Protobuf también a
+/// un anfitrión BitChord/Mochy, que no puede responderlos, y quedaban
+/// atascados; ver `Server::resolve_pending_for_host`).
+pub(crate) fn deliver_host_change(
+    server: &Server,
+    room: &Arc<Room>,
+    clients: &[Arc<Client>],
+    change: HostChange,
+) {
     if let Some(announce) = change.announce {
         broadcast(clients, MSG_TYPE_HOST_CHANGED, &announce);
     }
-    if let Some(host) = change.host {
-        if host.is_mochy()
-            && let Some(host_key) = change.mochy_host_key
-        {
-            crate::mochy_api::mochy_enqueue_json(
-                &host,
-                &serde_json::json!({ "t": "host", "hostKey": host_key }),
-            );
-        }
-        for join in change.joins {
-            host.send(MSG_TYPE_JOIN_REQUEST, &join, 0);
-        }
-        for suggestion in change.suggestions {
-            host.send_payload(
-                MSG_TYPE_SUGGESTION_RECEIVED,
-                wire::encode_suggestion_received(&suggestion),
-                0,
-            );
-        }
+    if let Some(host) = &change.host
+        && host.is_mochy()
+        && let Some(host_key) = change.mochy_host_key
+    {
+        crate::mochy_api::mochy_enqueue_json(
+            host,
+            &serde_json::json!({ "t": "host", "hostKey": host_key }),
+        );
+    }
+    if change.host.is_some() {
+        server.resolve_pending_for_host(room);
     }
 }
 pub(crate) fn remove_user_data(inner: &mut RoomInner, id: &str) {
@@ -132,26 +121,64 @@ pub(crate) fn remove_user_data(inner: &mut RoomInner, id: &str) {
     inner.state.users.retain(|user| user.user_id != id);
 }
 pub(crate) fn send_notice(client: &Client, notice: &PendingNotice) -> bool {
+    // Ronda 19: el aviso se traduce a la cara del autor. Antes salía
+    // siempre Protobuf y un autor BitChord/Mochy nunca lo veía (su runner
+    // descarta tramas binarias): la sugerencia se aprobaba/rechazaba en
+    // silencio para él.
     match notice {
         PendingNotice::Approved {
             suggestion_id,
             track,
-        } => client.send_payload(
-            MSG_TYPE_SUGGESTION_APPROVED,
-            wire::encode_suggestion_approved(suggestion_id, track.as_deref()),
-            0,
-        ),
+        } => {
+            if client.is_bitchord() {
+                let title = track
+                    .as_ref()
+                    .map(|t| t.info().title.clone())
+                    .unwrap_or_default();
+                crate::bitchord_api::bc_send_suggestion_notice(
+                    client,
+                    true,
+                    suggestion_id,
+                    &title,
+                    "",
+                    crate::server::wall_ms(),
+                )
+            } else if client.is_mochy() {
+                crate::mochy_api::mochy_send_suggestion_notice(client, true, suggestion_id, "")
+            } else {
+                client.send_payload(
+                    MSG_TYPE_SUGGESTION_APPROVED,
+                    wire::encode_suggestion_approved(suggestion_id, track.as_deref()),
+                    0,
+                )
+            }
+        }
         PendingNotice::Rejected {
             suggestion_id,
             reason,
-        } => client.send(
-            MSG_TYPE_SUGGESTION_REJECTED,
-            &pb::SuggestionRejectedPayload {
-                suggestion_id: suggestion_id.clone(),
-                reason: reason.clone(),
-            },
-            0,
-        ),
+        } => {
+            if client.is_bitchord() {
+                crate::bitchord_api::bc_send_suggestion_notice(
+                    client,
+                    false,
+                    suggestion_id,
+                    "",
+                    reason,
+                    crate::server::wall_ms(),
+                )
+            } else if client.is_mochy() {
+                crate::mochy_api::mochy_send_suggestion_notice(client, false, suggestion_id, reason)
+            } else {
+                client.send(
+                    MSG_TYPE_SUGGESTION_REJECTED,
+                    &pb::SuggestionRejectedPayload {
+                        suggestion_id: suggestion_id.clone(),
+                        reason: reason.clone(),
+                    },
+                    0,
+                )
+            }
+        }
     }
 }
 struct SessionClaim<'a> {
@@ -478,7 +505,7 @@ impl Server {
             },
         );
         if let Some(change) = change {
-            deliver_host_change(&others, change);
+            deliver_host_change(self, &room, &others, change);
         }
         if dead {
             self.close_room(&room, ROOM_CLOSED_REASON);
@@ -601,7 +628,7 @@ impl Server {
                 self.mark_dirty(&room);
                 (inner.clients(), change)
             };
-            deliver_host_change(&change.0, change.1);
+            deliver_host_change(self, &room, &change.0, change.1);
         }
     }
     pub async fn cleanup_expired_sessions_once(&self, now: GoTime) {
@@ -671,7 +698,7 @@ impl Server {
                 },
             );
             if let Some(change) = outcome.1 {
-                deliver_host_change(&outcome.0, change);
+                deliver_host_change(self, &room, &outcome.0, change);
             }
             if outcome.3 {
                 self.close_room(&room, ROOM_CLOSED_REASON);

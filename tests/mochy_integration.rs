@@ -381,21 +381,25 @@ async fn l2g_health_create_info_and_host_flow() {
     let guest_state = mochy_text_of(&mut guest_socket, "state").await;
     assert_eq!(guest_state["state"]["track"]["yt"], "dQw4w9WgXcQ");
 
-    // --- Un no-anfitrión no puede tocar play ---
+    // --- Democracia (ronda 19): el invitado Mochy controla directo ---
     guest_socket
         .send(Message::Text(
             serde_json::json!({
                 "t": "play",
-                "track": { "yt": "x", "title": "Nope", "artists": [] },
+                "track": { "yt": "x", "title": "GuestPick", "artists": [] },
             })
             .to_string()
             .into(),
         ))
         .await
         .unwrap();
-    let refused = mochy_text_of(&mut guest_socket, "error").await;
-    assert_eq!(refused["t"], "error");
-    assert_eq!(refused["code"], "not_host");
+    let guest_pick = loop {
+        let frame = mochy_text_of(&mut guest_socket, "state").await;
+        if frame["state"]["track"]["yt"] == "x" {
+            break frame;
+        }
+    };
+    assert_eq!(guest_pick["state"]["track"]["title"], "GuestPick");
 
     // --- Protocolo viejo rechazado ---
     let mut old_socket = mochy_socket(&running, &code).await;

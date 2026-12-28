@@ -6,7 +6,7 @@ use crate::{
     playback::{broadcast_playback, policy_queue_snapshot},
     policy::policy_state,
     server::{
-        AppResult, RequestContext, RoomInner, Server, decode, error, generate_id,
+        AppResult, HostFace, RequestContext, Room, RoomInner, Server, decode, error, generate_id,
         generate_room_code, generate_token,
     },
     validation::sanitize_string,
@@ -17,6 +17,76 @@ use std::{
     sync::{Arc, Weak},
     time::Instant,
 };
+
+/// Join aprobado listo para entregar (ver `approve_join_locked`).
+pub(crate) struct ApprovedJoin {
+    joining: Arc<Client>,
+    state: RoomState,
+    clients: Vec<Arc<Client>>,
+    username: String,
+    user_id: String,
+    token: String,
+}
+
+/// Aplica la aprobación de una sugerencia sobre el estado (gate e
+/// `inner.write()` retenidos por el llamador): la pista entra AL FRENTE
+/// de la upcoming con `suggested_by` del autor; si ya suena o ya está en
+/// cola es idempotente (`already=true`, sin duplicar — ronda 12). El
+/// llamador retira el registro de `inner.suggestions` y entrega el
+/// broadcast/aviso. Compartido por la aprobación manual del anfitrión
+/// Metrolist/Mochy y la auto-aprobación con anfitrión BitChord (ronda 19).
+pub(crate) fn apply_suggestion_approval(
+    inner: &mut RoomInner,
+    suggestion: &mut Suggestion,
+    now_ms: i64,
+) -> AppResult<(PlaybackAction, bool)> {
+    let already = if let Some(track) = &suggestion.track {
+        if inner.state.queue().len() >= MAX_QUEUE_SIZE {
+            return Err(error("queue_full", "Queue is full"));
+        }
+        let already = inner
+            .state
+            .current_track()
+            .is_some_and(|t| t.id() == track.id())
+            || inner.state.queue().iter().any(|t| t.id() == track.id());
+        if !already {
+            let mut info = track.to_info();
+            info.suggested_by = suggestion.from_username.clone();
+            let track = TrackRecord::from_persisted(info);
+            if inner
+                .state
+                .queue()
+                .wire_size()
+                .saturating_add(track.wire_cost())
+                > MAX_QUEUE_BYTES
+            {
+                return Err(error("queue_too_large", "Queue is too large"));
+            }
+            let mut queue = inner.state.queue().tracks().to_vec();
+            queue.insert(0, track.clone());
+            inner.state.set_queue(QueueRecord::new(queue));
+            // La cola comunicada a BitChord cambió (ronda 18).
+            inner.bc.queue_seq = inner.bc.queue_seq.wrapping_add(1);
+            suggestion.track = Some(track);
+        }
+        already
+    } else {
+        false
+    };
+    if !already {
+        inner.state.revision = inner.state.revision.wrapping_add(1);
+    }
+    let payload = PlaybackAction {
+        action: ACTION_QUEUE_ADD.into(),
+        track_info: suggestion.track.clone(),
+        insert_next: true,
+        queue: (!inner.state.queue().is_empty()).then(|| inner.state.queue().clone()),
+        server_time: now_ms,
+        revision: inner.state.revision,
+        ..PlaybackAction::default()
+    };
+    Ok((payload, already))
+}
 
 impl Server {
     pub(crate) async fn create_room(
@@ -313,6 +383,22 @@ impl Server {
             .room()
             .ok_or_else(|| error("not_in_room", "You are not in a room"))?;
         let _gate = room.sync_gate.lock().await;
+        let approved = self.approve_join_locked(&room, client, &p.user_id)?;
+        self.deliver_approved_join(&room, approved);
+        Ok(())
+    }
+
+    /// Aprobación de join con el `sync_gate` ya retenido (ronda 19): la
+    /// comparten el banner del anfitrión Metrolist y la resolución
+    /// automática cuando el anfitrión pasa a BitChord/Mochy por
+    /// transferencia/failover — esos protocolos no tienen banner y un
+    /// join pendiente de la era Metrolist quedaba atascado para siempre.
+    pub(crate) fn approve_join_locked(
+        &self,
+        room: &Arc<Room>,
+        client: &Arc<Client>,
+        user_id: &str,
+    ) -> AppResult<ApprovedJoin> {
         let token;
         let (joining, state, clients, username) = {
             let mut registry = self.registry.write();
@@ -322,11 +408,11 @@ impl Server {
             }
             let joining = inner
                 .pending_joins
-                .get(&p.user_id)
+                .get(user_id)
                 .cloned()
                 .ok_or_else(|| error("join_request_not_found", "Join request not found"))?;
             if joining.is_closed() {
-                inner.pending_joins.remove(&p.user_id);
+                inner.pending_joins.remove(user_id);
                 joining.identity.write().pending = Weak::new();
                 return Err(error("user_disconnected", "User has disconnected"));
             }
@@ -339,14 +425,14 @@ impl Server {
                 let mut identity = joining.identity.write();
                 identity.affiliation_started = true;
                 if identity.room.upgrade().is_some() {
-                    inner.pending_joins.remove(&p.user_id);
+                    inner.pending_joins.remove(user_id);
                     identity.pending = Weak::new();
                     return Err(error(
                         "user_unavailable",
                         "User already joined another room",
                     ));
                 }
-                identity.room = Arc::downgrade(&room);
+                identity.room = Arc::downgrade(room);
                 identity.pending = Weak::new();
                 // Token de la sesión pendiente (join_room ya lo generó e
                 // indexó; el cliente BitChord espera su WS con él). Si faltara
@@ -357,13 +443,13 @@ impl Server {
                 token = identity.token.clone();
                 identity.username.clone()
             };
-            inner.pending_joins.remove(&p.user_id);
+            inner.pending_joins.remove(user_id);
             // Asiento recién aprobado sin socket (join REST BitChord): el
             // TTL para abrir el WebSocket corre desde la aprobación.
             if !joining.framed.load(std::sync::atomic::Ordering::Relaxed) {
                 joining.mark_rest_seat();
             }
-            inner.clients.insert(p.user_id.clone(), joining.clone());
+            inner.clients.insert(user_id.to_owned(), joining.clone());
             inner.empty_since = None;
             // Sin duplicados en la lista de miembros: el reingreso de un
             // usuario desconectado reactiva su asiento (el mismo user_id ya
@@ -373,25 +459,25 @@ impl Server {
                 .state
                 .users
                 .iter_mut()
-                .find(|user| user.user_id == p.user_id)
+                .find(|user| user.user_id == user_id)
             {
                 user.is_connected = true;
                 user.username = username.clone();
                 user.is_host = false;
             } else {
                 inner.state.users.push(UserInfo {
-                    user_id: p.user_id.clone(),
+                    user_id: user_id.to_owned(),
                     username: username.clone(),
                     is_host: false,
                     is_connected: true,
                 });
             }
-            inner.disconnected.remove(&p.user_id);
+            inner.disconnected.remove(user_id);
             registry
                 .active_tokens
                 .insert(token.clone(), joining.clone());
-            registry.index_token(&room.code, &p.user_id, &token);
-            self.mark_dirty(&room);
+            registry.index_token(&room.code, user_id, &token);
+            self.mark_dirty(room);
             let clients = inner
                 .clients()
                 .into_iter()
@@ -404,23 +490,43 @@ impl Server {
                 username,
             )
         };
-        let rewritten = policy_state(&state, joining.tier, &joining.policy.advert_title);
-        joining.send_payload(
+        Ok(ApprovedJoin {
+            joining,
+            state,
+            clients,
+            username,
+            user_id: user_id.to_owned(),
+            token,
+        })
+    }
+
+    pub(crate) fn deliver_approved_join(&self, room: &Arc<Room>, approved: ApprovedJoin) {
+        let rewritten = policy_state(
+            &approved.state,
+            approved.joining.tier,
+            &approved.joining.policy.advert_title,
+        );
+        approved.joining.send_payload(
             MSG_TYPE_JOIN_APPROVED,
-            wire::encode_join_approved(&room.code, &p.user_id, &token, Some(&rewritten)),
+            wire::encode_join_approved(
+                &room.code,
+                &approved.user_id,
+                &approved.token,
+                Some(&rewritten),
+            ),
             0,
         );
-        policy_queue_snapshot(&joining, &state);
+        policy_queue_snapshot(&approved.joining, &approved.state);
         broadcast(
-            &clients,
+            &approved.clients,
             MSG_TYPE_USER_JOINED,
             &pb::UserJoinedPayload {
-                user_id: p.user_id,
-                username,
+                user_id: approved.user_id,
+                username: approved.username,
             },
         );
-        Ok(())
     }
+
     pub(crate) async fn reject_join(
         &self,
         client: &Arc<Client>,
@@ -434,6 +540,17 @@ impl Server {
             .room()
             .ok_or_else(|| error("not_in_room", "You are not in a room"))?;
         let _gate = room.sync_gate.lock().await;
+        self.reject_join_locked(&room, client, &p.user_id, p.reason)
+    }
+
+    /// Rechazo de join con el gate retenido (ver `approve_join_locked`).
+    pub(crate) fn reject_join_locked(
+        &self,
+        room: &Arc<Room>,
+        client: &Arc<Client>,
+        user_id: &str,
+        reason: String,
+    ) -> AppResult {
         let joining = {
             let inner = room.inner.read();
             if !inner.is_host(client) {
@@ -441,11 +558,11 @@ impl Server {
             }
             inner
                 .pending_joins
-                .get(&p.user_id)
+                .get(user_id)
                 .cloned()
                 .ok_or_else(|| error("join_request_not_found", "Join request not found"))?
         };
-        let mut reason = sanitize_string(p.reason, MAX_TRACK_TITLE_LENGTH);
+        let mut reason = sanitize_string(reason, MAX_TRACK_TITLE_LENGTH);
         if reason.is_empty() {
             reason = DEFAULT_JOIN_REJECTION.into();
         }
@@ -454,9 +571,167 @@ impl Server {
             &pb::JoinRejectedPayload { reason },
             0,
         );
-        room.inner.write().pending_joins.remove(&p.user_id);
+        room.inner.write().pending_joins.remove(user_id);
         joining.identity.write().pending = Weak::new();
         Ok(())
+    }
+
+    /// Resuelve joins y sugerencias pendientes según la cara del nuevo
+    /// anfitrión (ronda 19). Se llama con el `sync_gate` retenido tras
+    /// todo cambio/reclaim de anfitrión (transfer, leave, failover,
+    /// expiración, reconnect del dueño):
+    /// - Metrolist: banner `join_request` + `suggestion_received` (como
+    ///   siempre; su toggle o su decisión resuelven).
+    /// - BitChord/Mochy: sin banner en su protocolo → joins
+    ///   auto-aprobados (rechazo visible si la sala está llena);
+    ///   sugerencias: con BitChord se auto-aprueban a la cola en
+    ///   democracia o se rechazan con aviso en host-only; con Mochy
+    ///   quedan en su lista `suggestions` para que decida.
+    /// - Sin anfitrión: quedan pendientes hasta que haya uno.
+    pub(crate) fn resolve_pending_for_host(&self, room: &Arc<Room>) {
+        let (face, host) = {
+            let inner = room.inner.read();
+            (inner.host_face(), inner.host.clone())
+        };
+        let Some(host) = host else { return };
+        match face {
+            HostFace::None => {}
+            HostFace::Metrolist => {
+                let (joins, suggestions) = {
+                    let inner = room.inner.read();
+                    (
+                        inner
+                            .pending_joins
+                            .values()
+                            .filter(|c| !c.is_closed())
+                            .map(|c| pb::JoinRequestPayload {
+                                user_id: c.id(),
+                                username: c.username(),
+                            })
+                            .collect::<Vec<_>>(),
+                        inner.suggestions.values().cloned().collect::<Vec<_>>(),
+                    )
+                };
+                for join in joins {
+                    host.send(MSG_TYPE_JOIN_REQUEST, &join, 0);
+                }
+                for suggestion in suggestions {
+                    host.send_payload(
+                        MSG_TYPE_SUGGESTION_RECEIVED,
+                        wire::encode_suggestion_received(&suggestion),
+                        0,
+                    );
+                }
+            }
+            HostFace::BitChord | HostFace::Mochy => {
+                let pending: Vec<String> = {
+                    let inner = room.inner.read();
+                    inner.pending_joins.keys().cloned().collect()
+                };
+                for user_id in pending {
+                    match self.approve_join_locked(room, &host, &user_id) {
+                        Ok(approved) => self.deliver_approved_join(room, approved),
+                        Err(failure) if failure.code == "room_full" => {
+                            let _ = self.reject_join_locked(
+                                room,
+                                &host,
+                                &user_id,
+                                "Room is full".into(),
+                            );
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if face == HostFace::BitChord {
+                    self.resolve_suggestions_for_bc_host(room);
+                } else if !room.inner.read().suggestions.is_empty() {
+                    // Solo si hay pendientes: al reclamar su asiento el
+                    // anfitrión Mochy espera su `welcome`, no una lista
+                    // vacía previa.
+                    crate::mochy_api::broadcast_mochy_suggestions_from(self, room);
+                }
+            }
+        }
+    }
+
+    /// Resuelve TODAS las sugerencias pendientes con anfitrión BitChord
+    /// (ronda 19): BitChord no tiene banner ni lista de sugerencias, así
+    /// que dejarlas pendientes era un agujero negro. En democracia se
+    /// auto-aprueban a la cola (al frente, en orden de llegada) y el
+    /// autor recibe su aviso `approved` traducido; con
+    /// `hostOnlyControl` se rechazan con aviso visible al autor. Se
+    /// llama con el gate retenido (sugerencia nueva, cambio de
+    /// anfitrión a BitChord o volteo del flag por el anfitrión BC).
+    pub(crate) fn resolve_suggestions_for_bc_host(&self, room: &Arc<Room>) {
+        let (host_only, mut pending) = {
+            let mut inner = room.inner.write();
+            if inner.host_face() != HostFace::BitChord {
+                return;
+            }
+            let pending: Vec<Suggestion> = std::mem::take(&mut inner.suggestions)
+                .into_values()
+                .collect();
+            (inner.host_only_control(), pending)
+        };
+        if pending.is_empty() {
+            return;
+        }
+        let mut notices: Vec<(String, PendingNotice)> = Vec::new();
+        let mut payloads: Vec<PlaybackAction> = Vec::new();
+        if host_only {
+            for suggestion in pending {
+                notices.push((
+                    suggestion.from_user_id.clone(),
+                    PendingNotice::Rejected {
+                        suggestion_id: suggestion.id,
+                        reason: "Only the host can control the music in this party.".into(),
+                    },
+                ));
+            }
+        } else {
+            // Al frente en orden de llegada: aprobar en orden inverso con
+            // insert(0) deja el bloque [primera, segunda, …] delante.
+            pending.reverse();
+            for mut suggestion in pending {
+                let applied = {
+                    let mut inner = room.inner.write();
+                    apply_suggestion_approval(&mut inner, &mut suggestion, self.now_ms())
+                };
+                match applied {
+                    Ok((payload, _already)) => {
+                        payloads.push(payload);
+                        notices.push((
+                            suggestion.from_user_id.clone(),
+                            PendingNotice::Approved {
+                                suggestion_id: suggestion.id,
+                                track: suggestion.track,
+                            },
+                        ));
+                    }
+                    Err(failure) => {
+                        notices.push((
+                            suggestion.from_user_id.clone(),
+                            PendingNotice::Rejected {
+                                suggestion_id: suggestion.id,
+                                reason: failure.message,
+                            },
+                        ));
+                    }
+                }
+            }
+            payloads.reverse();
+        }
+        self.mark_dirty(room);
+        let clients = room.inner.read().clients();
+        for payload in &payloads {
+            broadcast_playback(&clients, payload);
+        }
+        crate::bitchord_api::notify_bc_state_and_queue_sync(room, self.now_ms());
+        crate::mochy_api::broadcast_mochy_suggestions_from(self, room);
+        crate::mochy_api::broadcast_mochy_state_from(self, room);
+        for (author, notice) in notices {
+            self.deliver_notice(room, &author, notice);
+        }
     }
     pub(crate) async fn transfer_host(
         &self,
@@ -496,7 +771,7 @@ impl Server {
             self.mark_dirty(&room);
             (change, inner.clients())
         };
-        deliver_host_change(&clients, change);
+        deliver_host_change(self, &room, &clients, change);
         Ok(())
     }
     pub(crate) async fn kick_user(
@@ -617,7 +892,7 @@ impl Server {
             },
         );
         if let Some(change) = change {
-            deliver_host_change(&clients, change);
+            deliver_host_change(self, &room, &clients, change);
         }
         if dead {
             self.close_room(&room, ROOM_CLOSED_REASON);
@@ -644,7 +919,7 @@ impl Server {
         // entrega FUERA: deliver_notice toma inner.read()/write() y
         // parking_lot no es reentrante — llamarlo con inner.write() tomado
         // interbloqueaba la sala para siempre (ronda 17).
-        let (suggestion, host, duplicate, notice) = {
+        let (suggestion, face, host, duplicate, notice, still_pending) = {
             let mut inner = room.inner.write();
             if !inner.active(client) {
                 return Err(error("not_in_room", "You are not in a room"));
@@ -677,7 +952,19 @@ impl Server {
                             suggestion_id: existing.id.clone(),
                             track: existing.track.clone(),
                         };
-                        (existing.clone(), None, true, Some(notice))
+                        (
+                            existing.clone(),
+                            inner.host_face(),
+                            None,
+                            true,
+                            Some(notice),
+                            true,
+                        )
+                    } else if inner.host_face() == HostFace::BitChord {
+                        // Con anfitrión BitChord la pendiente se resuelve
+                        // abajo (auto-aprobación o rechazo con aviso):
+                        // no es un duplicado que rebotar (ronda 19).
+                        (existing.clone(), HostFace::BitChord, None, true, None, true)
                     } else {
                         return Err(error(
                             "duplicate_suggestion",
@@ -703,7 +990,15 @@ impl Server {
                     } else {
                         None
                     };
-                    (existing.clone(), None, true, notice)
+                    let still_pending = notice.is_none();
+                    (
+                        existing.clone(),
+                        inner.host_face(),
+                        None,
+                        true,
+                        notice,
+                        still_pending,
+                    )
                 }
             } else {
                 if inner.suggestions.len() >= MAX_PENDING_SUGGESTIONS {
@@ -730,12 +1025,9 @@ impl Server {
                 } else {
                     None
                 };
-                (suggestion, host, false, None)
+                (suggestion, inner.host_face(), host, false, None, true)
             }
         };
-        if let Some(notice) = notice {
-            self.deliver_notice(&room, &id, notice);
-        }
         if client.has_feature(FeatureFlags::SUGGESTION_ACK) {
             context.reply(
                 client,
@@ -743,20 +1035,49 @@ impl Server {
                 wire::encode_suggestion_submitted(&suggestion.id, suggestion.track.as_deref()),
             );
         }
-        let host_is_mochy = host.as_ref().is_some_and(|h| h.is_mochy());
-        if !duplicate && let Some(host) = host {
-            host.send_payload(
-                MSG_TYPE_SUGGESTION_RECEIVED,
-                wire::encode_suggestion_received(&suggestion),
-                0,
-            );
-        }
-        // Anfitrión Mochy: el payload protobuf de arriba es una trama binaria
-        // que su runner descarta — se le emite la lista `suggestions` l2g
-        // (ronda 13: antes el host Mochy no veía la sugerencia de un
-        // invitado Metrolist hasta refrescar la sala).
-        if !duplicate && host_is_mochy {
-            crate::mochy_api::broadcast_mochy_suggestions_from(self, &room);
+        // Resolución según la cara del anfitrión (ronda 19):
+        // - BitChord: sin banner ni lista — democracia auto-aprueba a la
+        //   cola con aviso `approved` al autor; host-only rechaza con
+        //   aviso visible. Nunca agujero negro.
+        // - Mochy: queda en su lista `suggestions` para que decida.
+        // - Metrolist: banner `suggestion_received` (su toggle de
+        //   aprobación automática o su decisión resuelven).
+        // - Sin anfitrión: pendiente hasta failover/reclaim, que resuelve.
+        match face {
+            HostFace::BitChord => {
+                if let Some(notice) = notice
+                    && !still_pending
+                {
+                    self.deliver_notice(&room, &id, notice);
+                }
+                self.resolve_suggestions_for_bc_host(&room);
+            }
+            HostFace::Mochy => {
+                if let Some(notice) = notice {
+                    self.deliver_notice(&room, &id, notice);
+                }
+                crate::mochy_api::broadcast_mochy_suggestions_from(self, &room);
+            }
+            HostFace::Metrolist => {
+                if let Some(notice) = notice {
+                    self.deliver_notice(&room, &id, notice);
+                }
+                if !duplicate && let Some(host) = host {
+                    host.send_payload(
+                        MSG_TYPE_SUGGESTION_RECEIVED,
+                        wire::encode_suggestion_received(&suggestion),
+                        0,
+                    );
+                }
+                // El autor Mochy ve su sugerencia en la lista l2g.
+                crate::mochy_api::broadcast_mochy_suggestions_from(self, &room);
+            }
+            HostFace::None => {
+                if let Some(notice) = notice {
+                    self.deliver_notice(&room, &id, notice);
+                }
+                crate::mochy_api::broadcast_mochy_suggestions_from(self, &room);
+            }
         }
         Ok(())
     }
@@ -784,73 +1105,25 @@ impl Server {
                 .get(&p.suggestion_id)
                 .cloned()
                 .ok_or_else(|| error("suggestion_not_found", "Suggestion not found"))?;
-            let already = if let Some(track) = &suggestion.track {
-                if inner.state.queue().len() >= MAX_QUEUE_SIZE {
-                    return Err(error("queue_full", "Queue is full"));
-                }
-                // Pista ya sonando o en cola: se toma como aprobada (el host
-                // la aprobó antes, o la pista llegó por otro protocolo). El
-                // registro se limpia y se notifica al autor como aprobada:
-                // devolver `duplicate_track` dejaba la sugerencia viva y el
-                // banner del host la reproponía para siempre (ronda 12).
-                let already = inner
-                    .state
-                    .current_track()
-                    .is_some_and(|t| t.id() == track.id())
-                    || inner.state.queue().iter().any(|t| t.id() == track.id());
-                if !already {
-                    let mut info = track.to_info();
-                    info.suggested_by = suggestion.from_username.clone();
-                    let track = TrackRecord::from_persisted(info);
-                    if inner
-                        .state
-                        .queue()
-                        .wire_size()
-                        .saturating_add(track.wire_cost())
-                        > MAX_QUEUE_BYTES
-                    {
-                        return Err(error("queue_too_large", "Queue is too large"));
-                    }
-                    let mut queue = inner.state.queue().tracks().to_vec();
-                    queue.insert(0, track.clone());
-                    inner.state.set_queue(QueueRecord::new(queue));
-                    // La cola comunicada a BitChord cambió (ronda 18).
-                    inner.bc.queue_seq = inner.bc.queue_seq.wrapping_add(1);
-                    suggestion.track = Some(track);
-                }
-                already
-            } else {
-                false
-            };
+            // Pista ya sonando o en cola: idempotente (ronda 12) — se
+            // limpia el registro y se notifica al autor como aprobada en
+            // vez de dejar el banner vivo para siempre.
+            let (payload, already) =
+                apply_suggestion_approval(&mut inner, &mut suggestion, self.now_ms())?;
             inner.suggestions.remove(&p.suggestion_id);
-            if !already {
-                inner.state.revision = inner.state.revision.wrapping_add(1);
-            }
-            let payload = PlaybackAction {
-                action: ACTION_QUEUE_ADD.into(),
-                track_info: suggestion.track.clone(),
-                insert_next: true,
-                queue: (!inner.state.queue().is_empty()).then(|| inner.state.queue().clone()),
-                server_time: self.now_ms(),
-                revision: inner.state.revision,
-                ..PlaybackAction::default()
-            };
             self.mark_dirty(&room);
             (suggestion, payload, inner.clients(), already)
         };
         if !already {
             broadcast_playback(&clients, &payload);
-            // Los sockets BitChord de la sala no reciben el broadcast Protobuf
-            // (`enqueue_json` los excluye del framing del núcleo): se les emite
-            // un frame `state`+`queue` fresco para que un anfitrión BitChord que
-            // aprobó una sugerencia desde Metrolist (u otro protocolo) vea la
-            // cola actualizarse al instante en vez de esperar al heartbeat de 5 s.
-            crate::bitchord_api::notify_bc_state_and_queue(&room, self.now_ms()).await;
-        } else {
-            // Rama idempotente: solo los sockets Mochy pueden tener una vista
-            // propia de sugerencias pendientes — se refresca su lista.
-            crate::mochy_api::broadcast_mochy_suggestions_from(self, &room);
         }
+        // Todas las caras se enteran en el acto (ronda 19): BitChord
+        // `state`+`queue`, Mochy `suggestions` refrescada + `state`
+        // también en la rama idempotente (antes su lista quedaba rancia
+        // y el estado no llegaba tras aprobar).
+        crate::bitchord_api::notify_bc_state_and_queue_sync(&room, self.now_ms());
+        crate::mochy_api::broadcast_mochy_suggestions_from(self, &room);
+        crate::mochy_api::broadcast_mochy_state_from(self, &room);
         self.deliver_notice(
             &room,
             &suggestion.from_user_id,
@@ -886,6 +1159,11 @@ impl Server {
             self.mark_dirty(&room);
             suggestion
         };
+        // Lista Mochy refrescada y estado BitChord en el acto (ronda 19:
+        // antes el rechazo de otro protocolo dejaba la lista rancia).
+        crate::bitchord_api::notify_bc_state_and_queue_sync(&room, self.now_ms());
+        crate::mochy_api::broadcast_mochy_suggestions_from(self, &room);
+        crate::mochy_api::broadcast_mochy_state_from(self, &room);
         self.deliver_notice(
             &room,
             &suggestion.from_user_id,
