@@ -17,7 +17,7 @@ registro.
 2. [Mapa del código](#mapa-del-código)
 3. [Cómo se fusionaron los tres protocolos](#cómo-se-fusionaron-los-tres-protocolos)
 4. [Cómo funciona (detalle)](#cómo-funciona-detalle)
-5. [Inventario de pruebas (285 en verde)](#inventario-de-pruebas-285-en-verde)
+5. [Inventario de pruebas (286 en verde)](#inventario-de-pruebas-286-en-verde)
 6. [Registro de correcciones](#registro-de-correcciones-causa-raíz--arreglo--test)
 7. [Despliegue (resumen operativo)](#despliegue-resumen-operativo)
 8. [Convenciones](#convenciones)
@@ -212,7 +212,7 @@ detalle técnico de cómo funciona el servidor.)
   de sesión del núcleo; persisten en `redb` y valen para reconnect y
   rejoin (BitChord/Mochy vía `memberId`).
 
-## Inventario de pruebas (285 en verde)
+## Inventario de pruebas (286 en verde)
 
 `cargo test --all` — CI ejecuta además `fmt --check`, `clippy -D warnings`,
 la suite completa y un smoke de Docker (`/healthz` con `PORT` inyectado)
@@ -237,7 +237,7 @@ en cada push.
 | `democracy_suggestions` | 6 | ronda 19: invitado Metrolist democracia/host-only, host_sequence envenenado, sugerencia a anfitrión BitChord con ambos flags, avisos a autores BitChord/Mochy, failover con join+sugerencia pendientes |
 | `mochy_fidelity` | 8 | ronda 20: play/barrera con generación, size cupo+settings, end cross-protocolo, spectate/pos/asientos/kick, next+cola núcleo, burst, hello-timeout |
 | `ronda21_persistencia_limites` | 7 | ronda 21: reinicio conserva extensiones y pausa sala sonando, sala vieja defaults, límite alias 3/10 min + reset, lead 350/pausa inmediata, gracia BitChord 45 s, rate-limit frames |
-| unitarias en crate | 53 | códigos, wire, modelos, timer idle JSON, cola JSON bytes/desalojo/aborto, limitador deslizante |
+| unitarias en crate | 54 | códigos, wire, modelos, timer idle JSON, cola JSON bytes/desalojo/aborto, limitador deslizante |
 | `docker` (job CI) | — | construye la imagen y comprueba `/healthz` con `PORT` inyectado |
 
 ## Registro de correcciones (causa raíz → arreglo → test)
@@ -312,6 +312,34 @@ limpieza de documentación.
     source of metroserver (fork)…» desaparecieron: el origen quedó
     descrito como ejemplo de arquitectura, no como base de
     funcionamiento.
+24. **Mochy: speed cross-protocolo y restos (ronda 23, pendientes
+    menores)** — la speed del anfitrión Mochy vive en el núcleo
+    (`RoomState.speed`, persistida y adoptada desde la extensión en
+    bases viejas): la posición viva extrapola con ella para las tres
+    caras, así cada sync/heartbeat de Metrolist/BitChord lleva la
+    posición correcta aunque esos clientes reproduzcan a 1× entre
+    correcciones (pérdida documentada en README; sin re-anclajes
+    periódicos audibles). Solo el anfitrión fija speed (antes un
+    invitado en democracia podía y sobrevivía a todo); si controla
+    una cara sin speed, la sala vuelve a 1× tras su acción.
+    `unsuggest` pelado sigue siendo rechazo, pero el autor ya puede
+    retirar su propia sugerencia. Restos: password saneada igual en
+    create/settings/hello/restore; nombre hello/create a 32 y vacío
+    ya no da 503 engañoso; `X-Room-Password` incorrecta en GET info →
+    401 (ausente responde como siempre: primero se lee
+    needsPassword); claim de host fallido = error visible, no welcome
+    Host falso; seats/pos solo en roomBased (soltar asiento y pos
+    incluidos; apagar el modo limpia asientos/posiciones); next
+    rancio no se reanuncia tras vaciado/cambio ajeno (anuncio del
+    host vs cabeza de cola distinguidos y persistidos, next
+    restaurado re-limpio); sidecars isrc/artistas acotados a 128 en
+    vivo; artistas con coma sin pérdida vía sidecar (solo si el join
+    coincide con el artista del núcleo; split por ", "); ISRC
+    normalizado a 12 alfanuméricos o descartado; thumb/avatar https
+    con host real; `durationMs` ausente si se desconoce (no 0).
+    Segundo hello ya estaba resuelto en ronda 20 (verificado).
+    Tests: 1 unitaria nueva + speed en la de posición viva.
+    Suite: 285→286.
 23. **Restos del núcleo (ronda 22, pendientes menores)** — IDs
     `user_`/`sug_` con 128 bits aleatorios en hex (antes timestamp +
     13 bits: adivinables y con colisión que sobrescribía sugerencias);

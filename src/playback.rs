@@ -368,6 +368,22 @@ fn mutate(
             | ACTION_SKIP_NEXT
             | ACTION_SKIP_PREV
     );
+    // Speed (ronda 23): si controla una cara sin speed (Metrolist/
+    // BitChord)  la sala vuelve a 1× — la posición
+    // que trae ese actor ya está en su línea 1× y mantener la speed
+    // Mochy haría divergir a todos tras su acción.
+    if !client.is_mochy()
+        && matches!(
+            p.action.as_str(),
+            ACTION_PLAY | ACTION_PAUSE | ACTION_SEEK | ACTION_CHANGE_TRACK | ACTION_SKIP_NEXT
+        )
+        && (inner.state.speed - 1.0).abs() > f64::EPSILON
+    {
+        inner.state.speed = 1.0;
+        if let Some(ext) = &mut inner.mochy {
+            ext.speed = 1.0;
+        }
+    }
     Ok(Some(PlaybackAction {
         action: p.action,
         track_id: p.track_id,

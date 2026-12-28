@@ -153,6 +153,7 @@ impl From<State> for PersistentRoomState {
             position: s.position,
             last_update: s.last_update,
             volume: s.volume.unwrap_or_default(),
+            speed: 1.0,
             revision: s.revision,
             queue_title: s.queue_title,
             queue: Vec::new(),
