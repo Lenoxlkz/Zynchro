@@ -287,6 +287,124 @@ async fn read_body(request: &mut Request<hyper::body::Incoming>) -> Result<Bytes
     }
 }
 
+// --------------------------- Presence / invite ---------------------------
+
+/// Tracker de presence (ronda 25): ventana intervalo+90 s de gracia,
+/// tope 200.000 instalaciones (nuevas ignoradas en silencio, como el
+/// Go) y rate-limit 20/min por fuente.
+#[derive(Default)]
+pub struct PresenceTracker {
+    entries: HashMap<String, (String, i64)>,
+    sources: HashMap<String, Vec<std::time::Instant>>,
+}
+
+impl PresenceTracker {
+    pub fn allow_source(&mut self, source: &str) -> bool {
+        let now = std::time::Instant::now();
+        let hits = self.sources.entry(source.to_owned()).or_default();
+        hits.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
+        if hits.len() >= 20 {
+            return false;
+        }
+        hits.push(now);
+        if self.sources.len() > 10_000 {
+            self.sources.retain(|_, v| !v.is_empty());
+        }
+        true
+    }
+    pub fn report(&mut self, id: &str, platform: &str, open: bool, now_ms: i64, _interval: u64) {
+        if !open {
+            self.entries.remove(id);
+            return;
+        }
+        if !self.entries.contains_key(id) && self.entries.len() >= 200_000 {
+            return;
+        }
+        self.entries
+            .insert(id.to_owned(), (platform.to_owned(), now_ms));
+    }
+    pub fn counts(&mut self, now_ms: i64, interval_sec: u64) -> (usize, usize, usize) {
+        let window = (interval_sec as i64 + 90) * 1000;
+        self.entries
+            .retain(|_, (_, seen)| now_ms.saturating_sub(*seen) <= window);
+        let mut counts = (0, 0, 0);
+        for (platform, _) in self.entries.values() {
+            match platform.as_str() {
+                "android" => counts.0 += 1,
+                "pc" => counts.1 += 1,
+                _ => counts.2 += 1,
+            }
+        }
+        counts
+    }
+}
+
+fn valid_presence_uuid(id: &str) -> bool {
+    let parts: Vec<&str> = id.split('-').collect();
+    parts.len() == 5
+        && [8, 4, 4, 4, 12]
+            .iter()
+            .zip(&parts)
+            .all(|(len, part)| part.len() == *len && part.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn html_escape(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn url_escape(raw: &str) -> String {
+    let mut out = String::new();
+    for byte in raw.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Landing `/invite/{code}`: activo con deep link (intent en Android,
+/// scheme en el resto, auto-lanzamiento a los 100 ms) o inactivo.
+fn invite_html(code: &str, active: Option<(usize, Option<String>)>, origin: &str) -> String {
+    let code_esc = html_escape(code);
+    let server = url_escape(origin);
+    match active {
+        Some((members, track)) => {
+            let track_line = track
+                .map(|t| format!("<p>🎵 {}</p>", html_escape(&t)))
+                .unwrap_or_default();
+            format!(
+                "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+<title>Join party {code_esc} on BitChord</title></head><body>\
+<p>Listen Together • {members} in party</p>\
+<h1>{code_esc}</h1>{track_line}\
+<p><a id=\"join\" href=\"intent://party/{code_esc}?server={server}#Intent;scheme=bitchord;end\">Join Party in BitChord</a></p>\
+<p><a href=\"https://github.com/TeamBitChord/BitChord/releases\">Get BitChord</a></p>\
+<script>setTimeout(function(){{var a=/Android/i.test(navigator.userAgent);\
+window.location=a?\"intent://party/{code_esc}?server={server}#Intent;scheme=bitchord;end\"\
+:\"bitchord://party/{code_esc}?server={server}\";}},100);</script>\
+</body></html>"
+            )
+        }
+        None => format!(
+            "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+<title>Party Not Found</title></head><body>\
+<p>Party Inactive</p><h1>Party Not Found</h1>\
+<p>The party {code_esc} is not active.</p>\
+<p><a href=\"https://github.com/TeamBitChord/BitChord/releases\">Get BitChord</a></p>\
+</body></html>"
+        ),
+    }
+}
+
 // --------------------------- Metadatos por miembro ---------------------------
 
 /// Metadatos por miembro que el protocolo BitChord necesita pero el núcleo
@@ -592,6 +710,241 @@ impl Server {
     pub fn bc_time(&self) -> Response<Body> {
         let body = serde_json::json!({ "serverMs": self.now_ms() });
         json_response(StatusCode::OK, serde_json::to_vec(&body).unwrap())
+    }
+
+    /// `POST /api/presence` como el Go (ronda 25): ping de instalación
+    /// por plataforma. Android lo trae deshabilitado y apuntando al
+    /// oficial, así que aquí sirve a web/PC/futuro. Orden Go:
+    /// rate-limit → decode → id UUID → platform → open → Origin
+    /// (browser exige Origin permitido; nativo exige Origin ausente).
+    pub async fn bc_presence(
+        self: &Arc<Self>,
+        request: &mut Request<hyper::body::Incoming>,
+        source: String,
+    ) -> Response<Body> {
+        {
+            let mut tracker = self.presence.lock();
+            if !tracker.allow_source(&source) {
+                return json_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limited",
+                    "Too many presence reports.",
+                );
+            }
+        }
+        let bytes = match read_limited_body(request, BC_REQUEST_MAX_BYTES).await {
+            Ok(bytes) => bytes,
+            Err(LimitedBodyError::TooLarge) => {
+                return json_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request_too_large",
+                    "Request body is too large.",
+                );
+            }
+            Err(_) => {
+                return json_error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_json",
+                    "Malformed JSON body.",
+                );
+            }
+        };
+        let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return json_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_json",
+                "Malformed JSON body.",
+            );
+        };
+        if !body.is_object() {
+            return json_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_json",
+                "Malformed JSON body.",
+            );
+        }
+        let id = body["id"].as_str().unwrap_or_default();
+        if !valid_presence_uuid(id) {
+            return json_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_id",
+                "id must be a UUID.",
+            );
+        }
+        let platform = body["platform"].as_str().unwrap_or_default();
+        if !matches!(platform, "android" | "pc" | "browser") {
+            return json_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_platform",
+                "platform must be android, pc or browser.",
+            );
+        }
+        let Some(open) = body["open"].as_bool() else {
+            return json_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_open",
+                "open must be a boolean.",
+            );
+        };
+        let origin = request
+            .headers()
+            .get(header::ORIGIN)
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or_default();
+        let origin_ok = if platform == "browser" {
+            !origin.is_empty() && self.config.allowed_origins.iter().any(|o| o == origin)
+        } else {
+            origin.is_empty()
+        };
+        if !origin_ok {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "origin_not_allowed",
+                "Origin not allowed.",
+            );
+        }
+        self.presence.lock().report(
+            id,
+            platform,
+            open,
+            self.now_ms(),
+            self.config.presence_interval_sec,
+        );
+        let body = serde_json::json!({ "intervalSec": self.config.presence_interval_sec });
+        json_response(StatusCode::OK, serde_json::to_vec(&body).unwrap())
+    }
+
+    /// `GET /api/stats/live` como el Go, con ACAO `*` y cache 15 s.
+    /// Desviación menor: conteos al momento de leer (el Go publica en
+    /// sweep de 15 s y `updatedAt` puede ser 0 al arrancar).
+    pub fn bc_stats_live(&self) -> Response<Body> {
+        let (android, pc, browser) = self
+            .presence
+            .lock()
+            .counts(self.now_ms(), self.config.presence_interval_sec);
+        let body = serde_json::json!({
+            "online": android + pc + browser,
+            "android": android,
+            "pc": pc,
+            "browser": browser,
+            "updatedAt": self.now_ms(),
+        });
+        let mut response = json_response(StatusCode::OK, serde_json::to_vec(&body).unwrap());
+        response.headers_mut().insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            header::HeaderValue::from_static("*"),
+        );
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("public, max-age=15"),
+        );
+        response
+    }
+
+    /// `GET /api/stats/live/badge.svg` shields for-the-badge como el Go.
+    pub fn bc_stats_badge(&self) -> Response<Body> {
+        let (android, pc, browser) = self
+            .presence
+            .lock()
+            .counts(self.now_ms(), self.config.presence_interval_sec);
+        let value = (android + pc + browser).to_string();
+        let width = 124.25 + 8.25 * value.len() as f64 + 24.0;
+        let svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"28\" role=\"img\" aria-label=\"LISTENING NOW: {value}\">\
+<title>LISTENING NOW: {value}</title>\
+<rect width=\"124.25\" height=\"28\" fill=\"#0d1117\"/>\
+<rect x=\"124.25\" width=\"{}\" height=\"28\" fill=\"#fb4f67\"/>\
+<text x=\"62.125\" y=\"18\" fill=\"#fff\" font-family=\"Verdana,Geneva,DejaVu Sans,sans-serif\" font-size=\"11\" text-anchor=\"middle\">LISTENING NOW</text>\
+<text x=\"{}\" y=\"18\" fill=\"#fff\" font-family=\"Verdana,Geneva,DejaVu Sans,sans-serif\" font-size=\"11\" text-anchor=\"middle\">{value}</text></svg>",
+            width - 124.25,
+            124.25 + (width - 124.25) / 2.0
+        );
+        let mut response = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "image/svg+xml;charset=utf-8")
+            .body(Full::new(Bytes::from(svg)))
+            .unwrap();
+        response.headers_mut().insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            header::HeaderValue::from_static("*"),
+        );
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-cache, no-store, must-revalidate, max-age=0"),
+        );
+        response
+    }
+
+    /// `GET /invite/{code}`: landing HTML de compartir con servidor
+    /// custom (el enlace que genera la app). Acepta alias de 6 y
+    /// canónico de 8; el deep link lleva el alias de 6 + `?server=`.
+    pub fn bc_invite(
+        &self,
+        raw_code: &str,
+        request: &Request<hyper::body::Incoming>,
+    ) -> Response<Body> {
+        let normalized = normalize_code(raw_code);
+        let origin = if !self.config.public_origin.is_empty() {
+            self.config.public_origin.clone()
+        } else {
+            let host = request
+                .headers()
+                .get(header::HOST)
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or("localhost");
+            let proto = request
+                .headers()
+                .get("x-forwarded-proto")
+                .and_then(|h| h.to_str().ok())
+                .map(str::trim)
+                .filter(|p| *p == "https" || *p == "http")
+                .unwrap_or("http");
+            format!("{proto}://{host}")
+        };
+        let html = |status: StatusCode, body: String| {
+            let mut response = Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                .body(Full::new(Bytes::from(body)))
+                .unwrap();
+            response.headers_mut().insert(
+                "x-content-type-options",
+                header::HeaderValue::from_static("nosniff"),
+            );
+            response
+        };
+        if normalized.len() != 6 && normalized.len() != 8 {
+            return html(
+                StatusCode::BAD_REQUEST,
+                invite_html(raw_code, None, &origin),
+            );
+        }
+        let resolved = {
+            let registry = self.registry.read();
+            resolve_room(&registry, raw_code)
+        };
+        let Some((code, room)) = resolved else {
+            return html(
+                StatusCode::NOT_FOUND,
+                invite_html(&normalized, None, &origin),
+            );
+        };
+        let (members, track_line) = {
+            let inner = room.inner.read();
+            let track = inner.state.current_track().map(|t| {
+                let info = t.info();
+                if info.artist.is_empty() {
+                    info.title.clone()
+                } else {
+                    format!("{} - {}", info.title, info.artist)
+                }
+            });
+            (inner.state.users.len(), track)
+        };
+        html(
+            StatusCode::OK,
+            invite_html(alias_of(&code), Some((members, track_line)), &origin),
+        )
     }
 
     /// `POST /api/parties` — crea la sala en el núcleo y devuelve el token.
@@ -1746,6 +2099,16 @@ pub(crate) async fn run_bitchord_socket(
                         } else {
                             payload
                         };
+                        // Cap de frame BC (ronda 25): 128 KiB por defecto
+                        // (JAM_WEBSOCKET_MAX_BYTES), no los 16 KiB del Go
+                        // que desconectan setQueue legítimos con historial
+                        // largo ni los 512 KiB compartidos de antes.
+                        if data.len() > server.config.bc_ws_max_bytes {
+                            bc_error(&client, "frame_too_large", "Frame is too large.");
+                            client.close(1009, "frame_too_large");
+                            fragments.clear();
+                            continue 'socket;
+                        }
                         // Rate-limit Go: 30 frames/s, 25 controles/s.
                         let now = std::time::Instant::now();
                         let kind = serde_json::from_slice::<serde_json::Value>(data)
@@ -1887,7 +2250,13 @@ async fn dispatch_json(server: &Arc<Server>, client: &Arc<Client>, data: &[u8], 
         }
     }
     let Some(frame) = bitchord::incoming_frame(data) else {
-        // Frames desconocidos se ignoran en silencio (comportamiento Go).
+        // JSON malformado/no-objeto: error visible y socket vivo
+        // (desviación deliberada del Go, que desconecta; `null` se
+        // ignora en silencio como allí). Tipo desconocido también se
+        // ignora abajo, como el Go.
+        if data.trim_ascii() != b"null" {
+            bc_error(client, "bad_frame", "Malformed JSON frame.");
+        }
         return;
     };
     match frame.kind.as_str() {
@@ -2120,6 +2489,7 @@ async fn handle_control(
     received_at: i64,
 ) {
     let Some(action) = frame.action.clone() else {
+        bc_error(client, "unknown_action", "Unknown control action ''");
         return;
     };
     // Matriz de democracia (ronda 19) antes que nada para reproducción,
@@ -2187,13 +2557,8 @@ async fn handle_control(
             payload.position = position.max(0);
         }
         "setTrack" => {
-            let Some(track) = frame.track.clone() else {
-                let error = ErrorFrame {
-                    kind: "error",
-                    error: "missing_track".into(),
-                    message: "Track must include videoId.".into(),
-                };
-                enqueue_json(client, &error);
+            let Some(track) = frame.track.clone().filter(|t| !t.video_id.is_empty()) else {
+                bc_error(client, "invalid_track", "Track must include videoId.");
                 return;
             };
             // Host-only con anfitrión Metrolist: el invitado BitChord pide
@@ -2281,12 +2646,7 @@ async fn handle_control(
                 (Some(tracks), _) if !tracks.is_empty() => tracks,
                 (None, Some(track)) => vec![track],
                 _ => {
-                    let error = ErrorFrame {
-                        kind: "error",
-                        error: "missing_track".into(),
-                        message: "Track must include videoId.".into(),
-                    };
-                    enqueue_json(client, &error);
+                    bc_error(client, "no_tracks", "No tracks to add.");
                     return;
                 }
             };
@@ -2408,7 +2768,14 @@ async fn handle_control(
             autoplay_hint = Some(flags);
         }
         "queueClear" => {
-            // ClearUpcoming del Go: fuera la upcoming, la actual sigue.
+            // ClearUpcoming del Go: sin upcoming es error no_upcoming,
+            // no éxito con activity.
+            let (_c, upcoming, _t) =
+                bc_queue_snapshot(client).unwrap_or((None, Vec::new(), String::new()));
+            if upcoming.is_empty() {
+                bc_error(client, "no_upcoming", "No upcoming tracks to clear.");
+                return;
+            }
             payload.action = ACTION_QUEUE_CLEAR.into();
         }
         "queueMove" => {
@@ -2441,7 +2808,7 @@ async fn handle_control(
                     match upcoming.iter().position(|t| t.id() == video_id) {
                         Some(i) => from_upcoming = i as i64,
                         None => {
-                            bc_error(client, "not_found", "Track is not in the upcoming queue.");
+                            bc_error(client, "invalid_move", "Invalid queue indices.");
                             return;
                         }
                     }
@@ -2560,33 +2927,29 @@ async fn handle_control(
                 server_ms: server.now_ms(),
             };
             broadcast_json(&sockets, &frame_out);
+            send_control_activity(server, client, "setHostOnlyControl").await;
             return;
         }
         "setAutoplay" => {
             let Some(enabled) = frame.enabled else {
-                let error = ErrorFrame {
-                    kind: "error",
-                    error: "missing_enabled".into(),
-                    message: "setAutoplay requires enabled.".into(),
-                };
-                enqueue_json(client, &error);
+                bc_error(client, "invalid_autoplay", "setAutoplay requires enabled.");
                 return;
             };
             let Some(room) = client.room() else { return };
             {
                 let mut inner = room.inner.write();
-                inner.bc.autoplay_enabled = enabled;
+                if inner.bc.autoplay_enabled != enabled {
+                    inner.bc.autoplay_enabled = enabled;
+                    // updatedBy también al cambiar autoplay (Go).
+                    inner.bc.updated_by = Some(bc_member_id(&inner, &client.id()));
+                }
             }
             server.mark_dirty(&room);
-            let (members, max, host_only, sockets) = bc_room_members(server, &room);
-            let frame_out = MembersFrame {
-                kind: "members",
-                members,
-                max_members: max,
-                host_only_control: host_only,
-                server_ms: server.now_ms(),
-            };
-            broadcast_json(&sockets, &frame_out);
+            // El cliente lee autoplay del playback: state + activity,
+            // no members (ronda 25).
+            broadcast_bc_state(server, client).await;
+            send_direct_state(server, client).await;
+            send_control_activity(server, client, "setAutoplay").await;
             return;
         }
         "kick" => {
@@ -2601,7 +2964,7 @@ async fn handle_control(
             let error = ErrorFrame {
                 kind: "error",
                 error: "unknown_action".into(),
-                message: format!("Unknown action: {action}"),
+                message: format!("Unknown control action '{action}'"),
             };
             enqueue_json(client, &error);
             return;
@@ -2678,10 +3041,43 @@ async fn handle_control(
     broadcast_bc_state(server, client).await;
     send_direct_state(server, client).await;
     if let Some(failure) = failure {
-        bc_error(client, map_core_error(failure.code), &failure.message);
+        let code = if action == "previous" && failure.code == "end_of_queue" {
+            "start_of_queue"
+        } else {
+            map_core_error(failure.code)
+        };
+        bc_error(client, code, &failure.message);
         return;
     }
-    send_control_activity(server, client, &action).await;
+    let detail = match action.as_str() {
+        "setTrack" => frame
+            .track
+            .as_ref()
+            .map(|t| t.title.clone())
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("Changed the song to \"{t}\"")),
+        "queueAdd" => frame
+            .tracks
+            .as_ref()
+            .filter(|t| !t.is_empty())
+            .map(|tracks| {
+                if tracks.len() == 1 {
+                    format!("Added \"{}\" to the queue", tracks[0].title)
+                } else {
+                    format!(
+                        "Added \"{}\" and {} more to the queue",
+                        tracks[0].title,
+                        tracks.len() - 1
+                    )
+                }
+            }),
+        "setQueue" => frame
+            .queue
+            .as_ref()
+            .map(|q| format!("Replaced the queue with {} tracks", q.len())),
+        _ => None,
+    };
+    send_control_activity_detail(server, client, &action, detail).await;
 }
 
 /// Difunde un frame `state` a los miembros BitChord de la sala del cliente.
@@ -2816,7 +3212,7 @@ fn bc_room_members(
 async fn handle_room_limits(
     server: &Arc<Server>,
     client: &Arc<Client>,
-    _action: &str,
+    action: &str,
     frame: &IncomingFrame,
 ) {
     let Some(room) = client.room() else {
@@ -2829,6 +3225,17 @@ async fn handle_room_limits(
         return;
     };
     let max_members = frame.max_members;
+    // setMaxMembers del Go valida capacidad ANTES que el host.
+    if action == "setMaxMembers"
+        && max_members.is_none_or(|m| !(BC_MAX_MEMBERS_MIN..=BC_MAX_MEMBERS_MAX).contains(&m))
+    {
+        bc_error(
+            client,
+            "invalid_capacity",
+            "maxMembers must be between 2 and 10.",
+        );
+        return;
+    }
     let mut host_only_control = frame.host_only_control;
     {
         let _gate = room.sync_gate.lock().await;
@@ -2890,6 +3297,16 @@ async fn handle_room_limits(
         server_ms: server.now_ms(),
     };
     broadcast_json(&sockets, &members_frame);
+    send_control_activity(
+        server,
+        client,
+        if max_members.is_some() {
+            "setMaxMembers"
+        } else {
+            "setHostOnlyControl"
+        },
+    )
+    .await;
 }
 
 /// Control nativo `kick`: traduce memberId|userId → user_id del núcleo y
@@ -2905,51 +3322,52 @@ async fn handle_kick(server: &Arc<Server>, client: &Arc<Client>, frame: &Incomin
         enqueue_json(client, &error);
         return;
     };
+    // Orden del Go: host primero, luego miembro válido.
+    if !room.inner.read().is_host(client) {
+        bc_error(client, "host_only", "Only the host can kick members.");
+        return;
+    }
     let target_id = frame
         .member_id
         .clone()
         .or(frame.user_id.clone())
         .unwrap_or_default();
     if target_id.is_empty() {
-        let error = ErrorFrame {
-            kind: "error",
-            error: "missing_member".into(),
-            message: "Kick requires memberId or userId.".into(),
-        };
-        enqueue_json(client, &error);
+        bc_error(
+            client,
+            "invalid_member",
+            "Kick requires memberId or userId.",
+        );
         return;
     }
-    // memberId corto (hash del user_id) → user_id canónico del núcleo.
+    // memberId real de la meta (ronda 24) o userId → user_id del núcleo.
     let target_id = {
         let inner = room.inner.read();
-        if inner.clients.contains_key(&target_id) {
+        if inner.state.users.iter().any(|u| u.user_id == target_id) {
             target_id
         } else {
             inner
-                .state
-                .users
+                .bc
+                .members_meta
                 .iter()
-                .find(|u| {
-                    let hash = u
-                        .user_id
-                        .bytes()
-                        .fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64));
-                    format!("{hash:016x}") == target_id
-                })
-                .map(|u| u.user_id.clone())
+                .find(|(_, m)| m.member_id == target_id)
+                .map(|(id, _)| id.clone())
                 .unwrap_or(target_id)
         }
     };
-    // Solo el anfitrión expulsa (backend Go: host_only). Antes la acción
-    // se enrutaba con la identidad del host y cualquier invitado podía
-    // expulsar incluso al anfitrión (ronda 17).
-    if !room.inner.read().is_host(client) {
-        let error = ErrorFrame {
-            kind: "error",
-            error: "host_only".into(),
-            message: "Only the host can kick members.".into(),
-        };
-        enqueue_json(client, &error);
+    if target_id == client.id() {
+        bc_error(client, "invalid_member", "You cannot kick yourself.");
+        return;
+    }
+    if !room
+        .inner
+        .read()
+        .state
+        .users
+        .iter()
+        .any(|u| u.user_id == target_id)
+    {
+        bc_error(client, "not_found", "Member not found.");
         return;
     }
     let reason = frame
@@ -3024,6 +3442,9 @@ async fn handle_kick(server: &Arc<Server>, client: &Arc<Client>, frame: &Incomin
         server_ms: server.now_ms(),
     };
     broadcast_json(&sockets, &members_frame);
+    if kicked_ok {
+        send_control_activity(server, client, "kick").await;
+    }
 }
 
 /// Un tick del heartbeat: difunde un frame `state` a todos los sockets
@@ -3091,11 +3512,10 @@ fn map_core_error(code: &str) -> &'static str {
         "no_track" => "missing_track",
         "stale_track" => "not_found",
         "queue_too_large" => "queue_full",
-        "invalid_max_members" => "invalid_max_members",
-        "max_members_too_low" => "max_members_too_low",
-        "missing_max_members" => "missing_max_members",
+        "invalid_max_members" | "missing_max_members" => "invalid_capacity",
+        "max_members_too_low" => "party_too_small",
         "user_not_found" => "not_found",
-        "cannot_kick_self" => "bad_request",
+        "cannot_kick_self" => "invalid_member",
         "end_of_queue" => "end_of_queue",
         "duplicate_track" | "duplicate_suggestion" => "duplicate_track",
         "not_in_room" => "not_in_party",
@@ -3206,6 +3626,15 @@ async fn suggest_to_metro_host(
 
 /// Difunde un frame `activity` con el detalle textual del original Go.
 async fn send_control_activity(server: &Arc<Server>, client: &Arc<Client>, action: &str) {
+    send_control_activity_detail(server, client, action, None).await;
+}
+
+async fn send_control_activity_detail(
+    server: &Arc<Server>,
+    client: &Arc<Client>,
+    action: &str,
+    detail_override: Option<String>,
+) {
     let Some(room) = client.room() else { return };
     let now = server.now_ms();
     let (name, members) = {
@@ -3226,34 +3655,36 @@ async fn send_control_activity(server: &Arc<Server>, client: &Arc<Client>, actio
                 .collect::<Vec<_>>(),
         )
     };
-    let detail = match action {
-        "play" => "Started playback",
-        "pause" => "Paused playback",
-        "seek" => "Changed the playback position",
-        "queueClear" => "Cleared upcoming tracks",
-        "next" => "Skipped to the next song",
-        "previous" => "Went back to the previous song",
-        "queueMove" => "Reordered the upcoming queue",
-        other => return_activity_default(other),
-    };
+    let detail = detail_override.unwrap_or_else(|| {
+        match action {
+            "play" => "Started playback",
+            "pause" => "Paused playback",
+            "seek" => "Changed the playback position",
+            "queueClear" => "Cleared upcoming tracks",
+            "queueRemove" => "Removed a track from the queue",
+            "next" => "Skipped to the next song",
+            "previous" => "Went back to the previous song",
+            "queueMove" => "Reordered the upcoming queue",
+            "kick" => "Removed a listener from the party",
+            "setMaxMembers" => "Changed the party size",
+            "setAutoplay" => "Changed AutoPlay",
+            other => return_activity_default(other),
+        }
+        .to_owned()
+    });
     let activity = ActivityFrame {
         kind: "activity",
         action: action.to_string(),
         by: name,
-        detail: detail.to_string(),
+        detail,
         at_ms: now,
     };
     broadcast_json(&members, &activity);
 }
 
 fn return_activity_default(other: &str) -> &str {
-    match other {
-        "queueAdd" => "Added a track to the queue",
-        "setTrack" => "Changed the song",
-        "setQueue" => "Replaced the queue",
-        "queueRemove" => "Removed a track from the queue",
-        _ => other,
-    }
+    // Sin título/conteo conocidos, el Go usa el nombre de la acción.
+    other
 }
 
 /// Difunde un frame JSON a una lista de sockets (solo BitChord; los sockets
@@ -3376,6 +3807,29 @@ mod tests {
         ] {
             assert_eq!(validate_join_body(&body(json)).err(), Some(message));
         }
+    }
+
+    #[test]
+    fn presence_e_invite_como_go() {
+        assert!(valid_presence_uuid("123e4567-e89b-12d3-a456-426614174000"));
+        assert!(!valid_presence_uuid("nope"));
+        let mut tracker = PresenceTracker::default();
+        tracker.report("id1", "android", true, 1_000, 300);
+        tracker.report("id2", "browser", true, 1_000, 300);
+        assert_eq!(tracker.counts(2_000, 300), (1, 0, 1));
+        tracker.report("id1", "android", false, 2_000, 300);
+        assert_eq!(tracker.counts(2_000, 300), (0, 0, 1));
+        // Ventana intervalo+90 s expirada.
+        assert_eq!(tracker.counts(2_000 + 391_000, 300), (0, 0, 0));
+        let html = invite_html(
+            "123456",
+            Some((2, Some("Tema - Artista".into()))),
+            "https://h.example",
+        );
+        assert!(html.contains("intent://party/123456?server=https%3A%2F%2Fh.example"));
+        assert!(html.contains("Listen Together • 2 in party"));
+        let html = invite_html("<x>", None, "https://h.example");
+        assert!(html.contains("Party Not Found") && html.contains("&lt;x&gt;"));
     }
 
     #[test]

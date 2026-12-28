@@ -50,6 +50,24 @@ fn plain(status: StatusCode, body: impl Into<Bytes>) -> Response<Body> {
     );
     response
 }
+fn add_cors_headers(response: &mut Response<Body>, origin: &str) {
+    if let Ok(value) = header::HeaderValue::from_str(origin) {
+        response
+            .headers_mut()
+            .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+    }
+    response
+        .headers_mut()
+        .insert(header::VARY, header::HeaderValue::from_static("Origin"));
+    response.headers_mut().insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        header::HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    response.headers_mut().insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        header::HeaderValue::from_static("Content-Type, Authorization"),
+    );
+}
 fn upgrade_error(status: StatusCode) -> Response<Body> {
     let mut response = plain(
         status,
@@ -140,6 +158,15 @@ fn origin_host(origin: &str) -> Option<&str> {
     Some(authority)
 }
 pub fn validate_upgrade<B>(request: &Request<B>) -> Result<(), StatusCode> {
+    validate_upgrade_with_origins(request, &[])
+}
+
+/// Upgrade WS: Origin ausente o same-host siempre; cross-origin solo
+/// si está en `JAM_ALLOWED_ORIGINS` (ronda 25, como el Go).
+pub fn validate_upgrade_with_origins<B>(
+    request: &Request<B>,
+    allowed_origins: &[String],
+) -> Result<(), StatusCode> {
     let headers = request.headers();
     if !tokens(headers, header::CONNECTION, "upgrade") {
         return Err(StatusCode::BAD_REQUEST);
@@ -154,15 +181,20 @@ pub fn validate_upgrade<B>(request: &Request<B>) -> Result<(), StatusCode> {
         return Err(StatusCode::BAD_REQUEST);
     }
     if let Some(origin) = headers.get(header::ORIGIN) {
-        let origin = origin.to_str().ok().and_then(origin_host);
-        let host = request
-            .uri()
-            .authority()
-            .map(|a| a.as_str())
-            .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()))
-            .unwrap_or("");
-        if !origin.is_some_and(|origin| origin.eq_ignore_ascii_case(host)) {
-            return Err(StatusCode::FORBIDDEN);
+        let origin_raw = origin.to_str().unwrap_or_default();
+        if allowed_origins.iter().any(|o| o == origin_raw) {
+            // Origen web permitido explícitamente.
+        } else {
+            let origin = origin.to_str().ok().and_then(origin_host);
+            let host = request
+                .uri()
+                .authority()
+                .map(|a| a.as_str())
+                .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()))
+                .unwrap_or("");
+            if !origin.is_some_and(|origin| origin.eq_ignore_ascii_case(host)) {
+                return Err(StatusCode::FORBIDDEN);
+            }
         }
     }
     let key = headers
@@ -245,7 +277,53 @@ impl Server {
             &self.config.trusted_proxies,
         )
     }
+    /// CORS como el Go (ronda 25): preflight OPTIONS interceptado en
+    /// cualquier ruta (403 si Origin no permitido, 204 en caso
+    /// contrario) y headers solo si Origin ∈ JAM_ALLOWED_ORIGINS.
+    /// Sin Origin (nativos) todo sigue igual.
     async fn route(
+        self: Arc<Self>,
+        request: Request<Incoming>,
+        peer: SocketAddr,
+        upgraded: Arc<AtomicBool>,
+        admin_digest: Option<[u8; 32]>,
+    ) -> Result<Response<Body>, Infallible> {
+        let origin = request
+            .headers()
+            .get(header::ORIGIN)
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let allowed =
+            !origin.is_empty() && self.config.allowed_origins.iter().any(|o| o == &origin);
+        if request.method() == Method::OPTIONS {
+            if !origin.is_empty() && !allowed {
+                return Ok(plain(StatusCode::FORBIDDEN, "origin not allowed\n"));
+            }
+            let mut response = Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            if allowed {
+                add_cors_headers(&mut response, &origin);
+            }
+            return Ok(response);
+        }
+        let mut response = self
+            .route_inner(request, peer, upgraded, admin_digest)
+            .await?;
+        // Stats/badge ya fuerzan ACAO *; no pisarlo.
+        if allowed
+            && !response
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        {
+            add_cors_headers(&mut response, &origin);
+        }
+        Ok(response)
+    }
+
+    async fn route_inner(
         self: Arc<Self>,
         mut request: Request<Incoming>,
         peer: SocketAddr,
@@ -317,7 +395,9 @@ impl Server {
                     Ok(reservation) => reservation,
                     Err(response) => return Ok(response),
                 };
-                if let Err(status) = validate_upgrade(&request) {
+                if let Err(status) =
+                    validate_upgrade_with_origins(&request, &self.config.allowed_origins)
+                {
                     return Ok(upgrade_error(status));
                 }
                 let key = request.headers().get(header::SEC_WEBSOCKET_KEY).unwrap();
@@ -384,6 +464,40 @@ impl Server {
             }
             "/healthz" => self.bc_healthz(),
             "/api/time" => self.bc_time(),
+            "/api/presence" => {
+                if request.method() != Method::POST {
+                    return Ok(crate::bitchord_api::bc_method_not_allowed_for(
+                        request.method(),
+                    ));
+                }
+                let source = self.request_source(&request, peer);
+                self.clone().bc_presence(&mut request, source).await
+            }
+            "/api/stats/live" => {
+                if request.method() != Method::GET && request.method() != Method::HEAD {
+                    return Ok(crate::bitchord_api::bc_method_not_allowed_for(
+                        request.method(),
+                    ));
+                }
+                self.bc_stats_live()
+            }
+            "/api/stats/live/badge.svg" => {
+                if request.method() != Method::GET && request.method() != Method::HEAD {
+                    return Ok(crate::bitchord_api::bc_method_not_allowed_for(
+                        request.method(),
+                    ));
+                }
+                self.bc_stats_badge()
+            }
+            path if path.starts_with("/invite/") => {
+                if request.method() != Method::GET && request.method() != Method::HEAD {
+                    return Ok(crate::bitchord_api::bc_method_not_allowed_for(
+                        request.method(),
+                    ));
+                }
+                let code = path.trim_start_matches("/invite/").to_string();
+                self.bc_invite(&code, &request)
+            }
             // Protocolo Mochy (l2g): la app antepone /l2g al servidor elegido.
             "/l2g/health" => self.mochy_health(),
             "/l2g/rooms" => {
@@ -514,7 +628,9 @@ impl Server {
                     Ok(reservation) => reservation,
                     Err(response) => return Ok(response),
                 };
-                if let Err(status) = validate_upgrade(&request) {
+                if let Err(status) =
+                    validate_upgrade_with_origins(&request, &self.config.allowed_origins)
+                {
                     return Ok(upgrade_error(status));
                 }
                 // Validar token y sala ANTES del upgrade. Un token de sesión
@@ -726,7 +842,7 @@ impl Server {
             Ok(reservation) => reservation,
             Err(response) => return Ok(response),
         };
-        if let Err(status) = validate_upgrade(&request) {
+        if let Err(status) = validate_upgrade_with_origins(&request, &self.config.allowed_origins) {
             return Ok(upgrade_error(status));
         }
         let key = request.headers().get(header::SEC_WEBSOCKET_KEY).unwrap();

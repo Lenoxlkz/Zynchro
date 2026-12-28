@@ -187,6 +187,18 @@ pub struct Config {
     pub port: String,
     pub database_file: PathBuf,
     pub trusted_proxies: Vec<IpNet>,
+    /// Orígenes web permitidos CORS/WS (`JAM_ALLOWED_ORIGINS`, CSV
+    /// exacto como el Go; vacío = ningún origen browser, nativos sin
+    /// Origin siempre ok). Nunca `*` por defecto.
+    pub allowed_origins: Vec<String>,
+    /// Origen público para enlaces /invite (`JAM_PUBLIC_ORIGIN`).
+    pub public_origin: String,
+    /// Intervalo de presence (`JAM_PRESENCE_INTERVAL_SEC`, def. 300).
+    pub presence_interval_sec: u64,
+    /// Cap de frame WS BitChord (`JAM_WEBSOCKET_MAX_BYTES`). Defecto
+    /// 128 KiB, desviación deliberada del 16 KiB del Go: el setQueue
+    /// legítimo con historial largo lo supera y el Go desconecta.
+    pub bc_ws_max_bytes: usize,
     pub ua_policy_file: PathBuf,
     pub ua_admin_token: String,
 }
@@ -223,10 +235,36 @@ impl Config {
             Some(value) => parse_trusted_proxies(&value)?,
             None => parse_trusted_proxies("127.0.0.0/8,::1/128")?,
         };
+        let allowed_origins = lookup("JAM_ALLOWED_ORIGINS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "*")
+            .map(str::to_owned)
+            .collect();
+        let public_origin = lookup("JAM_PUBLIC_ORIGIN")
+            .map(|s| s.trim().trim_end_matches('/').to_owned())
+            .filter(|s| {
+                (s.starts_with("http://") || s.starts_with("https://"))
+                    && !s[8..].contains(['/', '?', '#'])
+            })
+            .unwrap_or_default();
+        let presence_interval_sec = lookup("JAM_PRESENCE_INTERVAL_SEC")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|v| (10..=3600).contains(v))
+            .unwrap_or(300);
+        let bc_ws_max_bytes = lookup("JAM_WEBSOCKET_MAX_BYTES")
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map(|v| v.clamp(16_384, 524_288))
+            .unwrap_or(131_072);
         Ok(Self {
             port,
             database_file,
             trusted_proxies,
+            allowed_origins,
+            public_origin,
+            presence_interval_sec,
+            bc_ws_max_bytes,
             ua_policy_file: lookup("UA_POLICY_FILE").unwrap_or_default().into(),
             ua_admin_token: lookup("UA_ADMIN_TOKEN").unwrap_or_default(),
         })

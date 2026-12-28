@@ -378,7 +378,7 @@ async fn defaults_playing_and_positions_like_go() {
 
     // previous sin historial: error visible, no silencio.
     let error = act_err(&mut host, "previous", serde_json::json!({})).await;
-    assert_eq!(error["error"], "end_of_queue", "{error}");
+    assert_eq!(error["error"], "start_of_queue", "{error}");
 
     // setTrack sin opcionales: sonando desde 0.
     let (state, _q) = act(

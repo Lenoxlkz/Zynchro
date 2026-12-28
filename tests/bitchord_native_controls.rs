@@ -213,9 +213,9 @@ async fn set_max_members_and_room_limits_controls() {
         .await
         .unwrap();
     let error = ws_text_of(&mut socket, "error").await;
-    assert_eq!(error["error"], "invalid_max_members");
+    assert_eq!(error["error"], "invalid_capacity");
 
-    // Sin campo → missing_max_members.
+    // Sin campo → invalid_capacity (Go).
     socket
         .send(Message::Text(
             r#"{"type":"control","action":"setMaxMembers"}"#.into(),
@@ -223,7 +223,7 @@ async fn set_max_members_and_room_limits_controls() {
         .await
         .unwrap();
     let error = ws_text_of(&mut socket, "error").await;
-    assert_eq!(error["error"], "missing_max_members");
+    assert_eq!(error["error"], "invalid_capacity");
 
     // El límite se aplica en el núcleo: maxMembers=2 permite 1 join y
     // rechaza el segundo con party_full (409).
@@ -350,8 +350,10 @@ async fn set_autoplay_control_updates_party_flag() {
         ))
         .await
         .unwrap();
-    let members = ws_text_of(&mut socket, "members").await;
-    assert_eq!(members["hostOnlyControl"], false);
+    // Ronda 25: setAutoplay difunde state (el cliente lee autoplay
+    // del playback) + activity, no members.
+    let state = ws_text_of(&mut socket, "state").await;
+    assert_eq!(state["playback"]["autoplayEnabled"], true);
 
     // Sin enabled → error.
     socket
@@ -361,7 +363,7 @@ async fn set_autoplay_control_updates_party_flag() {
         .await
         .unwrap();
     let error = ws_text_of(&mut socket, "error").await;
-    assert_eq!(error["error"], "missing_enabled");
+    assert_eq!(error["error"], "invalid_autoplay");
 
     // El snapshot REST refleja la sala viva.
     let path = format!("/api/parties/{code}");

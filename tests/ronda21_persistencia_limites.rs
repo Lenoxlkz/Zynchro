@@ -222,7 +222,8 @@ async fn reinicio_conserva_extensiones_y_pausa_la_sala_sonando() {
     ))
     .await
     .unwrap();
-    let _ = json_of(&mut host, "members").await;
+    // Ronda 25: setAutoplay difunde state+activity, no members.
+    let _ = json_of(&mut host, "state").await;
     act(
         &mut host,
         "setQueue",

@@ -127,7 +127,7 @@ pub struct IncomingFrame {
     #[serde(rename = "type")]
     pub kind: String,
     #[serde(default)]
-    pub client_ms: i64,
+    pub client_ms: serde_json::Value,
     #[serde(default)]
     pub action: Option<String>,
     #[serde(default)]
@@ -200,8 +200,71 @@ impl IncomingTrack {
     }
 }
 
+/// Parseo tolerante por campo como el Go (ronda 25): todo número es
+/// float64 y se trunca hacia cero al convertir; un campo con tipo
+/// erróneo es «ausente», no mata el frame entero en silencio (antes
+/// `positionMs:1.9` o `clientMs:null` descartaban todo). `None` solo
+/// si no es un objeto JSON (malformado/array/escalar; `null` lo trata
+/// el llamador como ignorado, como el Go).
 pub fn incoming_frame(data: &[u8]) -> Option<IncomingFrame> {
-    serde_json::from_slice(data).ok()
+    let value: serde_json::Value = serde_json::from_slice(data).ok()?;
+    let obj = value.as_object()?;
+    fn trunc(value: &serde_json::Value) -> Option<i64> {
+        value.as_f64().map(|f| f as i64)
+    }
+    fn text(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<String> {
+        obj.get(key).and_then(|v| v.as_str()).map(str::to_owned)
+    }
+    fn track(value: &serde_json::Value) -> Option<IncomingTrack> {
+        let t = value.as_object()?;
+        Some(IncomingTrack {
+            video_id: text(t, "videoId").unwrap_or_default(),
+            title: text(t, "title").unwrap_or_default(),
+            artist: text(t, "artist").unwrap_or_default(),
+            thumbnail_url: text(t, "thumbnailUrl").unwrap_or_default(),
+            // Go: durationMs solo si >0 antes de truncar (0.5 → 0 presente).
+            duration_ms: t
+                .get("durationMs")
+                .and_then(|v| v.as_f64())
+                .filter(|f| *f > 0.0)
+                .map(|f| f as i64)
+                .unwrap_or(0),
+            from_autoplay: t
+                .get("fromAutoplay")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        })
+    }
+    fn tracks(
+        obj: &serde_json::Map<String, serde_json::Value>,
+        key: &str,
+    ) -> Option<Vec<IncomingTrack>> {
+        obj.get(key)?
+            .as_array()
+            .map(|items| items.iter().filter_map(track).collect())
+    }
+    Some(IncomingFrame {
+        kind: text(obj, "type").unwrap_or_default(),
+        client_ms: obj.get("clientMs").cloned().unwrap_or(serde_json::json!(0)),
+        action: text(obj, "action"),
+        position_ms: obj.get("positionMs").and_then(trunc),
+        is_playing: obj.get("isPlaying").and_then(|v| v.as_bool()),
+        queue_index: obj.get("queueIndex").and_then(trunc),
+        track: obj.get("track").and_then(track),
+        tracks: tracks(obj, "tracks"),
+        queue: tracks(obj, "queue"),
+        play_next: obj.get("playNext").and_then(|v| v.as_bool()),
+        video_id: text(obj, "videoId"),
+        index: obj.get("index").and_then(trunc),
+        from_index: obj.get("fromIndex").and_then(trunc),
+        to_index: obj.get("toIndex").and_then(trunc),
+        max_members: obj.get("maxMembers").and_then(trunc),
+        host_only_control: obj.get("hostOnlyControl").and_then(|v| v.as_bool()),
+        member_id: text(obj, "memberId"),
+        user_id: text(obj, "userId"),
+        reason: text(obj, "reason"),
+        enabled: obj.get("enabled").and_then(|v| v.as_bool()),
+    })
 }
 
 // ----------------------------- Frames de salida ----------------------------
@@ -221,7 +284,7 @@ pub struct WelcomeFrame<'a> {
 pub struct PongFrame {
     #[serde(rename = "type")]
     pub kind: &'static str,
-    pub client_ms: i64,
+    pub client_ms: serde_json::Value,
     pub server_ms: i64,
 }
 
@@ -319,6 +382,14 @@ mod tests {
         assert_eq!(frame.tracks.as_ref().unwrap().len(), 2);
         assert_eq!(frame.tracks.as_ref().unwrap()[1].video_id, "b2");
         assert!(incoming_frame(b"{").is_none());
-        assert!(incoming_frame(br#"{"type":42}"#).is_none());
+        // Tipo erróneo = ausente (Go), no frame muerto.
+        assert_eq!(incoming_frame(br#"{"type":42}"#).unwrap().kind, "");
+        // Floats truncados como el float64 del Go; null = ausente.
+        let frame = incoming_frame(
+            br#"{"type":"control","action":"seek","positionMs":1.9,"clientMs":null}"#,
+        )
+        .unwrap();
+        assert_eq!(frame.position_ms, Some(1));
+        assert!(frame.client_ms.is_null());
     }
 }

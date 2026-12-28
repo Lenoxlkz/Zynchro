@@ -954,7 +954,10 @@ async fn uas_accepts_bare_token_and_exact_bearer_and_checks_method_before_auth()
             assert!(response.ends_with("unauthorized\n"));
         }
     }
-    for method in ["POST", "PUT", "DELETE", "OPTIONS", "HEAD"] {
+    // OPTIONS es preflight CORS (ronda 25, como el Go): 204 sin Origin.
+    let response = running.request("OPTIONS", "/uas", "").await;
+    assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+    for method in ["POST", "PUT", "DELETE", "HEAD"] {
         let response = running
             .request(method, "/uas", "Authorization: wrong\r\n")
             .await;
