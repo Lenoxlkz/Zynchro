@@ -232,6 +232,12 @@ impl Store {
         } else {
             return Ok(false);
         }
+        // Receipts acotados (ronda 22): si el worker de DB se atasca,
+        // no acumular esperas sin fin; el conteo UA es aproximado y
+        // perder muestras bajo atasco es preferible a crecer en memoria.
+        if state.receipts.len() >= MAX_TRACKED_USER_AGENTS {
+            return Ok(false);
+        }
         let delta = state.pending.entry(ua).or_default();
         *delta = delta.saturating_add(1);
         state.receipts.push(receipt);

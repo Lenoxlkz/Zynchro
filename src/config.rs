@@ -25,7 +25,10 @@ pub const ALIAS_JOIN_MAX_FAILURES: usize = 3;
 pub const ALIAS_JOIN_WINDOW: Duration = Duration::from_secs(600);
 pub const HOST_FAILOVER_TIMEOUT: Duration = Duration::from_secs(30);
 pub const HOST_FAILOVER_CHECK_INTERVAL: Duration = Duration::from_secs(5);
-pub const SESSION_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
+/// Barrido de sesiones expiradas: 10 s (ronda 22, antes 60) para que
+/// las gracias nativas cortas (BitChord 45 s, Mochy 30/60 s) no se
+/// estiren un minuto extra ocupando cupo.
+pub const SESSION_CLEANUP_INTERVAL: Duration = Duration::from_secs(10);
 pub const EMPTY_ROOM_CLEANUP_TIMEOUT: Duration = Duration::from_secs(300);
 pub const EMPTY_ROOM_CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
 /// TTL de un asiento creado por REST (BitChord) que nunca abre su WebSocket:
@@ -128,7 +131,6 @@ pub const MSG_TYPE_JOIN_REJECTED: &str = "join_rejected";
 pub const MSG_TYPE_USER_JOINED: &str = "user_joined";
 pub const MSG_TYPE_USER_LEFT: &str = "user_left";
 pub const MSG_TYPE_SYNC_PLAYBACK: &str = "sync_playback";
-pub const MSG_TYPE_BUFFER_WAIT: &str = "buffer_wait";
 pub const MSG_TYPE_BUFFER_COMPLETE: &str = "buffer_complete";
 pub const MSG_TYPE_ERROR: &str = "error";
 pub const MSG_TYPE_PONG: &str = "pong";

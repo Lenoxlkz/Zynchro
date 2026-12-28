@@ -714,10 +714,18 @@ impl Server {
                             .saturating_sub(crate::mochy_api::MOCHY_START_LEAD_MS)
                         && (-MAX_DRIFT_SAMPLE_AGE_MS..=MAX_DRIFT_SAMPLE_AGE_MS).contains(&age)
                     {
-                        pong.drift_valid = true;
-                        pong.drift_ms = p
-                            .position
-                            .wrapping_sub(live_playback_position(&inner.state, captured));
+                        // Posición capada a la duración y deriva plausible
+                        // (ronda 22): una muestra rota no debe marcar
+                        // válida una deriva de horas sobre la que el
+                        // cliente actúe; el state_mismatch sigue reparando.
+                        let duration = inner.state.current_track().map(|t| t.info().duration);
+                        let reported = clamp_position_for_track(p.position, duration);
+                        let drift =
+                            reported.saturating_sub(live_playback_position(&inner.state, captured));
+                        if drift.abs() <= 30_000 {
+                            pong.drift_valid = true;
+                            pong.drift_ms = drift;
+                        }
                     }
                 }
                 if p.has_state_hash

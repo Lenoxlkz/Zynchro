@@ -1193,7 +1193,7 @@ async fn client_queue_byte_limit_is_inclusive_and_priority_pongs_drop_only_exces
 }
 
 #[test]
-fn generated_room_codes_ids_and_tokens_match_go_formats_and_do_not_repeat() {
+fn generated_room_codes_ids_and_tokens_do_not_repeat() {
     let mut ids = std::collections::HashSet::new();
     let mut tokens = std::collections::HashSet::new();
     for _ in 0..100 {
@@ -1205,11 +1205,13 @@ fn generated_room_codes_ids_and_tokens_match_go_formats_and_do_not_repeat() {
         assert!(!code.contains(['O', 'I', 'L']));
         for prefix in ["user", "sug"] {
             let id = zynchro::server::generate_id(prefix);
+            // Ronda 22: id opaco de 128 bits en hex, sin timestamp
+            // (el formato Go filtraba el instante y colisionaba).
             let fields = id.split('_').collect::<Vec<_>>();
-            assert_eq!(fields.len(), 3);
+            assert_eq!(fields.len(), 2);
             assert_eq!(fields[0], prefix);
-            assert!(fields[1].parse::<u128>().unwrap() > 0);
-            assert!(fields[2].parse::<u32>().unwrap() < 10000);
+            assert_eq!(fields[1].len(), 32);
+            assert!(fields[1].bytes().all(|b| b.is_ascii_hexdigit()));
             assert!(ids.insert(id));
         }
         let token = zynchro::server::generate_token();
