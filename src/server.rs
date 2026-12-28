@@ -569,17 +569,30 @@ impl Server {
         }
     }
 }
+/// Reloj de protocolo monotónico anclado a pared al arrancar: los
+/// saltos NTP posteriores no expiran sesiones ni disparan failover
+/// (antes `wall_ms` leía el reloj de pared en cada llamada).
 pub fn wall_ms() -> i64 {
-    GoTime::now().unix_ms()
+    crate::validation::server_now_ms()
 }
+/// Id opaco impredecible (ronda 22): 128 bits aleatorios en hex. Antes
+/// era timestamp en nanosegundos + 13 bits: filtraba el instante de
+/// creación, era adivinable en ventana corta y una colisión de
+/// sugerencia sobrescribía la existente. Los ids son públicos
+/// (members/welcome), no credenciales, pero la colisión sí era un
+/// fallo de corrección.
 pub fn generate_id(prefix: &str) -> String {
-    let mut bytes = [0; 2];
+    let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).expect("OS randomness unavailable");
-    format!(
-        "{prefix}_{}_{}",
-        time::OffsetDateTime::now_utc().unix_timestamp_nanos(),
-        u16::from_ne_bytes(bytes) % 10000
-    )
+    const HEX: &[u8] = b"0123456789abcdef";
+    let mut id = String::with_capacity(prefix.len() + 33);
+    id.push_str(prefix);
+    id.push('_');
+    for b in bytes {
+        id.push(HEX[(b >> 4) as usize] as char);
+        id.push(HEX[(b & 15) as usize] as char);
+    }
+    id
 }
 pub fn generate_token() -> String {
     let mut bytes = [0; SESSION_TOKEN_BYTES];
@@ -1316,4 +1329,21 @@ fn decode_persisted<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, s
     let value = DeserializeSeed::deserialize(Normalize { dictionary: false }, &mut deserializer)?;
     deserializer.end()?;
     serde_json::from_value(value)
+}
+
+#[cfg(test)]
+mod tests_ronda22 {
+    use super::generate_id;
+    use std::collections::HashSet;
+
+    #[test]
+    fn generate_id_es_aleatorio_y_sin_colisiones() {
+        let ids: HashSet<String> = (0..1_000).map(|_| generate_id("user")).collect();
+        assert_eq!(ids.len(), 1_000);
+        for id in &ids {
+            let hex = id.strip_prefix("user_").unwrap();
+            assert_eq!(hex.len(), 32);
+            assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+    }
 }

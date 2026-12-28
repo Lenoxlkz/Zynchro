@@ -338,7 +338,9 @@ fn cardinality_counts_even_empty_and_invalid_entries_before_prost_decode() {
             .into(),
             request_id: 31,
         };
-        assert_eq!(request.decode_client_capabilities().is_ok(), length == 64);
+        // Ronda 22: la feature larga se ignora, la negociación sigue.
+        let decoded = request.decode_client_capabilities().unwrap();
+        assert_eq!(decoded.features.len(), usize::from(length == 64));
     }
 }
 

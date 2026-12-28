@@ -1,7 +1,7 @@
 # Zynchro
 
 [![CI](https://github.com/Lenoxlkz/Zynchro/actions/workflows/ci.yml/badge.svg)](https://github.com/Lenoxlkz/Zynchro/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/tests-283%20passed-brightgreen)](./AGENTS.md)
+[![Tests](https://img.shields.io/badge/tests-285%20passed-brightgreen)](./AGENTS.md)
 [![Rust](https://img.shields.io/badge/rust-1.100-orange)](./rust-toolchain.toml)
 [![Deploy](https://img.shields.io/badge/deploy-Docker%20%7C%20Render%20%7C%20Railway%20%7C%20VPS-informational)](#deployment)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](./LICENSE)

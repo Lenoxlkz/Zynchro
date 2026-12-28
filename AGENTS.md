@@ -17,7 +17,7 @@ registro.
 2. [Mapa del código](#mapa-del-código)
 3. [Cómo se fusionaron los tres protocolos](#cómo-se-fusionaron-los-tres-protocolos)
 4. [Cómo funciona (detalle)](#cómo-funciona-detalle)
-5. [Inventario de pruebas (283 en verde)](#inventario-de-pruebas-283-en-verde)
+5. [Inventario de pruebas (285 en verde)](#inventario-de-pruebas-285-en-verde)
 6. [Registro de correcciones](#registro-de-correcciones-causa-raíz--arreglo--test)
 7. [Despliegue (resumen operativo)](#despliegue-resumen-operativo)
 8. [Convenciones](#convenciones)
@@ -212,7 +212,7 @@ detalle técnico de cómo funciona el servidor.)
   de sesión del núcleo; persisten en `redb` y valen para reconnect y
   rejoin (BitChord/Mochy vía `memberId`).
 
-## Inventario de pruebas (283 en verde)
+## Inventario de pruebas (285 en verde)
 
 `cargo test --all` — CI ejecuta además `fmt --check`, `clippy -D warnings`,
 la suite completa y un smoke de Docker (`/healthz` con `PORT` inyectado)
@@ -237,7 +237,7 @@ en cada push.
 | `democracy_suggestions` | 6 | ronda 19: invitado Metrolist democracia/host-only, host_sequence envenenado, sugerencia a anfitrión BitChord con ambos flags, avisos a autores BitChord/Mochy, failover con join+sugerencia pendientes |
 | `mochy_fidelity` | 8 | ronda 20: play/barrera con generación, size cupo+settings, end cross-protocolo, spectate/pos/asientos/kick, next+cola núcleo, burst, hello-timeout |
 | `ronda21_persistencia_limites` | 7 | ronda 21: reinicio conserva extensiones y pausa sala sonando, sala vieja defaults, límite alias 3/10 min + reset, lead 350/pausa inmediata, gracia BitChord 45 s, rate-limit frames |
-| unitarias en crate | 52 | códigos, wire, modelos, timer idle JSON, cola JSON bytes/desalojo/aborto, limitador deslizante |
+| unitarias en crate | 53 | códigos, wire, modelos, timer idle JSON, cola JSON bytes/desalojo/aborto, limitador deslizante |
 | `docker` (job CI) | — | construye la imagen y comprueba `/healthz` con `PORT` inyectado |
 
 ## Registro de correcciones (causa raíz → arreglo → test)
@@ -312,6 +312,28 @@ limpieza de documentación.
     source of metroserver (fork)…» desaparecieron: el origen quedó
     descrito como ejemplo de arquitectura, no como base de
     funcionamiento.
+23. **Restos del núcleo (ronda 22, pendientes menores)** — IDs
+    `user_`/`sug_` con 128 bits aleatorios en hex (antes timestamp +
+    13 bits: adivinables y con colisión que sobrescribía sugerencias);
+    aprobar una sugerencia ya sonando/en cola es idempotente aunque la
+    cola esté llena (antes `queue_full` dejaba el banner vivo);
+    una feature de capabilities >64 bytes se ignora como las
+    desconocidas en vez de tumbar la negociación; barrido de sesiones
+    cada 10 s (antes 60) acorde a las gracias nativas cortas; drift de
+    ping con posición capada a duración y deriva plausible ≤30 s;
+    `wall_ms` lee el reloj de protocolo monotónico anclado (saltos NTP
+    ya no expiran sesiones ni disparan failover; la restauración sigue
+    comparando contra pared al arrancar); frames texto en Metrolist y
+    binarios en las caras JSON se mantienen como tolerancia intencional
+    verificada (hay tests de paridad que los ejercen; rechazarlos
+    arriesga un cliente real por pura conformancia); receipts de User-Agent del
+    store acotados (el canal de comandos espera reply en cada llamada,
+    así que su cola ya está acotada por concurrencia); encoder
+    `buffer_wait` muerto retirado (el mensaje queda en el proto por
+    compatibilidad; nadie lo emitía, tampoco upstream). Tests: 2
+    unitarias nuevas (IDs sin colisión, approve idempotente con cola
+    llena) + expectativas de feature larga e IDs actualizadas.
+    Suite: 283→285.
 22. **Persistencia, límites, reloj y backpressure (ronda 21, sub-lote
     D)** — decisiones: las extensiones BitChord/Mochy persisten en redb
     (password y hostKey Mochy incluidos, decisión expresa; nunca en

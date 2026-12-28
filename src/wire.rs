@@ -68,16 +68,13 @@ impl DecodedRequest {
     pub fn decode_client_capabilities(&self) -> Result<pb::ClientCapabilities, CodecError> {
         count_capabilities_features(&self.payload)
             .map_err(|e| e.with_request_id(self.request_id))?;
-        let payload: pb::ClientCapabilities = self.decode_payload()?;
-        if payload
+        let mut payload: pb::ClientCapabilities = self.decode_payload()?;
+        // Una feature futura demasiado larga se ignora como las
+        // desconocidas (ronda 22): antes tumbaba la negociación entera
+        // y el cliente quedaba sin capabilities.
+        payload
             .features
-            .iter()
-            .any(|f| f.len() > MAX_FEATURE_NAME_LENGTH)
-        {
-            return Err(CodecError::InvalidPayload {
-                request_id: self.request_id,
-            });
-        }
+            .retain(|f| f.len() <= MAX_FEATURE_NAME_LENGTH);
         Ok(payload)
     }
 }
@@ -501,7 +498,6 @@ generated_encoders! {
     encode_join_rejected=>JoinRejectedPayload,
     encode_user_joined=>UserJoinedPayload,
     encode_user_left=>UserLeftPayload,
-    encode_buffer_wait=>BufferWaitPayload,
     encode_buffer_complete=>BufferCompletePayload,
     encode_host_changed=>HostChangedPayload,
     encode_kicked=>KickedPayload,
@@ -908,13 +904,14 @@ mod tests {
                 .unwrap(),
             0
         );
-        for (feature, ok) in [
-            ("x".repeat(64), true),
-            ("x".repeat(65), false),
-            ("é".repeat(33), false),
+        // Feature larga: se ignora, no tumba la negociación (ronda 22).
+        for (feature, kept) in [
+            ("x".repeat(64), 1),
+            ("x".repeat(65), 0),
+            ("é".repeat(33), 0),
         ] {
             let p = pb::ClientCapabilities {
-                features: vec![feature],
+                features: vec![feature, "request_id".into()],
                 ..pb::ClientCapabilities::default()
             };
             let request = DecodedRequest {
@@ -922,7 +919,9 @@ mod tests {
                 payload: p.encode_to_vec().into(),
                 request_id: 12,
             };
-            assert_eq!(request.decode_client_capabilities().is_ok(), ok);
+            let decoded = request.decode_client_capabilities().unwrap();
+            assert_eq!(decoded.features.len(), kept + 1);
+            assert!(decoded.features.iter().any(|f| f == "request_id"));
         }
     }
 
@@ -1150,13 +1149,6 @@ mod tests {
             pb::UserLeftPayload {
                 user_id: "u".into(),
                 username: "User".into()
-            }
-        );
-        check!(
-            encode_buffer_wait,
-            pb::BufferWaitPayload {
-                track_id: "a".into(),
-                waiting_for: vec!["u".into()]
             }
         );
         check!(

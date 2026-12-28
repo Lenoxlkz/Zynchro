@@ -41,15 +41,18 @@ pub(crate) fn apply_suggestion_approval(
     now_ms: i64,
 ) -> AppResult<(PlaybackAction, bool)> {
     let already = if let Some(track) = &suggestion.track {
-        if inner.state.queue().len() >= MAX_QUEUE_SIZE {
-            return Err(error("queue_full", "Queue is full"));
-        }
+        // Idempotente primero (ronda 22): con la cola llena y la pista ya
+        // sonando/en cola, aprobar debe limpiar el registro, no rebotar
+        // `queue_full` dejando el banner vivo reintentando para siempre.
         let already = inner
             .state
             .current_track()
             .is_some_and(|t| t.id() == track.id())
             || inner.state.queue().iter().any(|t| t.id() == track.id());
         if !already {
+            if inner.state.queue().len() >= MAX_QUEUE_SIZE {
+                return Err(error("queue_full", "Queue is full"));
+            }
             let mut info = track.to_info();
             info.suggested_by = suggestion.from_username.clone();
             let track = TrackRecord::from_persisted(info);
@@ -1199,5 +1202,41 @@ impl Server {
             },
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests_ronda22 {
+    use super::*;
+
+    fn track(id: &str) -> Arc<TrackRecord> {
+        TrackRecord::from_persisted(TrackInfo {
+            id: id.into(),
+            title: id.into(),
+            ..TrackInfo::default()
+        })
+    }
+
+    #[test]
+    fn approve_idempotente_con_cola_llena_no_rebota_queue_full() {
+        // Regresión ronda 22: cola a MAX_QUEUE_SIZE y la sugerencia ya
+        // suena; aprobar debe ser idempotente, no `queue_full`.
+        let mut inner = RoomInner::default();
+        inner.state.set_current_track(Some(track("actual")));
+        inner.state.set_queue(QueueRecord::new(
+            (0..MAX_QUEUE_SIZE)
+                .map(|i| track(&format!("t{i}")))
+                .collect(),
+        ));
+        let mut suggestion = Suggestion {
+            id: "sug_1".into(),
+            from_user_id: "guest".into(),
+            from_username: "Guest".into(),
+            track: Some(track("actual")),
+        };
+        let (_payload, already) =
+            apply_suggestion_approval(&mut inner, &mut suggestion, 1_000).unwrap();
+        assert!(already);
+        assert_eq!(inner.state.queue().len(), MAX_QUEUE_SIZE);
     }
 }
