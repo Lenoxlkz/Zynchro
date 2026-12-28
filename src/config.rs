@@ -12,6 +12,11 @@ pub const HOST_FAILOVER_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 pub const SESSION_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 pub const EMPTY_ROOM_CLEANUP_TIMEOUT: Duration = Duration::from_secs(300);
 pub const EMPTY_ROOM_CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
+/// TTL de un asiento creado por REST (BitChord) que nunca abre su WebSocket:
+/// la app abre el socket inmediatamente tras crear/unirse, así que 120 s es
+/// margen amplio; pasado ese tiempo el asiento se libera (leave) para que
+/// una sala abandonada no viva para siempre ni bloquee el cupo.
+pub const REST_SEAT_TTL: Duration = Duration::from_secs(120);
 pub const MIN_ROOM_RETENTION_AFTER_RESTART: Duration = Duration::from_secs(120);
 pub const ROOM_CREATE_WINDOW: Duration = Duration::from_secs(60);
 pub const READ_TIMEOUT: Duration = Duration::from_secs(60);

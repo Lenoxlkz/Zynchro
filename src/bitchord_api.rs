@@ -192,35 +192,68 @@ pub fn socket_token(headers: &http::HeaderMap) -> String {
         .unwrap_or_default()
 }
 
-async fn read_body(request: &mut Request<hyper::body::Incoming>) -> Result<Bytes, Response<Body>> {
+/// Error al leer un cuerpo REST con cota.
+pub(crate) enum LimitedBodyError {
+    TooLarge,
+    Invalid,
+    Empty,
+}
+
+/// Lee un cuerpo HTTP con cota EN STREAMING (ronda 17): corta en cuanto
+/// los bytes acumulados superan `limit`, sin colectar el cuerpo entero
+/// antes de comprobar el tamaño (un chunked de GB se acumulaba en memoria
+/// antes del 413). Content-Length declarado mayor que el límite se
+/// rechaza sin leer nada.
+pub(crate) async fn read_limited_body(
+    request: &mut Request<hyper::body::Incoming>,
+    limit: usize,
+) -> Result<Bytes, LimitedBodyError> {
     use http_body_util::BodyExt;
-    // Sustituye el cuerpo por uno vacío para liberar el request tras la
-    // lectura; hyper::body::Incoming no implementa Default, así que se
-    // recolecta directamente.
-    let collected = request.body_mut().collect().await;
-    let Ok(collected) = collected else {
-        return Err(json_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "invalid_json",
-            "Malformed JSON body.",
-        ));
-    };
-    let bytes = collected.to_bytes();
-    if bytes.len() > BC_REQUEST_MAX_BYTES {
-        return Err(json_error(
+    if let Some(declared) = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        && declared > limit
+    {
+        return Err(LimitedBodyError::TooLarge);
+    }
+    let mut body = std::pin::pin!(request.body_mut());
+    let mut collected = bytes::BytesMut::new();
+    while let Some(frame) = body.as_mut().frame().await {
+        let frame = frame.map_err(|_| LimitedBodyError::Invalid)?;
+        if let Ok(data) = frame.into_data() {
+            if collected.len().saturating_add(data.len()) > limit {
+                return Err(LimitedBodyError::TooLarge);
+            }
+            collected.extend_from_slice(&data);
+        }
+    }
+    if collected.is_empty() {
+        return Err(LimitedBodyError::Empty);
+    }
+    Ok(collected.freeze())
+}
+
+async fn read_body(request: &mut Request<hyper::body::Incoming>) -> Result<Bytes, Response<Body>> {
+    match read_limited_body(request, BC_REQUEST_MAX_BYTES).await {
+        Ok(bytes) => Ok(bytes),
+        Err(LimitedBodyError::TooLarge) => Err(json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "request_too_large",
             "Request body is too large.",
-        ));
-    }
-    if bytes.is_empty() {
-        return Err(json_error(
+        )),
+        Err(LimitedBodyError::Empty) => Err(json_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_json",
             "Request body must contain one JSON object.",
-        ));
+        )),
+        Err(LimitedBodyError::Invalid) => Err(json_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_json",
+            "Malformed JSON body.",
+        )),
     }
-    Ok(bytes)
 }
 
 // --------------------------- Metadatos por miembro ---------------------------
@@ -405,6 +438,7 @@ impl Server {
     pub async fn bc_create_party(
         self: &Arc<Self>,
         request: &mut Request<hyper::body::Incoming>,
+        source: String,
     ) -> Response<Body> {
         let bytes = match read_body(request).await {
             Ok(bytes) => bytes,
@@ -432,16 +466,17 @@ impl Server {
                 "maxMembers must be between 2 and 10.",
             );
         }
-        let client = match self.bc_client_for_rest(&display_name, body.avatar_url.clone(), None) {
-            Some(client) => client,
-            None => {
-                return json_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "server_full",
-                    "The party server is busy. Please try again in a few minutes.",
-                );
-            }
-        };
+        let client =
+            match self.bc_client_for_rest(&display_name, body.avatar_url.clone(), None, &source) {
+                Some(client) => client,
+                None => {
+                    return json_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "server_full",
+                        "The party server is busy. Please try again in a few minutes.",
+                    );
+                }
+            };
         let request = wire::encode_envelope(
             MSG_TYPE_CREATE_ROOM,
             pb::CreateRoomPayload {
@@ -563,6 +598,7 @@ impl Server {
         username: &str,
         _avatar: Option<String>,
         id: Option<&str>,
+        source: &str,
     ) -> Option<Arc<Client>> {
         if self.registry.read().clients.len() >= MAX_CLIENTS {
             return None;
@@ -571,7 +607,8 @@ impl Server {
             .filter(|id| !id.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| generate_id("user"));
-        let client = self.new_client(String::new(), "bitchord-rest");
+        let client = self.new_client(source.to_owned(), "bitchord-rest");
+        client.mark_rest_seat();
         let mut identity = client.identity.write();
         identity.id = id;
         identity.username = username.to_string();
@@ -613,6 +650,7 @@ impl Server {
         self: &Arc<Self>,
         request: &mut Request<hyper::body::Incoming>,
         raw_code: &str,
+        source: String,
     ) -> Response<Body> {
         // Alias de 6 (o canónico de 8) → sala viva por prefijo único.
         let (code, room) = {
@@ -652,21 +690,25 @@ impl Server {
             if let Some(session) = session
                 && session.room_code == code
             {
-                let client =
-                    match self.bc_client_for_rest(&display_name, body.avatar_url.clone(), None) {
-                        Some(client) => client,
-                        None => {
-                            return json_error(
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                "server_full",
-                                "The party server is busy. Please try again in a few minutes.",
-                            );
-                        }
-                    };
+                let client = match self.bc_client_for_rest(
+                    &display_name,
+                    body.avatar_url.clone(),
+                    None,
+                    &source,
+                ) {
+                    Some(client) => client,
+                    None => {
+                        return json_error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "server_full",
+                            "The party server is busy. Please try again in a few minutes.",
+                        );
+                    }
+                };
                 let request = wire::encode_envelope(
                     MSG_TYPE_RECONNECT,
                     pb::ReconnectPayload {
-                        session_token: rejoin_token,
+                        session_token: rejoin_token.clone(),
                     }
                     .encode_to_vec(),
                     0,
@@ -704,6 +746,68 @@ impl Server {
                 self.remove_client(&client).await;
             }
         }
+        // Rejoin con token de asiento VIVO: devuelve el snapshot sin
+        // expulsar a nadie (el token es la prueba; el userId no).
+        let requested_id = body
+            .user_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        if !rejoin_token.is_empty() {
+            let active = self
+                .registry
+                .read()
+                .active_tokens
+                .get(&rejoin_token)
+                .cloned()
+                .filter(|c| c.room().is_some_and(|r| r.code == code));
+            if let Some(active) = active
+                && requested_id.as_deref().is_none_or(|id| id == active.id())
+            {
+                let now = self.now_ms();
+                let (party, you) = {
+                    let inner = room.inner.read();
+                    let metas = self.bc_metas(&inner);
+                    (
+                        party_wire(&inner, &metas, now),
+                        members_wire(&inner, &metas)
+                            .into_iter()
+                            .find(|m| m.user_id == active.id())
+                            .unwrap_or_default(),
+                    )
+                };
+                let body = serde_json::json!({
+                    "code": alias_of(&code),
+                    "token": rejoin_token,
+                    "you": you,
+                    "party": party,
+                });
+                return json_response(StatusCode::OK, serde_json::to_vec(&body).unwrap());
+            }
+        }
+        // Reclamar un asiento EXISTENTE (vivo, desconectado o pendiente)
+        // exige el Bearer token de ese asiento, como el backend Go
+        // (401 rejoin_denied sin mutar nada). Antes bastaba el userId del
+        // body — cosechable en el preview — para suplantar incluso al
+        // anfitrión y expulsar su sesión viva (ronda 17). El flujo con
+        // token válido ya retornó arriba; si el userId pedido ya tiene
+        // asiento y no se probó el token, se deniega.
+        if let Some(id) = requested_id.as_deref() {
+            let seat_exists = {
+                let inner = room.inner.read();
+                inner.clients.contains_key(id)
+                    || inner.disconnected.contains_key(id)
+                    || inner.pending_joins.contains_key(id)
+                    || inner.state.users.iter().any(|u| u.user_id == id)
+            };
+            if seat_exists {
+                return json_error(
+                    StatusCode::UNAUTHORIZED,
+                    "rejoin_denied",
+                    "Rejoining an existing seat requires its token.",
+                );
+            }
+        }
         // Unión nueva: join_room sobre el núcleo; la aprobación depende del
         // anfitrión. BitChord no tiene prompt de aprobación en su protocolo:
         // con anfitrión BitChord el servidor autoaprueba (paridad Go). Con
@@ -711,117 +815,11 @@ impl Server {
         // app decida con el toggle «aprobar automáticamente» (1.1) o el
         // banner manual — así el prompt aparece de verdad y el «Usuario
         // unido» solo llega tras la aprobación real.
-        // Reingreso de un miembro previo: si el userId del body tiene una
-        // sesión desconectada revivible, se reconecta ese asiento (mismo
-        // user_id) en vez de crear uno nuevo — sin duplicados ni fantasma
-        // «Desconectado» en la lista.
-        let requested_id = body
-            .user_id
-            .as_deref()
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned);
-        if let Some(id) = requested_id.as_deref() {
-            // Rejoin por userId: sesión desconectada revivible con ese id.
-            let revived_token = {
-                let inner = room.inner.read();
-                inner
-                    .disconnected
-                    .get(id)
-                    .filter(|_| !inner.clients.contains_key(id))
-                    .map(|_| ())
-            };
-            if let Some(()) = revived_token {
-                // Buscar el token de sesión activo-indexado para ese asiento.
-                let token = {
-                    let registry = self.registry.read();
-                    registry
-                        .user_tokens
-                        .get(&(code.clone(), id.to_owned()))
-                        .and_then(|tokens| tokens.iter().next().cloned())
-                };
-                if let Some(token) = token {
-                    let client = match self.bc_client_for_rest(
-                        &display_name,
-                        body.avatar_url.clone(),
-                        requested_id.as_deref(),
-                    ) {
-                        Some(client) => client,
-                        None => {
-                            return json_error(
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                "server_full",
-                                "The party server is busy. Please try again in a few minutes.",
-                            );
-                        }
-                    };
-                    let request = wire::encode_envelope(
-                        MSG_TYPE_RECONNECT,
-                        pb::ReconnectPayload {
-                            session_token: token,
-                        }
-                        .encode_to_vec(),
-                        0,
-                        false,
-                    );
-                    self.handle_message(&client, request, self.now_ms()).await;
-                    if client.room().is_some() {
-                        let now = self.now_ms();
-                        let (party, you) = {
-                            let room = client.room().unwrap();
-                            let inner = room.inner.read();
-                            let metas = self.bc_metas(&inner);
-                            (
-                                party_wire(&inner, &metas, now),
-                                members_wire(&inner, &metas)
-                                    .into_iter()
-                                    .find(|m| m.user_id == id)
-                                    .unwrap_or_default(),
-                            )
-                        };
-                        let user_token = {
-                            let identity = client.identity.read();
-                            identity.token.clone()
-                        };
-                        let body = serde_json::json!({
-                            // Cara pública BitChord: alias de 6 (ver bc_create_party).
-                            "code": alias_of(&code),
-                            "token": user_token,
-                            "you": you,
-                            "party": party,
-                        });
-                        return json_response(StatusCode::OK, serde_json::to_vec(&body).unwrap());
-                    }
-                    // Sesión ya no revivable: limpiar y caer al join normal.
-                    self.remove_client(&client).await;
-                }
-            } else if inner_seat_held(&room, id) {
-                // Asiento vivo con el mismo userId (la app BitChord re-entra
-                // tras salir sin /leave o con un WS caído): se expulsa la
-                // sesión muerta — disconnect del núcleo — y el join de abajo
-                // toma el asiento con el mismo userId (sin duplicado).
-                let old = {
-                    let inner = room.inner.read();
-                    inner.clients.get(id).cloned()
-                };
-                if let Some(old) = old {
-                    if old.is_closed() {
-                        let _gate = room.sync_gate.lock().await;
-                        self.disconnect_locked(&old, &room);
-                    } else {
-                        // Sesión viva con socket abierto: sustitución de
-                        // asiento (rejoin forzado) como hace el Go con el
-                        // mismo userId de dispositivo.
-                        old.hard_close();
-                        let _gate = room.sync_gate.lock().await;
-                        self.disconnect_locked(&old, &room);
-                    }
-                }
-            }
-        }
         let client = match self.bc_client_for_rest(
             &display_name,
             body.avatar_url.clone(),
             requested_id.as_deref(),
+            &source,
         ) {
             Some(client) => client,
             None => {
@@ -1141,7 +1139,21 @@ impl Server {
         let _now = self.now_ms();
         let inner = room.inner.read();
         let metas = self.bc_metas(&inner);
-        let members = members_wire(&inner, &metas);
+        let full_members = members_wire(&inner, &metas);
+        // Preview sin auth: solo displayName/avatarUrl/isHost, como el Go.
+        // Exponer userId/memberId permitía cosechar el id del anfitrión y
+        // reclamar su asiento (ronda 17).
+        let members: Vec<serde_json::Value> = full_members
+            .iter()
+            .map(|m| {
+                serde_json::json!({
+                    "displayName": m.display_name,
+                    "avatarUrl": m.avatar_url,
+                    "isHost": m.is_host,
+                })
+            })
+            .collect();
+        let member_count = members.len();
         let body = serde_json::json!({
             "code": alias_of(&code),
             "fullCode": code,
@@ -1152,9 +1164,9 @@ impl Server {
                 .find(|u| u.is_host)
                 .map(|u| u.username.clone())
                 .unwrap_or_default(),
-            "memberCount": members.len(),
+            "memberCount": member_count,
             "maxMembers": MAX_CLIENTS_PER_ROOM,
-            "isFull": members.len() >= MAX_CLIENTS_PER_ROOM,
+            "isFull": member_count >= MAX_CLIENTS_PER_ROOM,
             "members": members,
         });
         json_response(StatusCode::OK, serde_json::to_vec(&body).unwrap())
@@ -1227,7 +1239,7 @@ pub(crate) async fn bc_reconnect_socket(
 ) {
     // La sesión solo es reclamable una vez; si otra reconexión ganó la
     // carrera, el núcleo rechazará y este socket se cierra limpio.
-    let Some(client) = server.bc_client_for_rest(&session.username, None, None) else {
+    let Some(client) = server.bc_client_for_rest(&session.username, None, None, "") else {
         let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
         return;
     };
@@ -1364,8 +1376,7 @@ pub(crate) async fn run_bitchord_socket(
     let mut fragmented = false;
     let mut deadline =
         tokio::time::Instant::now() + tokio::time::Duration::from_millis(BC_IDLE_TIMEOUT_MS);
-    let next_ping = tokio::time::Instant::now() + PING_INTERVAL;
-    let timer = tokio::time::sleep_until(deadline.min(next_ping));
+    let timer = tokio::time::sleep_until(crate::websocket::idle_timer_deadline(deadline));
     tokio::pin!(timer);
     loop {
         if client.aborted.load(Ordering::Acquire) {
@@ -1392,10 +1403,15 @@ pub(crate) async fn run_bitchord_socket(
                 && code != 0
                 && reason.len() <= 123
             {
-                let mut payload = [0; 125];
-                payload[..2].copy_from_slice(&code.to_be_bytes());
-                payload[2..reason.len() + 2].copy_from_slice(reason.as_bytes());
-                let _ = crate::websocket::write_bytes(&stream, &payload[..reason.len() + 2]).await;
+                // Frame close WS completo (0x88 + longitud + código +
+                // motivo): antes salía el payload sin cabecera y el
+                // cliente lo veía como error de protocolo, no como cierre.
+                let mut payload = [0; 127];
+                payload[0] = 0x88;
+                payload[1] = (reason.len() + 2) as u8;
+                payload[2..4].copy_from_slice(&code.to_be_bytes());
+                payload[4..reason.len() + 4].copy_from_slice(reason.as_bytes());
+                let _ = crate::websocket::write_bytes(&stream, &payload[..reason.len() + 4]).await;
             }
             break;
         }
@@ -1470,7 +1486,9 @@ pub(crate) async fn run_bitchord_socket(
             break;
         }
         if timer.deadline() <= now {
-            timer.as_mut().reset(deadline.min(next_ping));
+            timer
+                .as_mut()
+                .reset(crate::websocket::idle_timer_deadline(deadline));
         }
         if client.is_closed() {
             continue;
@@ -2321,6 +2339,18 @@ async fn handle_kick(server: &Arc<Server>, client: &Arc<Client>, frame: &Incomin
                 .unwrap_or(target_id)
         }
     };
+    // Solo el anfitrión expulsa (backend Go: host_only). Antes la acción
+    // se enrutaba con la identidad del host y cualquier invitado podía
+    // expulsar incluso al anfitrión (ronda 17).
+    if !room.inner.read().is_host(client) {
+        let error = ErrorFrame {
+            kind: "error",
+            error: "host_only".into(),
+            message: "Only the host can kick members.".into(),
+        };
+        enqueue_json(client, &error);
+        return;
+    }
     let reason = frame
         .reason
         .clone()
@@ -2328,26 +2358,41 @@ async fn handle_kick(server: &Arc<Server>, client: &Arc<Client>, frame: &Incomin
     let request = wire::encode_envelope(
         MSG_TYPE_KICK_USER,
         pb::KickUserPayload {
-            user_id: target_id,
-            reason,
+            user_id: target_id.clone(),
+            reason: reason.clone(),
         }
         .encode_to_vec(),
         0,
         false,
     );
-    // El emisor BitChord puede no ser el host del núcleo: como en playback,
-    // la acción se enruta a través del host para que el núcleo la acepte.
-    let actor = {
+    // Capturar al expulsado antes del kick para enviarle el bye.
+    let target_client = {
         let inner = room.inner.read();
-        if inner.is_host(client) {
-            client.clone()
-        } else {
-            inner.host.clone().unwrap_or_else(|| client.clone())
-        }
+        inner.clients.get(&target_id).cloned()
     };
     server
-        .handle_message(&actor, request, server.now_ms())
+        .handle_message(client, request, server.now_ms())
         .await;
+    // bye{kicked} al expulsado BitChord (su cliente aplica auto-baneo de
+    // 24 h al recibirlo, como en el Go) y cierre de su socket.
+    let kicked_ok = {
+        let inner = room.inner.read();
+        !inner.clients.contains_key(&target_id) && !inner.disconnected.contains_key(&target_id)
+    };
+    if kicked_ok
+        && let Some(target) = target_client
+        && target.is_bitchord()
+    {
+        enqueue_json(
+            &target,
+            &serde_json::json!({
+                "type": "bye",
+                "reason": "kicked",
+                "message": reason,
+            }),
+        );
+        target.close(1008, "kicked");
+    }
     // bye al expulsado (si sigue conectado por WS) y members al resto.
     if let Some(raw) = client.take_message() {
         match wire::decode_request(raw.clone())
@@ -2615,12 +2660,6 @@ fn return_activity_default(other: &str) -> &str {
         "queueRemove" => "Removed a track from the queue",
         _ => other,
     }
-}
-
-/// ¿El asiento `id` está vivo (conectado) en la sala? Auxiliar del flujo
-/// de join REST para distinguir reingresos con userId ya ocupado.
-fn inner_seat_held(room: &crate::server::Room, id: &str) -> bool {
-    room.inner.read().clients.contains_key(id)
 }
 
 /// Difunde un frame JSON a una lista de sockets (solo BitChord; los sockets

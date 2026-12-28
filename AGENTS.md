@@ -157,7 +157,7 @@ detalle técnico de cómo funciona el servidor.)
   de sesión del núcleo; persisten en `redb` y valen para reconnect y
   rejoin (BitChord/Mochy vía `memberId`).
 
-## Inventario de pruebas (245 en verde)
+## Inventario de pruebas (251 en verde)
 
 `cargo test --all` — CI ejecuta además `fmt --check`, `clippy -D warnings`,
 la suite completa y un smoke de Docker (`/healthz` con `PORT` inyectado)
@@ -177,7 +177,8 @@ en cada push.
 | `playback_e2e` | 11 |
 | `loop_regression` | 2 | l2g v1 completo: health/crear/hello/sugerencias/barrera/relay next/resume |
 | `bitchord_native_controls` | 7 | controles nativos BitChord + bloqueo host-only |
-| unitarias en crate | 45 | códigos, wire, modelos |
+| `security_batch1` | 5 | ronda 17: deadlock re-sugerir, kick solo-host, suplantación BC/Mochy, TTL REST + límite por fuente, cuerpo HTTP con cota |
+| unitarias en crate | 46 | códigos, wire, modelos, timer idle JSON |
 | `docker` (job CI) | — | construye la imagen y comprueba `/healthz` con `PORT` inyectado |
 
 ## Registro de correcciones (causa raíz → arreglo → test)
@@ -252,6 +253,34 @@ limpieza de documentación.
     source of metroserver (fork)…» desaparecieron: el origen quedó
     descrito como ejemplo de arquitectura, no como base de
     funcionamiento.
+18. **Seguridad y disponibilidad, lote 1 (ronda 17)** — auditoría crítica
+    completa contra los tres repos base; este lote cierra los fallos del
+    servidor entero, sin tocar fidelidad fina: (a) deadlock al re-sugerir
+    una pista ya en cola/sonando (`deliver_notice` bajo `inner.write()`,
+    parking_lot no reentrante) — el aviso idempotente de la ronda 12 se
+    recoge dentro del lock y se entrega fuera; (b) `kick` BitChord solo
+    anfitrión (`host_only`; antes se enrutaba como el host y cualquier
+    invitado expulsaba a cualquiera) con `bye{kicked}` y cierre WS bien
+    formado al expulsado; (c) rejoin BitChord exige Bearer token del
+    asiento (`401 rejoin_denied` sin mutar, como el Go) y el preview sin
+    auth ya no expone `userId`/`memberId` (solo displayName/avatarUrl/
+    isHost); (d) Mochy conserva reingreso cómodo acotado: `memberId`
+    solo revive invitados desconectados, nunca al anfitrión ni a una
+    sesión viva, y el `hostKey` rota en todo cambio de anfitrión
+    (transfer/failover/leave/expiración) con frame `host{hostKey}` al
+    nuevo anfitrión Mochy — la clave vieja deja de servir; (e) busy-loop
+    de los sockets JSON a los 30 s (`next_ping` inmutable): el timer solo
+    depende del deadline de idle; (f) asientos REST BitChord sin socket
+    expiran a los 120 s (`REST_SEAT_TTL`, leave del núcleo) y los
+    pseudo-clientes REST heredan la fuente real, así el límite de
+    creación de salas por fuente (10/min) aplica también a BitChord y
+    Mochy; (g) cuerpo HTTP con cota en streaming (Content-Length y
+    chunked cortan al superar 16 KiB, sin colectar entero antes del
+    413). Regresiones en `tests/security_batch1.rs` (5) + unitaria del
+    timer; el test de reingreso por userId pasó a reingreso con token.
+    Suite: 245→251. Pendiente de lotes siguientes: democracia Metrolist,
+    cola upcoming coherente, sugerencias cross-protocolo, persistencia
+    de extensiones bc/mochy, límite de intentos de join, lead 350 ms.
 17. **Bucle infinito de reproducción: eco de fin de canción BitChord reinyectado como sugerencia (ronda 16)**
     — síntoma de campo: con anfitrión Metrolist e invitado BitChord, las
     canciones se repetían en bucle (siempre las mismas 2, alternándose),

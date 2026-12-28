@@ -87,31 +87,25 @@ pub struct MochyRoomExt {
 async fn read_mochy_body(
     request: &mut Request<hyper::body::Incoming>,
 ) -> Result<Bytes, Response<Body>> {
-    use http_body_util::BodyExt;
-    let collected = request.body_mut().collect().await;
-    let Ok(collected) = collected else {
-        return Err(json_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "bad_body",
-            "Malformed JSON body.",
-        ));
-    };
-    let bytes = collected.to_bytes();
-    if bytes.len() > MOCHY_MAX_MESSAGE_BYTES {
-        return Err(json_error(
+    use crate::bitchord_api::LimitedBodyError;
+    match crate::bitchord_api::read_limited_body(request, MOCHY_MAX_MESSAGE_BYTES).await {
+        Ok(bytes) => Ok(bytes),
+        Err(LimitedBodyError::TooLarge) => Err(json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "too_large",
             "Request body is too large.",
-        ));
-    }
-    if bytes.is_empty() {
-        return Err(json_error(
+        )),
+        Err(LimitedBodyError::Empty) => Err(json_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "bad_body",
             "Request body must contain one JSON object.",
-        ));
+        )),
+        Err(LimitedBodyError::Invalid) => Err(json_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "bad_body",
+            "Malformed JSON body.",
+        )),
     }
-    Ok(bytes)
 }
 
 fn json_response(status: StatusCode, body: impl Into<Bytes>) -> Response<Body> {
@@ -155,6 +149,7 @@ impl Server {
     pub async fn mochy_create_room(
         self: &Arc<Self>,
         request: &mut Request<hyper::body::Incoming>,
+        source: String,
     ) -> Response<Body> {
         let bytes = match read_mochy_body(request).await {
             Ok(bytes) => bytes,
@@ -177,7 +172,7 @@ impl Server {
         let room_based = parsed["roomBased"].as_bool().unwrap_or(false);
         let password = parsed["password"].as_str().unwrap_or_default().to_owned();
         let host_name = parsed["name"].as_str().unwrap_or("Host").to_owned();
-        let client = match self.mochy_client_for_rest() {
+        let client = match self.mochy_client_for_rest(&source) {
             Some(client) => client,
             None => {
                 return json_error(
@@ -307,11 +302,11 @@ impl Server {
         }
     }
 
-    fn mochy_client_for_rest(&self) -> Option<Arc<Client>> {
+    fn mochy_client_for_rest(&self, source: &str) -> Option<Arc<Client>> {
         if self.registry.read().clients.len() >= MAX_CLIENTS {
             return None;
         }
-        let client = self.new_client(String::new(), "mochy-rest");
+        let client = self.new_client(source.to_owned(), "mochy-rest");
         self.registry
             .write()
             .clients
@@ -388,8 +383,7 @@ pub(crate) async fn run_mochy_socket(
     let mut fragmented = false;
     let mut deadline = tokio::time::Instant::now()
         + Duration::from_millis(crate::bitchord_api::BC_IDLE_TIMEOUT_MS);
-    let next_ping = tokio::time::Instant::now() + PING_INTERVAL;
-    let timer = tokio::time::sleep_until(deadline.min(next_ping));
+    let timer = tokio::time::sleep_until(crate::websocket::idle_timer_deadline(deadline));
     tokio::pin!(timer);
     loop {
         if client.aborted.load(Ordering::Acquire) {
@@ -413,10 +407,15 @@ pub(crate) async fn run_mochy_socket(
                 && code != 0
                 && reason.len() <= 123
             {
-                let mut payload = [0; 125];
-                payload[..2].copy_from_slice(&code.to_be_bytes());
-                payload[2..reason.len() + 2].copy_from_slice(reason.as_bytes());
-                let _ = crate::websocket::write_bytes(&stream, &payload[..reason.len() + 2]).await;
+                // Frame close WS completo (0x88 + longitud + código +
+                // motivo): antes salía el payload sin cabecera y el
+                // cliente lo veía como error de protocolo, no como cierre.
+                let mut payload = [0; 127];
+                payload[0] = 0x88;
+                payload[1] = (reason.len() + 2) as u8;
+                payload[2..4].copy_from_slice(&code.to_be_bytes());
+                payload[4..reason.len() + 4].copy_from_slice(reason.as_bytes());
+                let _ = crate::websocket::write_bytes(&stream, &payload[..reason.len() + 4]).await;
             }
             break;
         }
@@ -495,7 +494,9 @@ pub(crate) async fn run_mochy_socket(
             break;
         }
         if timer.deadline() <= now {
-            timer.as_mut().reset(deadline.min(next_ping));
+            timer
+                .as_mut()
+                .reset(crate::websocket::idle_timer_deadline(deadline));
         }
         if client.is_closed() {
             continue;
@@ -818,6 +819,20 @@ async fn rejoin_mochy_member(
     member_id: &str,
     name: &str,
 ) -> bool {
+    // Reingreso cómodo pero acotado (ronda 17): memberId es público
+    // (viaja en members/welcome), así que solo revive invitados
+    // DESCONECTADOS — nunca al anfitrión (eso exige hostKey) ni a una
+    // sesión viva (antes un tercer socket suplantaba a cualquiera,
+    // incluido el host, desplazándolo).
+    {
+        let inner = room.inner.read();
+        let revivable = inner.disconnected.get(member_id).is_some_and(|session| {
+            !session.is_host && inner.state.host_id != member_id && inner.owner_id != member_id
+        }) && !inner.clients.contains_key(member_id);
+        if !revivable {
+            return false;
+        }
+    }
     // Sin sync_gate aquí: el RECONNECT del núcleo toma el suyo propio y
     // un lock externo previo lo interbloquearía (lección del adaptador
     // BitChord con APPROVE_JOIN).
