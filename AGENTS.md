@@ -17,7 +17,7 @@ registro.
 2. [Mapa del código](#mapa-del-código)
 3. [Cómo se fusionaron los tres protocolos](#cómo-se-fusionaron-los-tres-protocolos)
 4. [Cómo funciona (detalle)](#cómo-funciona-detalle)
-5. [Inventario de pruebas (258 en verde)](#inventario-de-pruebas-258-en-verde)
+5. [Inventario de pruebas (264 en verde)](#inventario-de-pruebas-264-en-verde)
 6. [Registro de correcciones](#registro-de-correcciones-causa-raíz--arreglo--test)
 7. [Despliegue (resumen operativo)](#despliegue-resumen-operativo)
 8. [Convenciones](#convenciones)
@@ -56,7 +56,7 @@ src/
   store.rs / persistencia  redb: sesiones, salas, migraciones
   websocket.rs   handshake/frames WS a mano (parse_header/unmask pub(crate))
 metroproto/     listentogether.proto (esquema Protobuf de Metrolist)
-tests/          9 suites de integración/paridad (ver inventario abajo)
+tests/          15 suites de integración/paridad (ver inventario abajo)
 docs/           technical-proposal.md (decisiones + mapeo)
 deploy/vps/     zynchro.service (systemd, musl estático)
 index.html + i18n.js + styles.css + deploy-guide.*   sitio de GitHub Pages (7 idiomas)
@@ -75,12 +75,15 @@ scripts/build_localized_pages.py   páginas /es /en /pt /id /ja /zh-Hans /zh-Han
    (el input de Mochy filtra `Char::isDigit`); el resolvedor revierte el
    relleno «00» con que cualquiera de esas dos apps rellena a 8. La misma
    sala comparte el mismo código tal cual en las tres apps.
-3. **Solo el anfitrión cambia la pista con anfitrión Metrolist**: el
-   `setTrack`/`next`/`previous`/`queueAdd` de un invitado se entrega al
-   anfitrión como **sugerencia** (invariante upstream de Metrolist y del
-   Go de BitChord). Con anfitrión BitChord/Mochy hay auto-aprobación
-   integrada en `join_room` y el invitado BitChord encola directo según
-   MayControl (un anfitrión Mochy no es Metrolist: ronda 18).
+3. **Democracia híbrida (ronda 19)**: por defecto (`host_only_control`
+   false) cualquier invitado —Metrolist, BitChord o Mochy— controla la
+   reproducción directo con cualquier anfitrión. Con host-only, la pista
+   pedida se **sugiere** según la cara del anfitrión (banner Metrolist,
+   lista Mochy, rechazo visible BitChord) y el resto del control rebota.
+   La moderación (kick/transfer/approve join y sugerencia/
+   setHostOnlyControl/maxMembers) es siempre solo-anfitrión, y
+   `host_sequence` solo lo mueve el anfitrión. Matriz completa en
+   «Cómo funciona (detalle)».
 4. **Traducción bidireccional completa**: cada mutación del núcleo se
    difunde en el formato nativo de cada socket (Protobuf+gzip /
    JSON-BitChord / JSON-Mochy). Un invitado de cada app debe ver la misma
@@ -115,7 +118,10 @@ scripts/build_localized_pages.py   páginas /es /en /pt /id /ja /zh-Hans /zh-Han
   para que el cálculo de posición del cliente sea exacto.
 - **Mixer**: una sala puede tener anfitrión Mochy con invitados Metrolist
   y BitChord a la vez (y viceversa). El banner de aprobación de joins del
-  anfitrión Metrolist funciona igual para invitados de cualquier app.
+  anfitrión Metrolist funciona igual para invitados de cualquier app; con
+  anfitrión BitChord/Mochy los joins se auto-aprueban, también los que
+  quedaron pendientes de una era Metrolist al pasar el anfitrión por
+  transferencia/failover (ronda 19).
 
 ## Cómo funciona (detalle)
 
@@ -155,18 +161,51 @@ detalle técnico de cómo funciona el servidor.)
   código de 6 de BitChord o Mochy entra en Metrolist añadiendo `00` —el
   resolvedor trata el relleno como alias de la misma sala— y los primeros
   6 dígitos del código canónico sirven en BitChord y Mochy.
-- **Invariantes del anfitrión entre protocolos** — con anfitrión Metrolist,
-  el cambio de pista de un invitado BitChord o Mochy se entrega al
-  anfitrión como **sugerencia** (invariante upstream de Metrolist, igual
-  que el backend Go de BitChord); con anfitrión BitChord/Mochy, los joins
-  se auto-aprueban; el flag `hostOnlyControl` del anfitrión bloquea las
-  acciones de reproducción de invitados de **todos** los protocolos
-  (`MayControl`).
+- **Democracia híbrida y matriz anfitrión × invitado × flag (ronda 19)**
+  — el flag generalizado `host_only_control` (default **false** =
+  democracia) vive en la extensión de sala y se respeta cross-protocolo
+  sea quien sea el anfitrión, sobreviviendo a transferencia/failover.
+  Activación por cara: **BitChord** tiene la vía nativa
+  (`setHostOnlyControl`/`roomLimits`, toggle «Solo yo controlo la
+  música»); **Metrolist** no tiene campo en el proto (su toggle de
+  aprobación automática de sugerencias es otra cosa) y **Mochy** no
+  tiene toggle nativo conocido — acepta la extensión
+  `settings{hostOnlyControl}` del anfitrión y expone el flag en
+  `welcome`/`members`. Sin vía nativa, el flag llega puesto de una era
+  BitChord o no se activa: en democracia todo invitado controla directo.
+  Control directo del invitado (play/pause/seek, cambio de pista, cola):
+
+  | Anfitrión \\ Invitado | Metrolist | BitChord | Mochy |
+  | --- | --- | --- | --- |
+  | **Metrolist, democracia** | directo | directo (anti-eco ronda 16) | directo, sin barrera |
+  | **Metrolist, host-only** | sugiere → banner | setTrack/queueAdd/next sugiere → banner; resto `host_only` | play sugiere → banner; state `not_host` |
+  | **BitChord, democracia** | directo | directo | directo, sin barrera |
+  | **BitChord, host-only** | sugiere → rechazo visible | `host_only` | play sugiere → rechazo visible; state `not_host` |
+  | **Mochy, democracia** | directo | directo | directo, con barrera |
+  | **Mochy, host-only** | sugiere → lista | `host_only` | play sugiere → lista; state `not_host` |
+
+  Sugerencia explícita (`suggest_track`/`suggest`): con anfitrión
+  Metrolist va a su banner (su toggle decide), con Mochy a su lista
+  `suggestions` (decide con play/`unsuggest`), con BitChord se
+  auto-aprueba a la cola en democracia o se rechaza en host-only —
+  nunca agujero negro — y el autor recibe el aviso traducido a su cara
+  (Protobuf / `activity suggestionApproved` o `error
+  suggestion_rejected` en BitChord / `suggestion{status:approved}` o
+  `error suggestion_rejected` en Mochy), con lista/estado refrescados
+  en approve/reject normal e idempotente. Joins y sugerencias
+  pendientes al pasar el anfitrión a BitChord/Mochy por
+  transferencia/failover/leave/expiración/reclaim se resuelven en el
+  acto (join auto-aprobado o rechazo si llena; sugerencia según la
+  cara nueva y el flag), no quedan atascados. La barrera
+  `load→ready→start` es solo de la cara Mochy con anfitrión Mochy
+  (quien disparó el play no se espera a sí mismo). `host_sequence`
+  solo lo mueve el anfitrión: el invitado en democracia no envenena la
+  sala. Moderación siempre solo-anfitrión.
 - **Sesiones/tokens unificados** — los Bearer de BitChord son los tokens
   de sesión del núcleo; persisten en `redb` y valen para reconnect y
   rejoin (BitChord/Mochy vía `memberId`).
 
-## Inventario de pruebas (258 en verde)
+## Inventario de pruebas (264 en verde)
 
 `cargo test --all` — CI ejecuta además `fmt --check`, `clippy -D warnings`,
 la suite completa y un smoke de Docker (`/healthz` con `PORT` inyectado)
@@ -181,14 +220,15 @@ en cada push.
 | `server_smoke` | 30 | flujos Metrolist end-to-end, aliases de handshake `/`, `/ws/` |
 | `bridge_integration` | 12 | REST BitChord, auth, sala compartida bidireccional, alias 6↔8, sugerencias cross-protocol |
 | `mochy_integration` | 8 |
-| `e2e_matrix` | 11 |
-| `adversarial` | 21 |
+| `e2e_matrix` | 10 |
+| `adversarial` | 22 |
 | `playback_e2e` | 11 |
 | `loop_regression` | 2 | l2g v1 completo: health/crear/hello/sugerencias/barrera/relay next/resume |
 | `bitchord_native_controls` | 7 | controles nativos BitChord + bloqueo host-only |
 | `security_batch1` | 5 | ronda 17: deadlock re-sugerir, kick solo-host, suplantación BC/Mochy, TTL REST + límite por fuente, cuerpo HTTP con cota |
 | `bitchord_queue_upcoming` | 7 | ronda 18: contrato [actual, …upcoming], setQueue con historial, duplicados/fromAutoplay, remove/clear/move upcoming, hostOnly sin bypass, host Mochy directo |
-| unitarias en crate | 46 | códigos, wire, modelos, timer idle JSON |
+| `democracy_suggestions` | 6 | ronda 19: invitado Metrolist democracia/host-only, host_sequence envenenado, sugerencia a anfitrión BitChord con ambos flags, avisos a autores BitChord/Mochy, failover con join+sugerencia pendientes |
+| unitarias en crate | 48 | códigos, wire, modelos, timer idle JSON |
 | `docker` (job CI) | — | construye la imagen y comprueba `/healthz` con `PORT` inyectado |
 
 ## Registro de correcciones (causa raíz → arreglo → test)
@@ -263,6 +303,48 @@ limpieza de documentación.
     source of metroserver (fork)…» desaparecieron: el origen quedó
     descrito como ejemplo de arquitectura, no como base de
     funcionamiento.
+20. **Democracia híbrida + sugerencias cross-protocolo (ronda 19,
+    sub-lote B de fidelidad)** — decisión: democracia también para
+    Metrolist, auto-aprobar sugerencias con anfitrión BitChord solo si
+    «Solo yo controlo» está desactivada, barrera solo Mochy. Causas y
+    arreglos: (a) el núcleo ya dejaba controlar al invitado Metrolist en
+    democracia pero el adaptador BitChord desviaba setTrack/queueAdd/
+    next a sugerencia con anfitrión Metrolist siempre y el invitado
+    Mochy no controlaba nunca: ahora la matriz anfitrión × invitado ×
+    flag (ver detalle) manda — democracia directo para los tres, con el
+    anti-eco de la ronda 16 también en la vía directa BitChord→Metrolist
+    (el eco de fin de canción no re-suena); en host-only la pista pedida
+    se sugiere según la cara del anfitrión y el resto rebota
+    (`host_only`/`not_host`); la barrera Mochy solo corre con anfitrión
+    Mochy y no espera a quien disparó el play; (b) `host_sequence` lo
+    movía cualquier invitado (u64::MAX dejaba al anfitrión en
+    `stale_action`): solo el anfitrión lo mueve, el del invitado se
+    ignora; `track_revision` ya se actualizaba en change/skip (ronda 18)
+    y queda cubierto tras skip de invitado; (c) sugerencia a anfitrión
+    BitChord era agujero negro (Protobuf descartado): democracia la
+    auto-aprueba a la cola con aviso `approved` al autor, host-only la
+    rechaza con aviso visible, también al voltear el flag con
+    pendientes de otra era; (d) avisos approved/rejected a autores
+    BitChord/Mochy salían Protobuf y se perdían: traducidos a su cara,
+    y approve/reject (normal e idempotente) refresca lista Mochy +
+    estado Mochy/BitChord en el acto; (e) joins/sugerencias previos al
+    pasar el anfitrión a BitChord/Mochy por failover/transferencia/
+    leave/expiración/reclaim quedaban atascados (se les enviaba el
+    banner Protobuf): se resuelven en el acto según la cara nueva y el
+    flag. Activación del flag: nativa solo en BitChord
+    (`setHostOnlyControl`); Metrolist sin campo en el proto, Mochy con
+    extensión `settings{hostOnlyControl}` — el flag se respeta
+    cross-protocolo y sobrevive al cambio de anfitrión. Tests:
+    `tests/democracy_suggestions.rs` (6) + bridge/e2e/loop/mochy
+    actualizados a la matriz. Suite: 258→264. Riesgos de campo: en
+    democracia un cambio de pista de invitado BitChord/Mochy llega al
+    anfitrión Metrolist como `change_track` de tercero — si su app no lo
+    adopta, su PLAY periódico puede rebotar `stale_track` hasta que
+    resincronice; es el precio de la democracia pedida y el host-only
+    (vía BitChord) lo evita volviendo a sugerencias. El aviso
+    `activity suggestionApproved` de BitChord y el frame
+    `suggestion{status}` de Mochy son extensiones: si la app los ignora,
+    la cola/lista refrescada sigue siendo la señal visible.
 19. **Cola BitChord upcoming coherente (ronda 18, sub-lote A de
     fidelidad)** — verificado contra el cliente real (TeamBitChord/
     BitChord: `PartySync.publish` manda `setQueue` con

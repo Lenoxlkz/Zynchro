@@ -878,6 +878,9 @@ async fn ws_reconnect_with_stale_session_token_upgrades_and_welcomes() {
 
 #[tokio::test]
 async fn bc_guest_actions_become_suggestions_to_metro_host() {
+    // Ronda 19: esto es la rama host-only de la matriz (en democracia el
+    // invitado BitChord controla directo). El flag se activa en la sala
+    // como si viniera de un anfitrión BitChord anterior a la transferencia.
     let running = Running::start().await;
 
     // --- Host Metrolist (Protobuf) sobre /ws ---
@@ -1004,6 +1007,13 @@ async fn bc_guest_actions_become_suggestions_to_metro_host() {
     let _change: pb::PlaybackActionPayload =
         ws_next(&mut host_socket).await.decode_payload().unwrap();
 
+    // Host-only activo (ver cabecera del test).
+    {
+        let registry = running.server.registry.read();
+        let room = registry.rooms.get(&code).unwrap().clone();
+        room.inner.write().bc.host_only_control = true;
+    }
+
     // --- Guest BitChord abre WS e intenta cambiar la pista (setTrack) ---
     let mut request = format!("ws://{}/ws/parties/{}", running.address, code)
         .into_client_request()
@@ -1037,8 +1047,8 @@ async fn bc_guest_actions_become_suggestions_to_metro_host() {
             .is_some_and(|t| t.id == "trkBob"),
         "la sugerencia debe traer la pista pedida: {suggestion:?}"
     );
-    // El invitado BitChord recibe su estado: la pista sigue siendo la del
-    // anfitrión, no la suya (invariante solo-el-host-cambia-pista).
+    // El invitado BitChord recibe su estado: en host-only la pista sigue
+    // siendo la del anfitrión, no la suya.
     let state = ws_text_of(&mut bc_socket, "state").await;
     assert_eq!(
         state["playback"]["track"]["videoId"], "trkHost",

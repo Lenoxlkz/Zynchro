@@ -26,7 +26,7 @@ use crate::{
     codes::{is_valid_code, normalize_code, resolve_alias},
     config::*,
     model::*,
-    server::{Room, Server},
+    server::{HostFace, Room, Server},
     wire::{self, pb},
 };
 use bytes::Bytes;
@@ -594,6 +594,40 @@ fn is_host_control(kind: &str) -> bool {
     )
 }
 
+/// Aviso de sugerencia resuelta traducido al autor Mochy (ronda 19): el
+/// aviso Protobuf del núcleo se perdía en su socket JSON. Aprobada →
+/// frame `suggestion` con `status:"approved"` (la lista `suggestions`
+/// refrescada y el `state` viajan aparte); rechazada → `error` nativo
+/// `suggestion_rejected` sobre `suggest`, visible en su UI.
+pub(crate) fn mochy_send_suggestion_notice(
+    client: &Client,
+    approved: bool,
+    suggestion_id: &str,
+    reason: &str,
+) -> bool {
+    if approved {
+        mochy_enqueue_json(
+            client,
+            &serde_json::json!({
+                "t": "suggestion",
+                "status": "approved",
+                "id": suggestion_id,
+            }),
+        )
+    } else {
+        let mut frame = serde_json::json!({
+            "t": "error",
+            "code": "suggestion_rejected",
+            "about": "suggest",
+            "id": suggestion_id,
+        });
+        if !reason.is_empty() {
+            frame["message"] = serde_json::Value::String(reason.to_owned());
+        }
+        mochy_enqueue_json(client, &frame)
+    }
+}
+
 /// Envía un frame `error` (código + about) a un cliente Mochy.
 fn mochy_error(client: &Client, code: &str, about: Option<&str>) {
     let mut frame = serde_json::json!({ "t": "error", "code": code });
@@ -1002,9 +1036,18 @@ fn send_mochy_welcome(
             })
             .collect();
         let alias = crate::codes::alias_of(&room.code).to_owned();
-        (alias, size, room_based, members, seats, state, suggestions)
+        (
+            alias,
+            size,
+            room_based,
+            members,
+            seats,
+            state,
+            suggestions,
+            inner.host_only_control(),
+        )
     };
-    let (alias, size, room_based, members, seats, state, suggestions) = snapshot;
+    let (alias, size, room_based, members, seats, state, suggestions, host_only) = snapshot;
     let you = match kind {
         MochyWelcome::Spectator => serde_json::json!({
             "memberId": serde_json::Value::Null,
@@ -1040,6 +1083,7 @@ fn send_mochy_welcome(
             "seats": seats,
             "state": state,
             "suggestions": suggestions,
+            "hostOnlyControl": host_only,
         },
     });
     mochy_enqueue_json(client, &frame);
@@ -1197,6 +1241,8 @@ async fn mochy_suggest(server: &Arc<Server>, client: &Arc<Client>, message: &ser
                 id: track["yt"].as_str().unwrap_or_default().to_owned(),
                 title,
                 artist: artists,
+                album: track["album"].as_str().unwrap_or_default().to_owned(),
+                thumbnail: track["thumb"].as_str().unwrap_or_default().to_owned(),
                 duration: track["durationMs"].as_i64().unwrap_or(0),
                 ..Default::default()
             }),
@@ -1267,7 +1313,15 @@ async fn mochy_leave(server: &Arc<Server>, client: &Arc<Client>) {
         .await;
 }
 
-/// Controles del anfitrión l2g → mensajes nativos del núcleo.
+/// Controles l2g → mensajes nativos del núcleo, con la matriz de
+/// democracia de la ronda 19:
+/// - Moderación (`transfer`/`kick`/`end`/`settings` y el anuncio
+///   `next` de precarga, que no es un skip) siempre solo-anfitrión.
+/// - `play`/`state`: el anfitrión siempre; el invitado directo en
+///   democracia; en host-only el `play` se sugiere (banner/lista/rechazo
+///   según la cara del anfitrión) y el `state` rebota `not_host`.
+/// - La barrera `load→ready→start` es solo de la cara Mochy con
+///   anfitrión Mochy: con anfitrión Metrolist/BitChord no hay barrera.
 async fn mochy_host_control(
     server: &Arc<Server>,
     client: &Arc<Client>,
@@ -1277,14 +1331,28 @@ async fn mochy_host_control(
         mochy_error(client, "not_in_room", Some("host"));
         return;
     };
-    let is_host = {
+    let (is_host, host_only, face) = {
         let inner = room.inner.read();
-        inner.is_host(client)
+        (
+            inner.is_host(client),
+            inner.host_only_control(),
+            inner.host_face(),
+        )
     };
     let kind = message["t"].as_str().unwrap_or_default();
     if !is_host {
-        mochy_error(client, "not_host", Some(kind));
-        return;
+        match kind {
+            "play" if host_only => {
+                // Host-only: la pista pedida se sugiere por la vía nativa.
+                mochy_suggest(server, client, message).await;
+                return;
+            }
+            "play" | "state" if !host_only => {}
+            _ => {
+                mochy_error(client, "not_host", Some(kind));
+                return;
+            }
+        }
     }
     let native = match kind {
         "play" => {
@@ -1421,8 +1489,18 @@ async fn mochy_host_control(
             return;
         }
         "settings" => {
-            // Ajustes de sala: fuera del alcance mínimo del adaptador; se
-            // asiente sin error para no ensuciar el log del cliente.
+            // Ajustes de sala. La app Mochy no tiene toggle nativo de
+            // «solo yo controlo» conocido; como extensión Zynchro el
+            // anfitrión puede fijar el flag generalizado con
+            // `hostOnlyControl` (o `hostOnly`) en este frame y se respeta
+            // cross-protocolo (ronda 19). El resto se asiente sin error.
+            if let Some(enabled) = message["hostOnlyControl"]
+                .as_bool()
+                .or_else(|| message["hostOnly"].as_bool())
+            {
+                room.inner.write().bc.host_only_control = enabled;
+                broadcast_mochy_members(server, &room);
+            }
             return;
         }
         _ => {
@@ -1446,13 +1524,13 @@ async fn mochy_host_control(
     // Barrera l2g de arranque: la app espera `load` (invitados cargan y
     // responden `ready`) y después `start` con el instante común — sin
     // `start` nadie hace autoplay, solo el host tocando solo.
-    if was_pause {
-        // El anfitrión pausó: la barrera en curso (si la había) muere —
-        // un `start` posterior dejaría sonando a quien ya había cargado.
+    if face == HostFace::Mochy && was_pause {
+        // Pausa con anfitrión Mochy: la barrera en curso (si la había)
+        // muere — un `start` posterior dejaría sonando a quien ya cargó.
         mochy_cancel_barrier(&room);
     }
-    if was_change_track || was_resume {
-        mochy_start_barrier(server, &room, was_change_track).await;
+    if face == HostFace::Mochy && (was_change_track || was_resume) {
+        mochy_start_barrier(server, &room, was_change_track, client).await;
     }
 }
 
@@ -1470,7 +1548,12 @@ fn mochy_cancel_barrier(room: &Arc<Room>) {
 /// el autoplay sincronizado de la sala. Con `fresh_load = false` (reanudar
 /// tras pausa, pista ya cargada en todos) el `load` se omite y el `start`
 /// sale enseguida: es el `resume` de LocalRoom.
-async fn mochy_start_barrier(server: &Arc<Server>, room: &Arc<Room>, fresh_load: bool) {
+async fn mochy_start_barrier(
+    server: &Arc<Server>,
+    room: &Arc<Room>,
+    fresh_load: bool,
+    trigger: &Arc<Client>,
+) {
     let (track, position, revision) = {
         let inner = room.inner.read();
         let Some(track) = inner.state.current_track() else {
@@ -1485,13 +1568,16 @@ async fn mochy_start_barrier(server: &Arc<Server>, room: &Arc<Room>, fresh_load:
     if track.is_null() {
         return;
     }
-    // Invitados Mochy de la sala (conectados y con asiento).
+    // Invitados Mochy de la sala (conectados y con asiento), salvo quien
+    // disparó el play: ya tiene la pista cargada y su runner está dentro
+    // de esta barrera — esperar su `ready` sería esperar a sí mismo
+    // hasta el techo de 6 s (invitado en democracia, ronda 19).
     let guests: Vec<Arc<Client>> = {
         let inner = room.inner.read();
         inner
             .clients()
             .into_iter()
-            .filter(|c| c.is_mochy() && !inner.is_host(c))
+            .filter(|c| c.is_mochy() && !inner.is_host(c) && !Arc::ptr_eq(c, trigger))
             .filter(|c| {
                 inner
                     .state
@@ -1648,10 +1734,12 @@ fn broadcast_mochy_members_at(room: &Arc<Room>, server_ms: i64) {
         })
         .unwrap_or_default();
     drop(inner);
+    let host_only = room.inner.read().host_only_control();
     let frame = serde_json::json!({
         "t": "members",
         "members": members,
         "seats": seats,
+        "hostOnlyControl": host_only,
         "server_ms": server_ms,
     });
     for socket in sockets {

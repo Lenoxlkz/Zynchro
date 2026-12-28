@@ -21,8 +21,8 @@
 //!    reinyectar como sugerencia una pista que YA HA REPRODUCIDO ese
 //!    mismo emisor en la sala (eco de estado, no intención de usuario).
 //! 2. Un `setTrack` genuino de un usuario (pista NUEVA que nunca ha
-//!    sonado) SÍ se entrega como sugerencia — la colaboración
-//!    cross-protocolo real no se rompe.
+//!    sonado) SÍ cambia la pista — en democracia directo (ronda 19; en
+//!    host-only llegaría como sugerencia al banner).
 //! 3. Las sugerencias reales del invitado BC siguen llegando al host y
 //!    el auto-approve del anfitrión sigue funcionando para pistas nuevas.
 
@@ -332,7 +332,7 @@ async fn run_loop(
                 t if t == MSG_TYPE_SYNC_PLAYBACK => {
                     let a: pb::PlaybackActionPayload = frame.decode_payload().unwrap();
                     if a.action == ACTION_CHANGE_TRACK
-                        && a.track_info.as_ref().is_some_and(|t| t.id == current_track)
+                        && a.track_info.as_ref().is_some_and(|t| t.id == send_track)
                     {
                         change_tracks += 1;
                     }
@@ -366,16 +366,21 @@ async fn bc_song_end_echo_does_not_loop() {
 }
 
 /// Invariante 2: un setTrack GENUINO (pista nueva, nunca reproducida por
-/// el emisor) SÍ llega como sugerencia — la colaboración no se rompe.
+/// el emisor) SÍ cambia la pista en democracia (ronda 19: directo, sin
+/// pasar por sugerencia) — la colaboración no se rompe.
 #[tokio::test]
 async fn bc_genuine_settrack_still_suggests() {
     let running = Running::start().await;
     // Un setTrack genuino: pista NUEVA (loopE, nunca reproducida).
-    let (suggestions, _approveds, _ct) =
+    let (suggestions, _approveds, change_tracks) =
         run_loop(&running, "loopC", "loopD", "loopE", 1, 6_000).await;
+    assert_eq!(
+        suggestions, 0,
+        "en democracia no debe generar sugerencia (got {suggestions})"
+    );
     assert!(
-        suggestions >= 1,
-        "un setTrack genuino debe llegar como sugerencia (got {suggestions})"
+        change_tracks >= 1,
+        "un setTrack genuino debe cambiar la pista directo (got {change_tracks})"
     );
     running.stop().await;
 }
