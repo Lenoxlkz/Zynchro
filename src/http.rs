@@ -254,6 +254,37 @@ impl Drop for Reservation {
         release_source(&mut registry.sources, &self.source);
     }
 }
+struct HttpPermit {
+    server: Arc<Server>,
+    source: String,
+}
+impl HttpPermit {
+    fn acquire(server: Arc<Server>, source: String) -> Result<Self, Response<Body>> {
+        {
+            let mut inflight = server.http_inflight.lock();
+            if inflight.0 >= MAX_HTTP_REQUESTS {
+                return Err(plain(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "server at request capacity\n",
+                ));
+            }
+            let count = inflight.1.entry(source.clone()).or_default();
+            if *count >= MAX_HTTP_REQUESTS_PER_SOURCE {
+                return Err(plain(StatusCode::TOO_MANY_REQUESTS, "too many requests\n"));
+            }
+            *count += 1;
+            inflight.0 += 1;
+        }
+        Ok(Self { server, source })
+    }
+}
+impl Drop for HttpPermit {
+    fn drop(&mut self) {
+        let mut inflight = self.server.http_inflight.lock();
+        inflight.0 = inflight.0.saturating_sub(1);
+        release_source(&mut inflight.1, &self.source);
+    }
+}
 fn release_source(sources: &mut std::collections::HashMap<String, usize>, source: &str) {
     if let Some(count) = sources.get_mut(source) {
         *count -= 1;
@@ -309,6 +340,12 @@ impl Server {
             }
             return Ok(response);
         }
+        // Cota HTTP plana (ronda 26): global y por fuente real.
+        let source = self.request_source(&request, peer);
+        let _permit = match HttpPermit::acquire(self.clone(), source) {
+            Ok(permit) => permit,
+            Err(response) => return Ok(response),
+        };
         let mut response = self
             .route_inner(request, peer, upgraded, admin_digest)
             .await?;
@@ -926,6 +963,10 @@ impl Server {
                             continue;
                         }
                     };
+                    if connections.len() >= MAX_HTTP_CONNECTIONS {
+                        drop(stream);
+                        continue;
+                    }
                     let _ = stream.set_nodelay(true);
                     let server = self.clone();
                     connections.spawn(async move {

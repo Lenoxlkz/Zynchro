@@ -65,6 +65,17 @@ pub const MAX_TRACK_URL_LENGTH: usize = 2048;
 pub const MAX_QUEUE_SIZE: usize = 1000;
 pub const MAX_QUEUE_INPUT_SIZE: usize = 2000;
 pub const MAX_PENDING_JOINS: usize = 100;
+/// TTL de un join pendiente de aprobación (ronda 26): 5 min generosos
+/// para que el anfitrión decida; pasado eso, rechazo visible y hueco
+/// liberado (antes podía quedar pendiente para siempre).
+pub const PENDING_JOIN_TTL: Duration = Duration::from_secs(300);
+/// Cotas HTTP planas (ronda 26): conexiones aceptadas simultáneas y
+/// peticiones en curso global/por fuente (la fuente se resuelve con
+/// proxies de confianza, como en WS). Tras un proxy compartido la
+/// cota por fuente usa la IP real si TRUSTED_PROXY_CIDRS está bien.
+pub const MAX_HTTP_CONNECTIONS: usize = 2048;
+pub const MAX_HTTP_REQUESTS: usize = 1024;
+pub const MAX_HTTP_REQUESTS_PER_SOURCE: usize = 64;
 pub const MAX_PENDING_SUGGESTIONS: usize = 100;
 pub const MAX_SUGGESTIONS_PER_USER: usize = 10;
 pub const MAX_QUEUE_BYTES: usize = 204800;

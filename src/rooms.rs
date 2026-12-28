@@ -340,6 +340,9 @@ impl Server {
                     identity.pending = Arc::downgrade(&room);
                 }
                 inner.pending_joins.insert(id.clone(), client.clone());
+                inner
+                    .pending_since
+                    .insert(id.clone(), std::time::Instant::now());
                 // El token de sesión se genera aquí (identidad del solicitante)
                 // y se indexa a la sala de inmediato: los clientes BitChord que
                 // quedan a la espera de aprobación del anfitrión ya pueden abrir

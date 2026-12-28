@@ -2027,6 +2027,10 @@ pub(crate) async fn run_bitchord_socket(
         tokio::time::Instant::now() + tokio::time::Duration::from_millis(BC_IDLE_TIMEOUT_MS);
     let timer = tokio::time::sleep_until(crate::websocket::idle_timer_deadline(deadline));
     tokio::pin!(timer);
+    // Ping WS del servidor cada 30 s para medir RTT (ronda 26): sin
+    // esto rtt_ms era 0 y deputy/compensación trataban a BitChord
+    // como desconocido.
+    let mut next_ping = tokio::time::Instant::now() + PING_INTERVAL;
     let mut frame_rate =
         crate::client::SlidingRateLimiter::new(BC_FRAME_RATE_LIMIT, Duration::from_secs(1));
     let mut control_rate =
@@ -2034,6 +2038,18 @@ pub(crate) async fn run_bitchord_socket(
     'socket: loop {
         if client.aborted.load(Ordering::Acquire) {
             break;
+        }
+        if tokio::time::Instant::now() >= next_ping {
+            next_ping = tokio::time::Instant::now() + PING_INTERVAL;
+            client
+                .last_ping_sent
+                .store(server.now_ms(), Ordering::Relaxed);
+            if crate::websocket::write_bytes(&stream, &[0x89, 0])
+                .await
+                .is_err()
+            {
+                break;
+            }
         }
         // Despachar la cola de salida con UN deadline para todo el lote
         // (ronda 21): pop_outbound descuenta bytes y un cliente lento
@@ -2161,6 +2177,12 @@ pub(crate) async fn run_bitchord_socket(
                         + tokio::time::Duration::from_millis(BC_IDLE_TIMEOUT_MS);
                 }
                 10 => {
+                    let sent = client.last_ping_sent.load(Ordering::Relaxed);
+                    if sent > 0 {
+                        client
+                            .rtt_ms
+                            .store(received_at.saturating_sub(sent).max(1), Ordering::Relaxed);
+                    }
                     deadline = tokio::time::Instant::now()
                         + tokio::time::Duration::from_millis(BC_IDLE_TIMEOUT_MS);
                 }
@@ -2173,10 +2195,11 @@ pub(crate) async fn run_bitchord_socket(
         if now >= deadline {
             break;
         }
-        if timer.deadline() <= now {
+        let wake = deadline.min(next_ping);
+        if timer.deadline() <= now || timer.deadline() > wake {
             timer
                 .as_mut()
-                .reset(crate::websocket::idle_timer_deadline(deadline));
+                .reset(crate::websocket::idle_timer_deadline(wake));
         }
         if client.is_closed() {
             continue;
@@ -2278,7 +2301,6 @@ async fn dispatch_json(server: &Arc<Server>, client: &Arc<Client>, data: &[u8], 
                     playback: playback_wire(&inner, now),
                     server_ms: now,
                 };
-                drop(inner);
                 enqueue_json(client, &state);
             }
         }
@@ -2292,7 +2314,6 @@ async fn dispatch_json(server: &Arc<Server>, client: &Arc<Client>, data: &[u8], 
                     queue: queue_wire(&inner),
                     server_ms: now,
                 };
-                drop(inner);
                 enqueue_json(client, &queue);
             }
         }
@@ -3460,31 +3481,31 @@ pub fn heartbeat_once(server: &Arc<Server>) {
         .collect::<Vec<_>>();
     for room in rooms {
         let now = server.now_ms();
-        // Copia de los sockets bajo read() sin cruza await (heartbeat_once
-        // no tiene await); el state se encola con guardas ya liberadas.
-        let Some(frame) = ({
-            let inner = room.inner.read();
-            inner
-                .clients()
-                .into_iter()
-                .any(|c| c.is_bitchord())
-                .then(|| StateFrame {
-                    kind: "state",
-                    playback: playback_wire(&inner, now),
-                    server_ms: now,
-                })
-        }) else {
+        // Snapshot+encolado bajo el mismo read (ronda 26): antes una
+        // mutación podía colar el state nuevo entre ambos y el cliente
+        // recibía este viejo después, retrocediendo hasta el próximo
+        // heartbeat. try_lock del gate además: si una mutación está en
+        // curso, este tick se salta (el broadcast de la mutación ya
+        // lleva el estado nuevo).
+        let Ok(_gate) = room.sync_gate.try_lock() else {
             continue;
         };
-        let sockets = room
-            .inner
-            .read()
+        let inner = room.inner.read();
+        let sockets: Vec<_> = inner
             .clients()
             .into_iter()
             .filter(|c| c.is_bitchord())
-            .collect::<Vec<_>>();
-        for socket in sockets {
-            enqueue_json(&socket, &frame);
+            .collect();
+        if sockets.is_empty() {
+            continue;
+        }
+        let frame = StateFrame {
+            kind: "state",
+            playback: playback_wire(&inner, now),
+            server_ms: now,
+        };
+        for socket in &sockets {
+            enqueue_json(socket, &frame);
         }
     }
 }
@@ -3712,19 +3733,16 @@ pub async fn notify_bc_state_and_queue(room: &crate::server::Room, now_ms: i64) 
 /// (resolución de sugerencias/joins al cambiar de anfitrión, ronda 19):
 /// encolar frames JSON no espera nada.
 pub(crate) fn notify_bc_state_and_queue_sync(room: &crate::server::Room, now_ms: i64) {
-    let members = {
-        let inner = room.inner.read();
-        inner
-            .clients()
-            .into_iter()
-            .filter(|c| c.is_bitchord())
-            .collect::<Vec<_>>()
-    };
+    let inner = room.inner.read();
+    let members: Vec<_> = inner
+        .clients()
+        .into_iter()
+        .filter(|c| c.is_bitchord())
+        .collect();
     if members.is_empty() {
         return;
     }
     let (state, queue) = {
-        let inner = room.inner.read();
         (
             StateFrame {
                 kind: "state",

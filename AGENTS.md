@@ -312,6 +312,25 @@ limpieza de documentación.
     source of metroserver (fork)…» desaparecieron: el origen quedó
     descrito como ejemplo de arquitectura, no como base de
     funcionamiento.
+27. **Límites, orden y RTT (ronda 26, pendientes menores)** — joins
+    pendientes con TTL de 5 min: barrido cada 5 s con rechazo visible
+    en la cara del solicitante (join_rejected/bye/error), token
+    revocado y hueco liberado; antes un anfitrión que nunca decidía
+    dejaba el pendiente y su token indexado para siempre. Orden de
+    enqueue monotónico: heartbeat BitChord con `try_lock` del
+    sync_gate (tick contendido se salta; el broadcast de la mutación
+    ya lleva el estado nuevo) y snapshot+encolado bajo el mismo
+    `inner.read()` en heartbeat/sync/syncQueue/notify y broadcasts
+    Mochy (members/suggestions/state/next) — un estado viejo ya no
+    puede encolarse detrás del nuevo. Cota HTTP plana: 2048
+    conexiones aceptadas, 1024 peticiones en curso y 64 por fuente
+    real (resuelta con proxies de confianza; tras proxy compartido
+    sin TRUSTED_PROXY_CIDRS la fuente es el proxy, documentado).
+    RTT BitChord/Mochy de verdad: ping WS del servidor cada 30 s y
+    pong registrado en `rtt_ms` (antes 0: deputy los trataba como
+    desconocidos y la compensación de tránsito era nula).
+    Suite: 289 (sin tests nuevos; la cobertura existente ejercita
+    heartbeat/sync/broadcasts y joins pendientes).
 26. **BitChord: rutas, CORS, frames y activity (ronda 25, pendientes
     menores)** — rutas del Go que faltaban: `POST /api/presence`
     (validación/orden/Origin como el Go, rate-limit 20/min; Android

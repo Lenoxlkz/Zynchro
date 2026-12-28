@@ -34,6 +34,8 @@ pub struct RoomInner {
     pub host: Option<Arc<Client>>,
     pub clients: HashMap<String, Arc<Client>>,
     pub pending_joins: HashMap<String, Arc<Client>>,
+    /// Instante de cada join pendiente, para su TTL (ronda 26).
+    pub pending_since: HashMap<String, std::time::Instant>,
     pub suggestions: BTreeMap<String, Suggestion>,
     pub disconnected: BTreeMap<String, Session>,
     pub state: RoomState,
@@ -179,6 +181,8 @@ pub struct Server {
     /// Presence BitChord (`/api/presence`, ronda 25): instalaciones
     /// vistas por plataforma; efímero, como el Go.
     pub presence: Mutex<crate::bitchord_api::PresenceTracker>,
+    /// Peticiones HTTP planas en curso (global, por fuente), ronda 26.
+    pub http_inflight: Mutex<(usize, HashMap<String, usize>)>,
 }
 #[derive(Debug)]
 pub struct AppError {
@@ -241,6 +245,7 @@ impl Server {
             last_flush: AtomicI64::new(wall_ms()),
             clients_changed: Notify::new(),
             presence: Mutex::default(),
+            http_inflight: Mutex::default(),
         })
     }
     pub fn now_ms(&self) -> i64 {
