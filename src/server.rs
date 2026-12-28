@@ -176,6 +176,9 @@ pub struct Server {
     flushed_queues: Mutex<HashMap<u64, std::sync::Weak<QueueRecord>>>,
     last_flush: AtomicI64,
     pub clients_changed: Notify,
+    /// Presence BitChord (`/api/presence`, ronda 25): instalaciones
+    /// vistas por plataforma; efímero, como el Go.
+    pub presence: Mutex<crate::bitchord_api::PresenceTracker>,
 }
 #[derive(Debug)]
 pub struct AppError {
@@ -237,6 +240,7 @@ impl Server {
             flushed_queues: Mutex::default(),
             last_flush: AtomicI64::new(wall_ms()),
             clients_changed: Notify::new(),
+            presence: Mutex::default(),
         })
     }
     pub fn now_ms(&self) -> i64 {

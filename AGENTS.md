@@ -17,7 +17,7 @@ registro.
 2. [Mapa del código](#mapa-del-código)
 3. [Cómo se fusionaron los tres protocolos](#cómo-se-fusionaron-los-tres-protocolos)
 4. [Cómo funciona (detalle)](#cómo-funciona-detalle)
-5. [Inventario de pruebas (288 en verde)](#inventario-de-pruebas-288-en-verde)
+5. [Inventario de pruebas (289 en verde)](#inventario-de-pruebas-289-en-verde)
 6. [Registro de correcciones](#registro-de-correcciones-causa-raíz--arreglo--test)
 7. [Despliegue (resumen operativo)](#despliegue-resumen-operativo)
 8. [Convenciones](#convenciones)
@@ -212,7 +212,7 @@ detalle técnico de cómo funciona el servidor.)
   de sesión del núcleo; persisten en `redb` y valen para reconnect y
   rejoin (BitChord/Mochy vía `memberId`).
 
-## Inventario de pruebas (288 en verde)
+## Inventario de pruebas (289 en verde)
 
 `cargo test --all` — CI ejecuta además `fmt --check`, `clippy -D warnings`,
 la suite completa y un smoke de Docker (`/healthz` con `PORT` inyectado)
@@ -237,7 +237,7 @@ en cada push.
 | `democracy_suggestions` | 6 | ronda 19: invitado Metrolist democracia/host-only, host_sequence envenenado, sugerencia a anfitrión BitChord con ambos flags, avisos a autores BitChord/Mochy, failover con join+sugerencia pendientes |
 | `mochy_fidelity` | 8 | ronda 20: play/barrera con generación, size cupo+settings, end cross-protocolo, spectate/pos/asientos/kick, next+cola núcleo, burst, hello-timeout |
 | `ronda21_persistencia_limites` | 7 | ronda 21: reinicio conserva extensiones y pausa sala sonando, sala vieja defaults, límite alias 3/10 min + reset, lead 350/pausa inmediata, gracia BitChord 45 s, rate-limit frames |
-| unitarias en crate | 56 | códigos, wire, modelos, timer idle JSON, cola JSON bytes/desalojo/aborto, limitador deslizante |
+| unitarias en crate | 57 | códigos, wire, modelos, timer idle JSON, cola JSON bytes/desalojo/aborto, limitador deslizante |
 | `docker` (job CI) | — | construye la imagen y comprueba `/healthz` con `PORT` inyectado |
 
 ## Registro de correcciones (causa raíz → arreglo → test)
@@ -312,6 +312,36 @@ limpieza de documentación.
     source of metroserver (fork)…» desaparecieron: el origen quedó
     descrito como ejemplo de arquitectura, no como base de
     funcionamiento.
+26. **BitChord: rutas, CORS, frames y activity (ronda 25, pendientes
+    menores)** — rutas del Go que faltaban: `POST /api/presence`
+    (validación/orden/Origin como el Go, rate-limit 20/min; Android
+    lo trae deshabilitado y al oficial, sirve a web/PC),
+    `GET /api/stats/live` (+ACAO `*`, cache 15 s; conteos al leer en
+    vez de sweep), `badge.svg` shields, y `GET /invite/{code}`
+    landing HTML 200/404/400 con deep link intent/scheme y
+    `?server=` (el enlace real de compartir con servidor custom;
+    acepta 6 y 8). CORS como el Go con `JAM_ALLOWED_ORIGINS` (CSV
+    exacto, vacío = ningún browser, nunca `*` por defecto),
+    preflight 204/403, WS cross-origin solo si está listado
+    (same-host sigue pasando); `JAM_PUBLIC_ORIGIN`,
+    `JAM_PRESENCE_INTERVAL_SEC` y `JAM_WEBSOCKET_MAX_BYTES`
+    documentadas en README. Frames: parseo tolerante por campo con
+    truncado float64 como el Go (un tipo erróneo es ausente, no
+    mata el frame), `clientMs` eco tal cual, JSON malformado =
+    error `bad_frame` visible con socket vivo (desviación deliberada
+    del Go que desconecta; `null` ignorado como allí), cap BC
+    128 KiB por defecto (el setQueue con historial largo supera los
+    16 KiB del Go y allí desconecta; verificado contra el cliente).
+    Códigos de error del Go: invalid_track/no_tracks/no_upcoming/
+    invalid_move/start_of_queue/invalid_capacity/party_too_small/
+    invalid_autoplay/invalid_member, orden host/capacidad de kick y
+    setMaxMembers, acción ausente = unknown_action. Activity en
+    todo éxito (kick/setMaxMembers/setAutoplay/setHostOnlyControl
+    incluidos) con detalle Go (título/conteo), setAutoplay difunde
+    state+activity y toca updatedBy solo si cambia. Presupuestos
+    token-bucket por miembro quedan como están (sliding por socket
+    con un error por ventana: desviación benigna documentada).
+    Tests: 1 unitaria nueva + frames tolerantes. Suite: 288→289.
 25. **BitChord: identidad, atribución y validación (ronda 24,
     pendientes menores)** — metas reales por miembro persistidas en
     redb: `memberId` aleatorio 16 hex por membresía (antes hash

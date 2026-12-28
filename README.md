@@ -1,7 +1,7 @@
 # Zynchro
 
 [![CI](https://github.com/Lenoxlkz/Zynchro/actions/workflows/ci.yml/badge.svg)](https://github.com/Lenoxlkz/Zynchro/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/tests-288%20passed-brightgreen)](./AGENTS.md)
+[![Tests](https://img.shields.io/badge/tests-289%20passed-brightgreen)](./AGENTS.md)
 [![Rust](https://img.shields.io/badge/rust-1.100-orange)](./rust-toolchain.toml)
 [![Deploy](https://img.shields.io/badge/deploy-Docker%20%7C%20Render%20%7C%20Railway%20%7C%20VPS-informational)](#deployment)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](./LICENSE)
@@ -111,7 +111,11 @@ docker run -p 8080:8080 -v zynchro-data:/data zynchro
 Environment variables: `PORT` (Render/Railway inject it automatically),
 `DATABASE_FILE` (keep it on a persistent disk so sessions and rooms survive restarts),
 `UA_POLICY_FILE`, `UA_ADMIN_TOKEN`, `TRUSTED_PROXY_CIDRS` (set it to your platform's
-proxy ranges so per-IP limits count real clients).
+proxy ranges so per-IP limits count real clients), `JAM_ALLOWED_ORIGINS`
+(comma-separated web origins allowed for CORS/WebSocket, empty = none),
+`JAM_PUBLIC_ORIGIN` (public origin used in `/invite/{code}` links),
+`JAM_PRESENCE_INTERVAL_SEC` (default 300) and `JAM_WEBSOCKET_MAX_BYTES`
+(BitChord frame cap, default 131072).
 
 Deploy troubleshooting notes (Docker musl target, health-check ports) are kept in
 [AGENTS.md](./AGENTS.md); CI builds the Docker image and smoke-tests `/healthz` under
@@ -261,7 +265,10 @@ Variables de entorno: `PORT` (Render/Railway lo inyectan solos), `DATABASE_FILE`
 (mantenlo en un disco persistente para que sesiones y salas sobrevivan a los
 reinicios), `UA_POLICY_FILE`, `UA_ADMIN_TOKEN`, `TRUSTED_PROXY_CIDRS` (ponlo en los
 rangos del proxy de tu plataforma para que los límites por IP cuenten clientes
-reales).
+reales), `JAM_ALLOWED_ORIGINS` (orígenes web permitidos para CORS/WebSocket,
+separados por comas; vacío = ninguno), `JAM_PUBLIC_ORIGIN` (origen público
+para los enlaces `/invite/{code}`), `JAM_PRESENCE_INTERVAL_SEC` (defecto 300)
+y `JAM_WEBSOCKET_MAX_BYTES` (tope de frame BitChord, defecto 131072).
 
 Las notas de troubleshooting de despliegue (target musl del Docker, puertos del health
 check) están en [AGENTS.md](./AGENTS.md); la CI construye la imagen Docker y comprueba
