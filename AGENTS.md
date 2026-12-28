@@ -17,7 +17,7 @@ registro.
 2. [Mapa del código](#mapa-del-código)
 3. [Cómo se fusionaron los tres protocolos](#cómo-se-fusionaron-los-tres-protocolos)
 4. [Cómo funciona (detalle)](#cómo-funciona-detalle)
-5. [Inventario de pruebas (199 en verde)](#inventario-de-pruebas-199-en-verde)
+5. [Inventario de pruebas (258 en verde)](#inventario-de-pruebas-258-en-verde)
 6. [Registro de correcciones](#registro-de-correcciones-causa-raíz--arreglo--test)
 7. [Despliegue (resumen operativo)](#despliegue-resumen-operativo)
 8. [Convenciones](#convenciones)
@@ -79,7 +79,8 @@ scripts/build_localized_pages.py   páginas /es /en /pt /id /ja /zh-Hans /zh-Han
    `setTrack`/`next`/`previous`/`queueAdd` de un invitado se entrega al
    anfitrión como **sugerencia** (invariante upstream de Metrolist y del
    Go de BitChord). Con anfitrión BitChord/Mochy hay auto-aprobación
-   integrada en `join_room`.
+   integrada en `join_room` y el invitado BitChord encola directo según
+   MayControl (un anfitrión Mochy no es Metrolist: ronda 18).
 4. **Traducción bidireccional completa**: cada mutación del núcleo se
    difunde en el formato nativo de cada socket (Protobuf+gzip /
    JSON-BitChord / JSON-Mochy). Un invitado de cada app debe ver la misma
@@ -96,7 +97,15 @@ scripts/build_localized_pages.py   páginas /es /en /pt /id /ja /zh-Hans /zh-Han
   (persistido en redb). Un ciclo WS por sala con frames JSON `welcome`/
   `state`(heartbeat 5 s)/`queue`/`members`/`activity`/`pong`/`error`/`bye`.
   Controles nativos (`setMaxMembers`, `roomLimits`, `setAutoplay`, `kick`,
-  `setHostOnlyControl`) mutan la extensión de sala.
+  `setHostOnlyControl`) mutan la extensión de sala. Cola (ronda 18): el
+  núcleo guarda solo upcoming y a BitChord se le comunica
+  `items=[actual, …upcoming]` con `index/queueIndex=0` (sin actual:
+  upcoming con −1), capa de 25 upcoming y `queueSeq` propio que solo
+  avanza cuando cambia lo comunicado — es lo que el cliente real lee
+  como «lo que viene tras el índice» (`PartyQueueReading.kt`,
+  `PartySync.reconcileQueue`); su `setQueue` con historial+índice se
+  traduce a upcoming tras el ancla y su `setTrack` (sin queue) no toca
+  la cola. Historial/`previous` son la pérdida aceptada del modelo.
 - **Mochy**: `hello` con `hostKey` reclama el asiento de anfitrión (rejoin
   de su sesión), `memberId` revive un asiento caído dentro de la gracia,
   `spectate` entra sin asiento. Autoplay = **barrera de tres frames**:
@@ -157,7 +166,7 @@ detalle técnico de cómo funciona el servidor.)
   de sesión del núcleo; persisten en `redb` y valen para reconnect y
   rejoin (BitChord/Mochy vía `memberId`).
 
-## Inventario de pruebas (251 en verde)
+## Inventario de pruebas (258 en verde)
 
 `cargo test --all` — CI ejecuta además `fmt --check`, `clippy -D warnings`,
 la suite completa y un smoke de Docker (`/healthz` con `PORT` inyectado)
@@ -178,6 +187,7 @@ en cada push.
 | `loop_regression` | 2 | l2g v1 completo: health/crear/hello/sugerencias/barrera/relay next/resume |
 | `bitchord_native_controls` | 7 | controles nativos BitChord + bloqueo host-only |
 | `security_batch1` | 5 | ronda 17: deadlock re-sugerir, kick solo-host, suplantación BC/Mochy, TTL REST + límite por fuente, cuerpo HTTP con cota |
+| `bitchord_queue_upcoming` | 7 | ronda 18: contrato [actual, …upcoming], setQueue con historial, duplicados/fromAutoplay, remove/clear/move upcoming, hostOnly sin bypass, host Mochy directo |
 | unitarias en crate | 46 | códigos, wire, modelos, timer idle JSON |
 | `docker` (job CI) | — | construye la imagen y comprueba `/healthz` con `PORT` inyectado |
 
@@ -253,6 +263,55 @@ limpieza de documentación.
     source of metroserver (fork)…» desaparecieron: el origen quedó
     descrito como ejemplo de arquitectura, no como base de
     funcionamiento.
+19. **Cola BitChord upcoming coherente (ronda 18, sub-lote A de
+    fidelidad)** — verificado contra el cliente real (TeamBitChord/
+    BitChord: `PartySync.publish` manda `setQueue` con
+    historial+actual+upcoming e índice solo si difiere, y luego
+    `setTrack` con solo track+positionMs+isPlaying; `next`/`previous`
+    sin llamadores; play/pause siempre con positionMs) y el Go
+    (`AddUpcoming`/`RemoveUpcoming`/`ClearUpcoming`/`MoveUpcoming`/
+    `Step`). Causas y arreglos: (a) `setTrack` ponía `replace_queue`
+    con el `queue` del frame — vacío en campo — y borraba la upcoming
+    en cada cambio: ya no toca la cola, se apoya en el `setQueue`
+    previo; (b) la cola comunicada era la upcoming pelada con
+    `queueIndex` buscado dentro (casi siempre −1 sonando): ahora
+    `items=[actual, …upcoming]`, índice 0, `queueLength` coherente,
+    capa 25 y `queueSeq` propio (antes fusionado con la revisión: el
+    cliente pedía `syncQueue` tras cada play); (c) `setQueue` guardaba
+    el historial entero como upcoming: se traduce a lo posterior al
+    ancla (índice del emisor si nombra la actual, copia más cercana si
+    no, índice del emisor si la actual no está — salto con setTrack
+    detrás), vacío aceptado; (d) sin opcionales, setTrack/next/
+    previous quedan sonando como el Go, setTrack pausado conserva
+    positionMs (SEEK encadenado) y play/pause sin positionMs usan la
+    posición viva, no 0; (e) `queueAdd` en lote invertía el orden
+    (extras antes que la primera; playNext en cascada también) y el
+    núcleo rechazaba duplicados: un solo sync_queue en orden,
+    duplicados manuales permitidos también en el núcleo (la
+    deduplicación queda en sugerencias), duplicados `fromAutoplay`
+    filtrados como el Go y el nivel viaja en ambas direcciones
+    (`TrackInfo.from_autoplay`, fuera del protobuf; una cola reescrita
+    desde Metrolist/Mochy lo pierde); (f) remove borraba todas las
+    copias incluida una futura de la actual: solo upcoming, una copia
+    (la indicada por índice comunicado o la primera por videoId),
+    `not_found` visible si solo suena; clear/move solo upcoming con
+    índices comunicados validados; `skip_next` del núcleo consume la
+    cabeza upcoming (antes dejaba el destino dentro de la cola) y
+    `skip_prev` rebota `end_of_queue` — sin historial no hay previous,
+    pérdida aceptada del modelo upcoming; (g) bypass de
+    `hostOnlyControl` en queueMove/setAutoplay/ruta de sugerencia
+    cerrado con gate MayControl antes de traducir; (h)
+    `suggest_to_metro_host` trataba al anfitrión Mochy como Metrolist:
+    el invitado BitChord encola/cambia directo según MayControl.
+    Tests: `tests/bitchord_queue_upcoming.rs` (7) + paridad/bridge/
+    smoke actualizados (orden exacto sin sort, Step→upcoming,
+    duplicados). Suite: 251→258. Riesgos de campo: un `setQueue` de
+    invitado BitChord con anfitrión Metrolist sigue aplicando directo
+    (la democracia cross-protocolo es el lote B); repetir la actual
+    vía setTrack BitChord conserva su copia upcoming, pero el avance
+    a una copia duplicada con el mismo id es ambiguo en el protocolo
+    (el cliente publica seek, no setTrack) y se resuelve por
+    setQueue/next.
 18. **Seguridad y disponibilidad, lote 1 (ronda 17)** — auditoría crítica
     completa contra los tres repos base; este lote cierra los fallos del
     servidor entero, sin tocar fidelidad fina: (a) deadlock al re-sugerir

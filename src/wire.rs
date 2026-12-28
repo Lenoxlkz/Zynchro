@@ -599,6 +599,7 @@ mod tests {
             duration: 123456,
             thumbnail: "https://example.test/a.jpg".into(),
             suggested_by: "guest".into(),
+            from_autoplay: false,
         })
         .unwrap()
     }

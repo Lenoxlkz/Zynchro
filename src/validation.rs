@@ -329,6 +329,7 @@ mod tests {
             album: "a".repeat(250),
             thumbnail: "x".repeat(3000),
             suggested_by: "s".repeat(60),
+            from_autoplay: false,
             duration: -1,
         };
         assert!(sanitize_track_info(&mut t));

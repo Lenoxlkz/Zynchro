@@ -814,6 +814,8 @@ impl Server {
                     let mut queue = inner.state.queue().tracks().to_vec();
                     queue.insert(0, track.clone());
                     inner.state.set_queue(QueueRecord::new(queue));
+                    // La cola comunicada a BitChord cambió (ronda 18).
+                    inner.bc.queue_seq = inner.bc.queue_seq.wrapping_add(1);
                     suggestion.track = Some(track);
                 }
                 already

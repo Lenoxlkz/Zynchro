@@ -23,6 +23,15 @@ pub struct TrackInfo {
     pub thumbnail: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub suggested_by: String,
+    /// Nivel de la cola BitChord (`fromAutoplay`): la pista la aportó el
+    /// AutoPlay de la sala, no una persona. El protobuf de Metrolist no
+    /// tiene campo para esto, así que viaja solo en el modelo interno y en
+    /// la persistencia; al difundir a Metrolist/Mochy se omite (su cola no
+    /// distingue niveles) y una cola reescrita desde esos protocolos lo
+    /// pierde. Sin esto, el cliente BitChord re-tieraba su cola local en
+    /// cada reconcile y republicaba `setQueue` sin parar.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_autoplay: bool,
 }
 
 impl From<pb::TrackInfo> for TrackInfo {
@@ -35,6 +44,7 @@ impl From<pb::TrackInfo> for TrackInfo {
             duration: t.duration,
             thumbnail: t.thumbnail,
             suggested_by: t.suggested_by,
+            from_autoplay: false,
         }
     }
 }
@@ -57,6 +67,9 @@ pub struct TrackRecord {
     encoded: Bytes,
     wire_cost: usize,
     id_len: usize,
+    /// `from_autoplay` no cabe en el protobuf codificado en `encoded`, así
+    /// que se guarda aparte y se reinyecta en `to_info()`.
+    from_autoplay: bool,
     info: OnceLock<Box<TrackInfo>>,
 }
 impl Deref for TrackRecord {
@@ -77,6 +90,7 @@ impl TrackRecord {
             wire_cost: validation::track_wire_size(&info),
             encoded: pb::TrackInfo::from(&info).encode_to_vec().into(),
             id_len,
+            from_autoplay: info.from_autoplay,
             info: OnceLock::new(),
         })
     }
@@ -90,9 +104,20 @@ impl TrackRecord {
             .expect("track IDs originate from valid strings")
     }
     pub fn to_info(&self) -> TrackInfo {
-        pb::TrackInfo::decode(self.encoded.clone())
+        let mut info: TrackInfo = pb::TrackInfo::decode(self.encoded.clone())
             .expect("stored track was encoded by prost")
-            .into()
+            .into();
+        info.from_autoplay = self.from_autoplay;
+        info
+    }
+    pub fn from_autoplay(&self) -> bool {
+        self.from_autoplay
+    }
+    /// Copia con otro nivel de cola BitChord (ver `TrackInfo::from_autoplay`).
+    pub fn with_from_autoplay(&self, from_autoplay: bool) -> Arc<Self> {
+        let mut info = self.to_info();
+        info.from_autoplay = from_autoplay;
+        Self::from_persisted(info)
     }
     pub fn wire_cost(&self) -> usize {
         self.wire_cost
@@ -132,6 +157,9 @@ impl QueueRecord {
         let mut hasher = cache.hasher.build_hasher();
         for track in &tracks {
             track.encoded().hash(&mut hasher);
+            // El nivel BitChord no viaja en el protobuf: dos colas que solo
+            // difieren en `from_autoplay` no son la misma cola.
+            track.from_autoplay().hash(&mut hasher);
         }
         let hash = hasher.finish();
         let mut entries = cache.entries.lock();
@@ -140,7 +168,7 @@ impl QueueRecord {
             && queue
                 .iter()
                 .zip(&tracks)
-                .all(|(a, b)| a.encoded() == b.encoded())
+                .all(|(a, b)| a.encoded() == b.encoded() && a.from_autoplay() == b.from_autoplay())
         {
             return queue;
         }

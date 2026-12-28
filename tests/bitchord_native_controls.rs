@@ -484,7 +484,7 @@ async fn set_track_with_is_playing_follows_with_play() {
     // (el CHANGE_TRACK del núcleo Metrolist siempre pausa, así que el
     // adaptador encadena un PLAY de seguimiento con la posición del frame).
     host.send(Message::Text(
-        r#"{"type":"control","action":"setTrack","track":{"videoId":"next1","title":"Next","durationMs":200000},"queue":[{"videoId":"next1"},{"videoId":"next2"}],"positionMs":500,"isPlaying":true}"#
+        r#"{"type":"control","action":"setTrack","track":{"videoId":"next1","title":"Next","durationMs":200000},"positionMs":500,"isPlaying":true}"#
             .into(),
     ))
     .await
@@ -515,8 +515,8 @@ async fn set_track_with_is_playing_follows_with_play() {
     assert_eq!(state["playback"]["track"]["videoId"], "next1");
     assert_eq!(state["playback"]["isPlaying"], true, "{state}");
 
-    // Sin isPlaying (o false) el comportamiento Metrolist se conserva:
-    // la pista queda en pausa y el play sigue siendo manual.
+    // Con isPlaying:false explícito la pista queda en pausa (sin el campo,
+    // ronda 18, sonaría como el Go).
     host.send(Message::Text(
         r#"{"type":"control","action":"setTrack","track":{"videoId":"later","title":"Later","durationMs":200000},"positionMs":0,"isPlaying":false}"#
             .into(),
